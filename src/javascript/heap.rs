@@ -140,10 +140,11 @@ pub(super) const DATE_HEADER_CELLS: i64 = OBJECT_HEADER_CELLS + 1;
 /// Only branded Error instances extend the Object header with a String pair.
 pub(super) const ERROR_MESSAGE_OFFSET: i64 = OBJECT_HEADER_CELLS;
 pub(super) const ERROR_HEADER_CELLS: i64 = OBJECT_HEADER_CELLS + 2;
-/// Every admitted `/a/` and `/a/g` RegExp extends the Object header with two
-/// private scalars: the `lastIndex` int32 state and the global marker. Neither
-/// is a GC edge; the packed cell 2 keeps private brand zero so the Date/Error
-/// brands stay unique to their kinds.
+/// Every admitted `/a/`, `/a/g`, `/a/i`, and `/a/m` RegExp extends the Object
+/// header with two private scalars: the `lastIndex` int32 state and the marker.
+/// Neither is a GC edge. Packed cell 2 stays brand zero so the Date/Error
+/// brands stay unique. The marker is `0` (no flag, or `m`), `1` (`g`), or `2`
+/// (`i`). `m` does not need its own marker: pattern `a` has no anchors.
 pub(super) const REGEXP_LASTINDEX_OFFSET: i64 = OBJECT_HEADER_CELLS;
 pub(super) const REGEXP_GLOBAL_OFFSET: i64 = OBJECT_HEADER_CELLS + 1;
 pub(super) const REGEXP_HEADER_CELLS: i64 = OBJECT_HEADER_CELLS + 2;

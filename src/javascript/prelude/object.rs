@@ -1230,6 +1230,14 @@ pub(crate) struct ObjectHelpers {
     /// accessor pair on their private prototype and share this one adapter;
     /// zero on every other realm, so dispatch keeps no dead arm.
     pub regexp_lastindex_set: u16,
+    /// Ignore-case kernel for `/a/i`. Zero unless that literal was admitted.
+    /// The index is reserved before the adapter is built and filled when the
+    /// kernel is appended after the fixed window.
+    pub regexp_ignore_matcher: u16,
+    /// Value helper for `/a/i`. Zero unless that literal was admitted.
+    pub regexp_ignore_value: u16,
+    /// Value helper for `/a/m`. Zero unless that literal was admitted.
+    pub regexp_multiline_value: u16,
     /// The actual index `regexp_lowering::append_matcher` returned for the
     /// realm's one `/a/` kernel. `append_test_support` hands the recorded
     /// value back, so `String.prototype.search` calls that exact function
@@ -1330,6 +1338,9 @@ impl ObjectHelpers {
             // keep dispatch closed.
             regexp_global_value: 0,
             regexp_lastindex_set: 0,
+            regexp_ignore_matcher: 0,
+            regexp_ignore_value: 0,
+            regexp_multiline_value: 0,
             // Provisional contiguous-window slot; `append` overwrites it with
             // the index `append_matcher` actually returned before the String
             // adapter that reads it is appended.
@@ -17735,6 +17746,13 @@ pub(crate) fn append(
     // build and dispatch it. Nothing is installed on a permanent intrinsic.
     // The recorded kernel index is the one `append_matcher` actually
     // returned; the String adapter appended below reads this field.
+    if lower.needs_regexp_ignore.get() {
+        h.regexp_ignore_matcher = start
+            .checked_add(ObjectHelpers::COUNT)
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_global.get())))
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_lastindex.get())))
+            .ok_or_else(|| lower.error(span, "regexp ignore-case kernel index overflow"))?;
+    }
     h.regexp_matcher = super::regexp::append_test_support(
         lower,
         ir,
@@ -17821,6 +17839,46 @@ pub(crate) fn append(
             span,
             stmts,
             h,
+        )?;
+    }
+    if lower.needs_regexp_ignore.get() {
+        let fold = h.regexp_matcher.checked_sub(1).ok_or_else(|| {
+            lower.error(span, "regexp ignore-case kernel requires the shared fold")
+        })?;
+        lower.reserve_private_locals(ir, span)?;
+        let kernel = match super::super::regexp_lowering::append_matcher(ir, &[97u16], "i", Some(fold))
+        {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                return Err(lower.error(span, &format!("RegExp ignore-case kernel: {error}")));
+            }
+        };
+        lower.reserve_private_locals(ir, span)?;
+        if kernel != h.regexp_ignore_matcher {
+            return Err(lower.error(
+                span,
+                "regexp ignore-case kernel index disagreed with the reservation",
+            ));
+        }
+        h.regexp_ignore_value = super::regexp::append_flagged_value(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            stmts,
+            "i",
+            2,
+        )?;
+    }
+    if lower.needs_regexp_multiline.get() {
+        h.regexp_multiline_value = super::regexp::append_flagged_value(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            stmts,
+            "m",
+            0,
         )?;
     }
     Ok(h)

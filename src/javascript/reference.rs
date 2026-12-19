@@ -1469,7 +1469,7 @@ impl SourceScan<'_> {
                 // marker keeps its own bit because only that flag also needs
                 // the value helper.
                 if literal.exp.as_str() == "a"
-                    && (literal.flags.as_str().is_empty() || literal.flags.as_str() == "g")
+                    && matches!(literal.flags.as_str(), "" | "g" | "i" | "m")
                 {
                     self.possible_regexp_lastindex = true;
                 }
@@ -6714,9 +6714,7 @@ fn validate_regexp_literal(
     lower: &Lowerer<'_>,
     literal: &ast::Regex,
 ) -> Result<ProfileFact, ParseError> {
-    if literal.exp.as_str() != "a"
-        || !(literal.flags.as_str() == "g" || literal.flags.as_str().is_empty())
-    {
+    if literal.exp.as_str() != "a" || !matches!(literal.flags.as_str(), "" | "g" | "i" | "m") {
         return Err(lower.error(
             literal.span,
             "unsupported JavaScript ES5 P0 primitive expression",
@@ -6735,6 +6733,12 @@ fn validate_regexp_literal(
     lower.function_to_string_used.set(true);
     if literal.flags.as_str() == "g" {
         lower.needs_regexp_global.set(true);
+    }
+    if literal.flags.as_str() == "i" {
+        lower.needs_regexp_ignore.set(true);
+    }
+    if literal.flags.as_str() == "m" {
+        lower.needs_regexp_multiline.set(true);
     }
     Ok(ProfileFact::scalar(Kind::Object))
 }

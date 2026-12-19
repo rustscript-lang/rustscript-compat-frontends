@@ -216,7 +216,11 @@ fn word(x: E) -> E {
         ),
     )
 }
-pub(crate) fn append(ir: &mut FrontendIr, p: &Pattern) -> Result<u16, ParseError> {
+pub(crate) fn append(
+    ir: &mut FrontendIr,
+    p: &Pattern,
+    shared_fold: Option<u16>,
+) -> Result<u16, ParseError> {
     let base =
         u16::try_from(ir.locals).map_err(|_| ParseError::new("RegExp local slot capacity"))?;
     let locals = ir
@@ -230,33 +234,42 @@ pub(crate) fn append(ir: &mut FrontendIr, p: &Pattern) -> Result<u16, ParseError
             .checked_add(1)
             .ok_or_else(|| ParseError::new("RegExp function capacity"))?,
     };
-    let fold = next;
-    let matcher = next
-        .checked_add(1)
-        .ok_or_else(|| ParseError::new("RegExp function capacity"))?;
-    let pairs = include_str!("../../../tests/fixtures/regexp/unicode-3.0-es5.txt")
-        .lines()
-        .filter_map(|l| {
-            let mut s = l.split_whitespace();
-            if s.next() != Some("U") {
-                return None;
-            }
-            Some((
-                i64::from_str_radix(s.next().unwrap(), 16).unwrap(),
-                i64::from_str_radix(s.next().unwrap(), 16).unwrap(),
-            ))
-        })
-        .collect::<Vec<_>>();
-    declaration(
-        ir,
-        fold,
-        &format!("__es5_regexp_{fold}_fold"),
-        vec![H + 1],
-        vec![T::Int],
-        T::Int,
-        vec![],
-        folding(&pairs),
-    );
+    // A second ignore-case kernel reuses the realm fold table. Shifting that
+    // existing function again would corrupt the case-sensitive matcher.
+    let (fold, matcher) = if let Some(fold) = shared_fold {
+        (fold, next)
+    } else {
+        (
+            next,
+            next.checked_add(1)
+                .ok_or_else(|| ParseError::new("RegExp function capacity"))?,
+        )
+    };
+    if shared_fold.is_none() {
+        let pairs = include_str!("../../../tests/fixtures/regexp/unicode-3.0-es5.txt")
+            .lines()
+            .filter_map(|l| {
+                let mut s = l.split_whitespace();
+                if s.next() != Some("U") {
+                    return None;
+                }
+                Some((
+                    i64::from_str_radix(s.next().unwrap(), 16).unwrap(),
+                    i64::from_str_radix(s.next().unwrap(), 16).unwrap(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        declaration(
+            ir,
+            fold,
+            &format!("__es5_regexp_{fold}_fold"),
+            vec![H + 1],
+            vec![T::Int],
+            T::Int,
+            vec![],
+            folding(&pairs),
+        );
+    }
     let caplen = (2 * (p.captures + 1)) as i64;
     let state = caplen + 2 * p.repeats as i64;
     let width = state + 3;
@@ -774,7 +787,11 @@ pub(crate) fn append(ir: &mut FrontendIr, p: &Pattern) -> Result<u16, ParseError
             }
         }
     }
-    for index in [fold, matcher] {
+    let mut shift = vec![matcher];
+    if shared_fold.is_none() {
+        shift.insert(0, fold);
+    }
+    for index in shift {
         let implementation = ir.function_impls.get_mut(&index).unwrap();
         for slot in &mut implementation.param_slots {
             *slot += base;
@@ -811,16 +828,13 @@ pub(crate) fn append_test_support(
     test_index: u16,
     h: obj::ObjectHelpers,
 ) -> Result<u16, ParseError> {
-    let to_units = lower.utf16_units_helper().ok_or_else(|| {
-        lower.error(
-            span,
-            "the admitted regexp test requires the UTF-16 bridge",
-        )
-    })?;
+    let to_units = lower
+        .utf16_units_helper()
+        .ok_or_else(|| lower.error(span, "the admitted regexp test requires the UTF-16 bridge"))?;
     // The kernel reserves its own locals from the completed-IR high-water
     // mark, so both slot bounds must agree before and after it is appended.
     lower.reserve_private_locals(ir, span)?;
-    let matcher = match super::super::regexp_lowering::append_matcher(ir, &[97u16], "") {
+    let matcher = match super::super::regexp_lowering::append_matcher(ir, &[97u16], "", None) {
         Ok(matcher) => matcher,
         Err(error) => {
             return Err(lower.error(span, &format!("RegExp test kernel: {error}")));
@@ -845,7 +859,17 @@ pub(crate) fn append_test_support(
         to_units,
         h,
     )?;
-    append_test_value(lower, ir, carrier_schema, span, stmts, value_index)?;
+    append_test_value(
+        lower,
+        ir,
+        carrier_schema,
+        span,
+        stmts,
+        value_index,
+        "__compat_es5_regexp_test_value",
+        "",
+        0,
+    )?;
     Ok(matcher)
 }
 
@@ -988,6 +1012,13 @@ fn append_test_adapter(
     // an ordinary receiver still fails the owner identity check.
     let receiver_base = e.integer()?;
     let is_global = e.boolean()?;
+    // Marker 2 is the admitted `/a/i` instance. Absent unless that literal
+    // was admitted, so a program that never spells `i` keeps this adapter.
+    let is_ignore = if objects.regexp_ignore_matcher != 0 {
+        Some(e.boolean()?)
+    } else {
+        None
+    };
     let mut stored = vec![obj::assign(function_base, e.base(obj::var(callee)), l)];
     let test_match = vec![obj::assign(
         out,
@@ -1022,6 +1053,33 @@ fn append_test_adapter(
         test_match.clone(),
         test_miss.clone(),
     )?;
+    let matched_ignore = if objects.regexp_ignore_matcher != 0 {
+        argument_arm(
+            &mut e,
+            frame,
+            args,
+            count,
+            string,
+            undefined_literal,
+            out,
+            units,
+            kernel,
+            objects.regexp_ignore_matcher,
+            to_units,
+            number_string,
+            callee,
+            objects.key_string,
+            sp,
+            &fail,
+            obj::int(0),
+            None,
+            None,
+            test_match.clone(),
+            test_miss.clone(),
+        )?
+    } else {
+        Vec::new()
+    };
     // Slots stay here so the global start local is not renumbered. The read
     // itself is inside `argument_arm`, after args[0] ToString and only on the
     // non-failed path. `receiver_base` is still the getter's integer local;
@@ -1087,9 +1145,36 @@ fn append_test_adapter(
         obj::int(0),
         None,
         None,
-        exec_nong_match,
-        exec_nong_miss,
+        exec_nong_match.clone(),
+        exec_nong_miss.clone(),
     )?;
+    let exec_ignore = if objects.regexp_ignore_matcher != 0 {
+        argument_arm(
+            &mut e,
+            frame,
+            args,
+            count,
+            string,
+            undefined_literal,
+            out,
+            units,
+            kernel,
+            objects.regexp_ignore_matcher,
+            to_units,
+            number_string,
+            callee,
+            objects.key_string,
+            sp,
+            &fail,
+            obj::int(0),
+            None,
+            None,
+            exec_nong_match,
+            exec_nong_miss,
+        )?
+    } else {
+        Vec::new()
+    };
     let exec_global_match = append_exec_success(
         &mut e, frame, c, receiver, string, units, kernel, objects, true, out, sp,
     )?;
@@ -1280,6 +1365,35 @@ fn append_test_adapter(
     // The public test method is receiver-branded. The receiver's own
     // `KIND_REGEXP` header and global marker choose the non-global or global
     // arm; the captured callee's environment is still authenticated below.
+    let ignore_arm = if is_ignore.is_some() {
+        vec![obj::branch(
+            obj::eq(
+                obj::var(code),
+                obj::int(super::intrinsics::REGEXP_TEST_CODE),
+            ),
+            matched_ignore,
+            vec![obj::branch(
+                obj::eq(
+                    obj::var(code),
+                    obj::int(super::intrinsics::REGEXP_EXEC_CODE),
+                ),
+                exec_ignore,
+                vec![obj::branch(
+                    obj::eq(
+                        obj::var(code),
+                        obj::int(super::intrinsics::REGEXP_LASTINDEX_GET_CODE),
+                    ),
+                    nong_getter.clone(),
+                    metadata.clone(),
+                    l,
+                )],
+                l,
+            )],
+            l,
+        )]
+    } else {
+        Vec::new()
+    };
     let nong_arm = vec![obj::branch(
         obj::eq(
             obj::var(code),
@@ -1323,49 +1437,55 @@ fn append_test_adapter(
                 obj::int(super::intrinsics::REGEXP_EXEC_CODE),
             ),
         ),
-        vec![obj::branch(
-            obj::var(is_global),
-            global_arm.clone(),
-            nong_arm.clone(),
-            l,
-        )],
-        vec![
-            obj::branch(
-                obj::and(
-                    obj::eq(obj::var(env_count), obj::int(3)),
-                    obj::and(
-                        obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
-                        obj::not(obj::var(is_global)),
-                    ),
-                ),
-                nong_arm,
+        if let Some(is_ignore) = is_ignore {
+            vec![obj::branch(
+                obj::var(is_ignore),
+                ignore_arm,
                 vec![obj::branch(
-                    obj::and(
-                        obj::eq(obj::var(env_count), obj::int(4)),
-                        obj::and(
-                            obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
-                            obj::and(
-                                obj::var(is_global),
-                                obj::and(
-                                    obj::eq(
-                                        e.decoded(marker_entry.clone()),
-                                        obj::int(value::NUMBER),
-                                    ),
-                                    obj::eq(
-                                        e.read(obj::add(marker_entry, obj::int(1))),
-                                        E::Float(1.0),
-                                    ),
-                                ),
-                            ),
-                        ),
-                    ),
-                    global_arm,
-                    fail.clone(),
+                    obj::var(is_global),
+                    global_arm.clone(),
+                    nong_arm.clone(),
                     l,
                 )],
                 l,
+            )]
+        } else {
+            vec![obj::branch(
+                obj::var(is_global),
+                global_arm.clone(),
+                nong_arm.clone(),
+                l,
+            )]
+        },
+        vec![obj::branch(
+            obj::and(
+                obj::eq(obj::var(env_count), obj::int(3)),
+                obj::and(
+                    obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
+                    obj::not(obj::var(is_global)),
+                ),
             ),
-        ],
+            nong_arm,
+            vec![obj::branch(
+                obj::and(
+                    obj::eq(obj::var(env_count), obj::int(4)),
+                    obj::and(
+                        obj::eq(obj::var(env_tag), obj::int(value::OBJECT)),
+                        obj::and(
+                            obj::var(is_global),
+                            obj::and(
+                                obj::eq(e.decoded(marker_entry.clone()), obj::int(value::NUMBER)),
+                                obj::eq(e.read(obj::add(marker_entry, obj::int(1))), E::Float(1.0)),
+                            ),
+                        ),
+                    ),
+                ),
+                global_arm,
+                fail.clone(),
+                l,
+            )],
+            l,
+        )],
         l,
     ));
     // The environment pair is only dereferenced once it is a live nonzero edge,
@@ -1442,11 +1562,8 @@ fn append_test_adapter(
                     e.decoded(obj::var(receiver_base)),
                     obj::int(layout::KIND_REGEXP),
                 ),
-                vec![
-                    // The receiver's global marker is read only after the
-                    // private KIND_REGEXP brand, so the extra header cell is
-                    // always inside the published seven-cell header.
-                    obj::assign(
+                {
+                    let mut reads = vec![obj::assign(
                         is_global,
                         obj::eq(
                             e.read(obj::add(
@@ -1456,14 +1573,28 @@ fn append_test_adapter(
                             E::Float(1.0),
                         ),
                         l,
-                    ),
-                    obj::branch(
+                    )];
+                    if let Some(is_ignore) = is_ignore {
+                        reads.push(obj::assign(
+                            is_ignore,
+                            obj::eq(
+                                e.read(obj::add(
+                                    obj::var(receiver_base),
+                                    obj::int(layout::REGEXP_GLOBAL_OFFSET),
+                                )),
+                                E::Float(2.0),
+                            ),
+                            l,
+                        ));
+                    }
+                    reads.push(obj::branch(
                         obj::tag_is(obj::var(callee), value::OBJECT),
                         stored,
                         fail.clone(),
                         l,
-                    ),
-                ],
+                    ));
+                    reads
+                },
                 fail.clone(),
                 l,
             ),
@@ -1639,13 +1770,7 @@ fn argument_arm(
         ),
     ];
     object_arm.push(obj::matched(
-        e,
-        conversion,
-        schema,
-        converted,
-        conv_err,
-        object_ok,
-        object_err,
+        e, conversion, schema, converted, conv_err, object_ok, object_err,
     )?);
     present.push(obj::branch(
         obj::tag_is(obj::var(string), value::OBJECT),
@@ -1723,10 +1848,7 @@ fn argument_arm(
         on_miss.insert(0, obj::assign(base, e.base(obj::var(receiver)), l));
         on_miss.insert(
             1,
-            e.write(
-                obj::add(obj::var(base), obj::int(offset)),
-                E::Float(0.0),
-            )?,
+            e.write(obj::add(obj::var(base), obj::int(offset)), E::Float(0.0))?,
         );
     }
     evaluate.push(obj::branch(
@@ -1852,9 +1974,7 @@ fn append_exec_success(
                 heap.node_begin,
                 vec![
                     obj::var(c),
-                    obj::int(
-                        layout::ARRAY_HEADER_CELLS + layout::ARRAY_TAGGED_CELLS_PER_ENTRY,
-                    ),
+                    obj::int(layout::ARRAY_HEADER_CELLS + layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
                     obj::int(layout::KIND_TAGGED_ARRAY),
                 ],
             ),
@@ -1907,11 +2027,7 @@ fn append_exec_success(
         ),
         // The UTF-16 interval comes from the matcher's own kernel record. The
         // raw end/start cells are exact decodes, never public Numbers.
-        obj::assign(
-            from,
-            obj::num(obj::field(obj::var(kernel), "start")),
-            l,
-        ),
+        obj::assign(from, obj::num(obj::field(obj::var(kernel), "start")), l),
         obj::assign(to, obj::num(obj::field(obj::var(kernel), "end")), l),
         obj::assign(begin, obj::call(decode, vec![obj::var(from)]), l),
         obj::assign(end, obj::call(decode, vec![obj::var(to)]), l),
@@ -1933,10 +2049,7 @@ fn append_exec_success(
                             E::MoveVar(chars),
                             obj::call(
                                 B::Get.call_index(),
-                                vec![
-                                    E::Borrow(Box::new(obj::var(units))),
-                                    obj::var(cursor),
-                                ],
+                                vec![E::Borrow(Box::new(obj::var(units))), obj::var(cursor)],
                             ),
                         ],
                     ),
@@ -1952,12 +2065,7 @@ fn append_exec_success(
             element,
             obj::call(
                 publish,
-                vec![
-                    obj::var(c),
-                    E::MoveVar(chars),
-                    obj::var(frame),
-                    obj::int(5),
-                ],
+                vec![obj::var(c), E::MoveVar(chars), obj::var(frame), obj::int(5)],
             ),
             l,
         ),
@@ -2058,7 +2166,9 @@ fn append_exec_success(
         success,
         fail_out.clone(),
     )?);
-    body.push(obj::matched(e, defres, bools, okb, errb, input_body, fail_out)?);
+    body.push(obj::matched(
+        e, defres, bools, okb, errb, input_body, fail_out,
+    )?);
     Ok(body)
 }
 
@@ -2109,6 +2219,9 @@ fn append_test_value(
     span: swc_common::Span,
     stmts: &mut Vec<S>,
     index: u16,
+    name: &str,
+    flags_text: &str,
+    marker: i64,
 ) -> Result<(), ParseError> {
     let c = lower.slot(span)?;
     let heap = lower.heap_ref(span)?.helpers;
@@ -2134,7 +2247,13 @@ fn append_test_value(
     )];
     let test = super::intrinsics::string(&mut e, "test", frame, 0, &mut body)?;
     let source = super::intrinsics::string(&mut e, "a", frame, 4, &mut body)?;
-    let flags = super::intrinsics::string(&mut e, "", frame, 5, &mut body)?;
+    let flags = super::intrinsics::string(
+        &mut e,
+        super::super::regexp_lowering::canonical_flags(flags_text),
+        frame,
+        5,
+        &mut body,
+    )?;
     let source_key = super::intrinsics::string(&mut e, "source", frame, 7, &mut body)?;
     let flags_key = super::intrinsics::string(&mut e, "flags", frame, 8, &mut body)?;
     // `lastIndex` is not a bootstrap key, so this literal publishes and pays
@@ -2260,6 +2379,19 @@ fn append_test_value(
         ),
         l,
     ));
+    if marker != 0 {
+        // `/a/i` keeps packed brand zero. The private marker cell is the only
+        // difference from `/a/`, so allocate itself stays closed on 0 and 1.
+        let marker_base = e.integer()?;
+        body.push(obj::assign(marker_base, e.base(obj::var(object)), l));
+        body.push(e.write(
+            obj::add(
+                obj::var(marker_base),
+                obj::int(layout::REGEXP_GLOBAL_OFFSET),
+            ),
+            E::Float(marker as f64),
+        )?);
+    }
     // The admitted method owns only its standard own `length` data row;
     // the `test` and `exec` rows live on the private prototype and are
     // published after the accessor rows so the prototype ends with
@@ -2426,7 +2558,7 @@ fn append_test_value(
     obj::declare(
         ir,
         stmts,
-        "__compat_es5_regexp_test_value",
+        name,
         index,
         vec![c],
         vec![carrier_schema.clone()],
@@ -2436,6 +2568,40 @@ fn append_test_value(
         l,
     );
     Ok(())
+}
+
+/// Publish `/a/i` (brand 2, ignore-case kernel) or `/a/m` (brand 0, shared
+/// matcher). Pattern `a` with `m` has no anchors, so the existing kernel is
+/// already the right matcher; `i` is selected by the private marker.
+pub(crate) fn append_flagged_value(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    stmts: &mut Vec<S>,
+    flags: &str,
+    brand: i64,
+) -> Result<u16, ParseError> {
+    let index = super::heap::fresh_index(lower, ir, span)?;
+    let name = match flags {
+        "i" => "__compat_es5_regexp_ignore_value",
+        "m" => "__compat_es5_regexp_multiline_value",
+        _ => {
+            return Err(lower.error(span, "regexp flagged value helper admits only i or m"));
+        }
+    };
+    append_test_value(
+        lower,
+        ir,
+        carrier_schema,
+        span,
+        stmts,
+        index,
+        name,
+        flags,
+        brand,
+    )?;
+    Ok(index)
 }
 
 /// Publish the admitted global `/a/g` literal with inherited members.
@@ -2538,15 +2704,7 @@ pub(crate) fn append_global_value(
             0,
             12,
         ),
-        (
-            prototype,
-            layout::KIND_OBJECT,
-            object_proto,
-            5,
-            0,
-            0,
-            8,
-        ),
+        (prototype, layout::KIND_OBJECT, object_proto, 5, 0, 0, 8),
     ] {
         body.push(obj::assign(
             slot,
@@ -2777,10 +2935,7 @@ pub(crate) fn append_global_value(
             l,
         ));
         for (offset, payload) in [(6, obj::var(env_slot)), (7, obj::var(env_generation))] {
-            body.push(e.write(
-                obj::add(obj::var(function_base), obj::int(offset)),
-                payload,
-            )?);
+            body.push(e.write(obj::add(obj::var(function_base), obj::int(offset)), payload)?);
         }
     }
     body.push(e.effect(heap.root_leave, vec![obj::var(c), obj::var(frame)])?);
@@ -2848,12 +3003,7 @@ pub(crate) fn append_lastindex_set_adapter(
     // same explicit schema; its logical payload shape is unchanged.
     let raw = e.temp(
         value::value_result_schema(),
-        obj::result(
-            value::value_result_schema(),
-            true,
-            value::undefined(),
-            sp,
-        ),
+        obj::result(value::value_result_schema(), true, value::undefined(), sp),
     )?;
     let err = e.boxed()?;
     let function_base = e.integer()?;
@@ -2887,28 +3037,31 @@ pub(crate) fn append_lastindex_set_adapter(
                     obj::int(layout::KIND_REGEXP),
                 ),
                 vec![obj::branch(
-                    obj::or(
-                        obj::and(
-                            obj::eq(obj::var(env_count), obj::int(3)),
-                            obj::eq(
-                                e.read(obj::add(
-                                    obj::var(receiver_base),
-                                    obj::int(layout::REGEXP_GLOBAL_OFFSET),
-                                )),
-                                E::Float(0.0),
+                    {
+                        let marker = e.read(obj::add(
+                            obj::var(receiver_base),
+                            obj::int(layout::REGEXP_GLOBAL_OFFSET),
+                        ));
+                        let nong = obj::eq(marker.clone(), E::Float(0.0));
+                        let nong = if e.lower.needs_regexp_ignore.get() {
+                            obj::or(nong, obj::eq(marker, E::Float(2.0)))
+                        } else {
+                            nong
+                        };
+                        obj::or(
+                            obj::and(obj::eq(obj::var(env_count), obj::int(3)), nong),
+                            obj::and(
+                                obj::eq(obj::var(env_count), obj::int(4)),
+                                obj::eq(
+                                    e.read(obj::add(
+                                        obj::var(receiver_base),
+                                        obj::int(layout::REGEXP_GLOBAL_OFFSET),
+                                    )),
+                                    E::Float(1.0),
+                                ),
                             ),
-                        ),
-                        obj::and(
-                            obj::eq(obj::var(env_count), obj::int(4)),
-                            obj::eq(
-                                e.read(obj::add(
-                                    obj::var(receiver_base),
-                                    obj::int(layout::REGEXP_GLOBAL_OFFSET),
-                                )),
-                                E::Float(1.0),
-                            ),
-                        ),
-                    ),
+                        )
+                    },
                     vec![
                         e.write(
                             obj::add(
@@ -2919,10 +3072,7 @@ pub(crate) fn append_lastindex_set_adapter(
                         )?,
                         obj::assign(
                             out,
-                            value::result_ok(
-                                value::completion_return(value::undefined()),
-                                sp,
-                            ),
+                            value::result_ok(value::completion_return(value::undefined()), sp),
                             l,
                         ),
                     ],

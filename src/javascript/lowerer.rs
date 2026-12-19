@@ -369,6 +369,13 @@ pub(super) struct Lowerer<'a> {
     /// helper window; `/a/` alone needs only that one, while `/a/g` also needs
     /// its value helper (registered by `needs_regexp_global`).
     pub(super) needs_regexp_lastindex: std::cell::Cell<bool>,
+    /// Admitted `/a/i`. The ignore-case kernel reuses the realm fold table and
+    /// is reserved outside the fixed window, so a program that never spells
+    /// that literal pays nothing for it.
+    pub(super) needs_regexp_ignore: std::cell::Cell<bool>,
+    /// Admitted `/a/m`. Pattern `a` has no anchors, so the existing matcher is
+    /// already correct; only the value helper (flags string `"m"`) is extra.
+    pub(super) needs_regexp_multiline: std::cell::Cell<bool>,
     /// Set only while lowering a function that can publish a pending throw.
     /// Call sites consume callee `Err` into these slots; the single epilogue
     /// turns that completion into `Result::Err`.
@@ -5900,21 +5907,20 @@ impl Lowerer<'_> {
     /// intrinsic object and no second matcher is installed, and nothing is
     /// rooted through the carrier's empty Core array.
     fn lower_regexp_literal(&mut self, literal: &ast::Regex) -> Result<Lowered, ParseError> {
-        if literal.exp.as_str() == "a" && literal.flags.as_str().is_empty() {
-            // The value, its key, its method and the whole matcher already
-            // exist inside the object runtime, so this site evaluates one
-            // guest call and binds its real JsValue result. Nothing here is a
-            // folded Boolean and no allocation is duplicated outside the
-            // helper's own root frame.
-            let helper = self
-                .objects
-                .ok_or_else(|| {
-                    self.error(
-                        literal.span,
-                        "the admitted regexp test literal requires the object runtime",
-                    )
-                })?
-                .regexp_value;
+        if literal.exp.as_str() == "a" && matches!(literal.flags.as_str(), "" | "i" | "m") {
+            let objects = self.objects.ok_or_else(|| {
+                self.error(
+                    literal.span,
+                    "the admitted regexp test literal requires the object runtime",
+                )
+            })?;
+            let flags_text = literal.flags.as_str();
+            let helper = match flags_text {
+                "" => objects.regexp_value,
+                "i" => objects.regexp_ignore_value,
+                "m" => objects.regexp_multiline_value,
+                _ => unreachable!("validated flag set"),
+            };
             let carrier = self.active_carrier(literal.span)?;
             let line = self.line(literal.span);
             // Charge the complete private metadata prototype and its managed
@@ -5929,7 +5935,7 @@ impl Lowerer<'_> {
             // two accessor functions are the only new nodes: sixteen nodes and
             // 191 payload cells per literal, with the fifth prototype row
             // moving the row charge inside the same prototype node.
-            for text in ["test", "a", "", "source", "flags", "lastIndex", "exec"] {
+            for text in ["test", "a", flags_text, "source", "flags", "lastIndex", "exec"] {
                 self.charge_node_request(
                     layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
                     literal.span,
@@ -7612,6 +7618,8 @@ helper_construct: None,
         needs_ordinary_realm: std::cell::Cell::new(false),
         needs_regexp_global: std::cell::Cell::new(false),
         needs_regexp_lastindex: std::cell::Cell::new(false),
+        needs_regexp_ignore: std::cell::Cell::new(false),
+        needs_regexp_multiline: std::cell::Cell::new(false),
         pending_normal: None,
         pending_completion: None,
         pending_payload: None,
@@ -8143,6 +8151,8 @@ helper_construct: None,
         needs_ordinary_realm: std::cell::Cell::new(false),
         needs_regexp_global: std::cell::Cell::new(false),
         needs_regexp_lastindex: std::cell::Cell::new(false),
+        needs_regexp_ignore: std::cell::Cell::new(false),
+        needs_regexp_multiline: std::cell::Cell::new(false),
         pending_normal: None,
         pending_completion: None,
         pending_payload: None,
@@ -8568,6 +8578,9 @@ helper_construct: None,
             .and_then(|i| i.checked_add(function_count as u16))
             .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_lastindex.get())))
             .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_global.get())))
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_ignore.get())))
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_ignore.get())))
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_multiline.get())))
             .ok_or_else(|| lower.error(probe_span, "object runtime index space exhausted"))?;
         lower.helper_dispatch = Some(reserved_dispatch);
         let objects = super::prelude::object::append(

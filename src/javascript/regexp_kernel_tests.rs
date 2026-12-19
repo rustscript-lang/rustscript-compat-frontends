@@ -59,7 +59,7 @@ impl SourcePlugin for Kernel {
             expr: Expr::Bool(true),
             line: 1,
         });
-        let matcher = append_matcher(&mut ir, &self.pattern, &self.flags)
+        let matcher = append_matcher(&mut ir, &self.pattern, &self.flags, None)
             .map_err(|e| vm::ParseError::new(e.to_string()))?;
         // Inspect the real producer, not a hand-built capture-only carrier.
         let decl = ir.functions.iter().find(|d| d.index == matcher).unwrap();

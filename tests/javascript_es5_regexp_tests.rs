@@ -1987,3 +1987,30 @@ fn regexp_function_argument_honors_written_function_prototype_to_string() {
         &[("written-function-prototype-toString", true)],
     );
 }
+
+/// Pinned `6d4d7eb6` flag surface on the literals this frontend admits.
+/// Canonical order is `g`, then `i`, then `m`. A plain object has no `flags`
+/// data property. `new RegExp` and `/ab/i` stay refused (separate card).
+#[test]
+fn regexp_admitted_flags_match_pinned_order() {
+    shared(
+        r#"/a/i.flags==="i"&&/a/m.flags==="m"&&/a/g.flags==="g"&&/a/.flags===""&&/a/i.source==="a"&&/a/m.source==="a";"#,
+        &[("admitted-flags-canonical", true)],
+    );
+}
+
+#[test]
+fn regexp_ignore_and_multiline_literals_use_the_existing_matcher() {
+    shared(
+        r#"/a/i.test("A")===true&&/a/i.test("a")===true&&/a/i.test("b")===false&&/a/m.test("A")===false&&/a/m.test("a")===true&&/a/m.test("\na")===true;"#,
+        &[("admitted-i-and-m-test", true)],
+    );
+}
+
+#[test]
+fn regexp_flags_on_plain_object_is_undefined() {
+    shared(
+        r#"({}).flags===undefined&&({flags:1}).flags===1;"#,
+        &[("plain-object-flags", true)],
+    );
+}
