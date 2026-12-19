@@ -9,16 +9,18 @@ mod gc_numeric_string;
 #[path = "host_owner/nested_table_field_chain.rs"]
 pub(crate) mod nested_table_field_chain;
 use nested_table_field_chain::detached_inner_capture;
-#[path = "host_owner/mutable_number_upvalue.rs"]
-pub(crate) mod mutable_number_upvalue;
-#[path = "host_owner/shared_upvalue_gc.rs"]
-pub(crate) mod shared_upvalue_gc;
-#[path = "host_owner/method_call.rs"]
-pub(crate) mod method_call;
-#[path = "host_owner/table_call.rs"]
-pub(crate) mod table_call;
 #[path = "host_owner/index_meta.rs"]
 pub(crate) mod index_meta;
+#[path = "host_owner/method_call.rs"]
+pub(crate) mod method_call;
+#[path = "host_owner/mutable_number_upvalue.rs"]
+pub(crate) mod mutable_number_upvalue;
+#[path = "host_owner/value_carrier.rs"]
+pub(crate) mod value_carrier;
+#[path = "host_owner/shared_upvalue_gc.rs"]
+pub(crate) mod shared_upvalue_gc;
+#[path = "host_owner/table_call.rs"]
+pub(crate) mod table_call;
 #[path = "host_owner/table_field_callable.rs"]
 pub(crate) mod table_field_callable;
 #[path = "host_owner/table_iteration.rs"]
@@ -35,8 +37,8 @@ use std::sync::{Arc, OnceLock};
 use vm::{
     CallOutcome, CallReturn, CallableKind, CallableTarget, CallableValue, Debugger, HostApiBuilder,
     HostApiCatalog, HostContext, HostFunctionRegistry, HostFunctionSchema, HostImportSchema,
-    HostOwnedFunction, HostParamSchema, HostTypeSchema, OpCode, OwnedHostCall, ResourceHandle,
-    ResourceTypeSchema, TypeSchema, Value, Vm, VmError, VmStatus,
+    HostOwnedFunction, HostParamSchema, HostTypeSchema, OpCode,
+    OwnedHostCall, ResourceHandle, ResourceTypeSchema, TypeSchema, Value, Vm, VmError, VmStatus,
 };
 
 pub(crate) const ROOT_LIMIT: u32 = 16;
@@ -71,7 +73,29 @@ impl Collection {
                 state.mutable_number_upvalue.retire();
             }
         }
+        if outcome.is_err() {
+            value_carrier::close_owned(vm);
+        }
         outcome
+    }
+
+    /// Strict Lua product projection. Every input must already be a live
+    /// `lua.value` carrier in this VM. Raw integers, non-resource values,
+    /// foreign resources, closed handles, and handles from another arena are
+    /// rejected. This is not a guesser for an arbitrary Core stack; callers
+    /// that need the original stack use `vm.stack()`. Projection borrows the
+    /// carrier and does not consume it.
+    pub fn product_values(vm: &mut Vm) -> Result<Vec<Value>, VmError> {
+        let stack = vm.stack().to_vec();
+        stack
+            .iter()
+            .map(|value| project_product_value(vm, value))
+            .collect()
+    }
+
+    /// Separates a Lua guest fault from host, fuel, and cancellation failures.
+    pub fn fault_class(error: &VmError) -> &'static str {
+        value_carrier::fault_class(error)
     }
 }
 
@@ -498,7 +522,71 @@ pub use register as register_lua_hosts;
 
 /// Appends Lua's exact host adapters to Core's registry without binding a VM.
 pub fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
-    register_adapters(registry, |op| Box::new(Adapter { op }))
+    register_adapters(registry, |op| Box::new(Adapter { op }))?;
+    register_values(registry)
+}
+
+fn register_values(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
+    let catalog = value_catalog()?;
+    for function in value_carrier::specs() {
+        let name = function.name.clone();
+        let schema = HostImportSchema::from_function(&catalog, &function);
+        let arity =
+            u8::try_from(schema.arity()).map_err(|_| fault("value carrier arity overflow"))?;
+        let owned_name = name.clone();
+        registry.register_exact_owned(&name, arity, schema, move |_| {
+            value_carrier::owned_adapter(&owned_name)
+        })?;
+        registry.authorize_registered_builtin_import(&name);
+    }
+    Ok(())
+}
+
+pub(crate) fn value_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                value_carrier::LuaValueCarrier::key(),
+                "Lua value",
+            ));
+            for function in value_carrier::specs() {
+                builder.function(function);
+            }
+            builder
+                .build()
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
+fn project_product_value(vm: &mut Vm, value: &Value) -> Result<Value, VmError> {
+    let Value::Int(raw) = value else {
+        return Err(fault(
+            "strict lua product is not a lua.value carrier",
+        ));
+    };
+    if *raw <= 0 {
+        return Err(fault(
+            "strict lua product is not a live lua.value carrier",
+        ));
+    }
+    let handle = ResourceHandle::from_raw(*raw as u64)
+        .map_err(|error| fault(error.to_string()))?;
+    let key = value_carrier::LuaValueCarrier::key();
+    vm.execution_scope()
+        .resources()
+        .validate_resource_type_key(handle, &key)
+        .map_err(|error| fault(format!("strict lua product rejected: {error}")))?;
+    let host = vm.host_context();
+    let borrowed = host
+        .borrow_resource_with_key::<value_carrier::LuaValueCarrier>(handle, &key)
+        .map_err(|error| fault(error.to_string()))?;
+    Ok(value_carrier::project_payload(borrowed.get().payload()))
 }
 
 fn register_adapters(

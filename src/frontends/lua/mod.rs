@@ -18,6 +18,8 @@ mod resolve;
 #[cfg(not(test))]
 mod emit;
 #[cfg(not(test))]
+mod execute;
+#[cfg(not(test))]
 pub(super) mod fixed_module;
 #[cfg(not(test))]
 mod plan;
@@ -38,33 +40,15 @@ const _: () = {
 pub(super) use host_owner::catalog as strict_catalog;
 
 #[cfg(not(test))]
-fn strict_plan(source: &str) -> Result<plan::PlannedUnit, ParseError> {
-    let catalog = strict_catalog().map_err(|error| ParseError::at_line(1, error.to_string()))?;
-    plan::seal_source(source, &catalog).map_err(|error| ParseError {
-        line: error.line as usize,
-        message: error.to_string(),
-        span: Some(vm::Span::new(
-            0,
-            error.span.start as usize,
-            error.span.end as usize,
-        )),
-        code: None,
-    })
-}
-
-#[cfg(not(test))]
 pub(super) fn lower_strict(source: &str) -> Result<FrontendIr, ParseError> {
-    let plan = strict_plan(source)?;
-    emit::emit(&plan).map_err(|error| ParseError::at_line(1, error.to_string()))
+    execute::lower_production(source)
 }
 
 #[cfg(not(test))]
 pub(super) fn strict_module_imports(
     source: &str,
 ) -> Result<Vec<vm::ModuleImport>, vm::SourcePathError> {
-    // Discovery is read-only, but must refuse the same whole unit as lowering
-    // before Core can start any module I/O. S1a admits no source imports.
-    strict_plan(source)
+    execute::admit(source)
         .map_err(|error| vm::SourcePathError::Source(vm::SourceError::Parse(error)))?;
     Ok(Vec::new())
 }

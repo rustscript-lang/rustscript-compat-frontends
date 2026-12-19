@@ -159,3 +159,67 @@ fn binary_magnitude(digits: &[u8]) -> Option<f64> {
     }
     Some(magnitude as f64)
 }
+
+/// Locked LuaJIT accepts at most six exponent digits. A seventh digit is
+/// malformed in a literal and non-numeric at runtime; it is not an overflow.
+const LUA_EXPONENT_DIGITS: usize = 6;
+
+/// Source-number grammar. The caller has already separated the token, so this
+/// does not trim. Overflow and underflow inside the digit limit become inf/0.
+pub(crate) fn parse_literal_number(token: &str) -> Option<f64> {
+    parse_lua_f64(token)
+}
+
+/// Runtime coercion. ASCII whitespace is stripped here; the literal parser is
+/// not reused for that step. Binary and hex prefixes are accepted because the
+/// locked oracle accepts them on `+`, not because the literal lexer does.
+pub(crate) fn parse_runtime_number(text: &str) -> Option<f64> {
+    let trimmed = text.trim_matches(|ch| matches!(ch, '\u{9}'..='\u{d}' | ' '));
+    if trimmed.is_empty() {
+        return None;
+    }
+    parse_lua_f64(trimmed)
+}
+
+fn parse_lua_f64(text: &str) -> Option<f64> {
+    let (negative, body) = strip_sign(text);
+    if body.is_empty() {
+        return None;
+    }
+    let bytes = body.as_bytes();
+    let magnitude = match bytes {
+        [b'0', b'x' | b'X', rest @ ..] => parse_hex_magnitude(std::str::from_utf8(rest).ok()?)?,
+        [b'0', b'b' | b'B', rest @ ..] => binary_magnitude(rest)?,
+        _ => parse_decimal_magnitude(body)?,
+    };
+    Some(if negative { -magnitude } else { magnitude })
+}
+
+fn parse_hex_magnitude(body: &str) -> Option<f64> {
+    let (digits, exp) = split_lua_exponent(body, 'p', 'P')?;
+    if digits.is_empty() || digits == "." {
+        return None;
+    }
+    hex_binary64::hex_digits_to_f64(digits.as_bytes(), i64::from(exp))
+}
+
+fn parse_decimal_magnitude(body: &str) -> Option<f64> {
+    let (digits, exp) = split_lua_exponent(body, 'e', 'E')?;
+    let mantissa = scan_mantissa(digits, |byte| byte.is_ascii_digit())?;
+    decimal_magnitude(digits, mantissa, exp)
+}
+
+fn split_lua_exponent(text: &str, lower: char, upper: char) -> Option<(&str, i32)> {
+    let Some((digits, exp)) = text.split_once([lower, upper]) else {
+        return Some((text, 0));
+    };
+    let (negative, exp) = strip_sign(exp);
+    if exp.is_empty() || !exp.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if exp.len() > LUA_EXPONENT_DIGITS {
+        return None;
+    }
+    let magnitude = exp.parse::<i32>().ok()?;
+    Some((digits, if negative { -magnitude } else { magnitude }))
+}

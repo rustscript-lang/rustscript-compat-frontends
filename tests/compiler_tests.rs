@@ -36,6 +36,9 @@ mod compiler_luajit_oracle_tests;
 #[path = "compiler/compiler_lua_control_tests.rs"]
 mod compiler_lua_control_tests;
 
+#[path = "compiler/compiler_lua_expression_tests.rs"]
+mod compiler_lua_expression_tests;
+
 #[path = "compiler/compiler_lua_float_producer_tests.rs"]
 mod compiler_lua_float_producer_tests;
 

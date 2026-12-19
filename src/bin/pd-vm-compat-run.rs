@@ -269,6 +269,13 @@ impl<'a> Execution<'a> {
 }
 
 fn render(guest: &Vm, error: &VmError) -> io::Error {
+    if LuaCollection::fault_class(error) == "guest" {
+        if let VmError::HostError(message) = error {
+            if let Some(text) = message.strip_prefix("lua guest: ") {
+                return io::Error::other(format!("lua error: {text}"));
+            }
+        }
+    }
     io::Error::other(vm::render_vm_error(guest, error))
 }
 
@@ -313,7 +320,8 @@ fn run_vm_loop(
             .map_err(|e| render(guest, &e))?
         {
             VmStatus::Halted => {
-                println!("vm halted\nstack: {:?}", guest.stack());
+                let values = LuaCollection::product_values(guest).map_err(|error| render(guest, &error))?;
+                println!("vm halted\nstack: {values:?}");
                 return Ok(());
             }
             VmStatus::Yielded => match guest.last_yield_reason() {
