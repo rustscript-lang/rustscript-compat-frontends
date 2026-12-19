@@ -200,6 +200,9 @@ pub(super) struct Lowerer<'a> {
     /// `Number.prototype.toFixed` row and exact fixed-decimal producer. A
     /// source that names the method also selects its RangeError realm.
     pub(super) number_to_fixed_used: std::cell::Cell<bool>,
+    /// `Error.prototype.stack` getter. Only a source that spells `.stack`,
+    /// `["stack"]`, `"stack" in`, or `hasOwnProperty("stack")` pays the row.
+    pub(super) error_stack_used: std::cell::Cell<bool>,
     /// `Function.prototype.name` static member name in the source. Only a
     /// source that can spell the property pays the name accessor row, its
     /// getter and the per-source-function `name` row.
@@ -7586,6 +7589,7 @@ fn lower_primitive(
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
+        error_stack_used: std::cell::Cell::new(false),
         function_name_used: std::cell::Cell::new(false),
         function_to_string_used: std::cell::Cell::new(false),
 function_prototype_used: std::cell::Cell::new(false),
@@ -8119,6 +8123,7 @@ fn lower_with_realm(
         number_namespace_used: std::cell::Cell::new(false),
         number_to_string_used: std::cell::Cell::new(false),
         number_to_fixed_used: std::cell::Cell::new(false),
+        error_stack_used: std::cell::Cell::new(false),
         function_name_used: std::cell::Cell::new(false),
         function_to_string_used: std::cell::Cell::new(false),
 function_prototype_used: std::cell::Cell::new(false),

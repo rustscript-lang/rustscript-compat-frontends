@@ -656,7 +656,7 @@ pub(crate) fn append_dispatch(
             eq(var(code), int(super::math::OBJECT_TO_STRING)),
             or(
                 eq(var(code), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
-                super::object::error_proto_code(code),
+                super::object::error_proto_code(code, e.lower.error_stack_used.get()),
             ),
         ),
     );

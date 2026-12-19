@@ -4454,7 +4454,55 @@ fn note_source_construct_gate(
 }
 
 
+fn note_error_stack_expr(lower: &Lowerer<'_>, expression: &ast::Expr) {
+    match expression {
+        ast::Expr::Member(member) if member_named(member, super::prelude::intrinsics::ERROR_STACK_NAME) => {
+            lower.error_stack_used.set(true);
+        }
+        ast::Expr::Bin(binary)
+            if binary.op == ast::BinaryOp::In
+                && matches!(
+                    unwrap_parens(&binary.left),
+                    ast::Expr::Lit(ast::Lit::Str(literal))
+                        if literal.value == *super::prelude::intrinsics::ERROR_STACK_NAME
+                ) =>
+        {
+            lower.error_stack_used.set(true);
+        }
+        ast::Expr::Call(call) => {
+            let ast::Callee::Expr(callee) = &call.callee else {
+                return;
+            };
+            let ast::Expr::Member(member) = unwrap_parens(callee) else {
+                return;
+            };
+            if member_named(member, super::prelude::intrinsics::HAS_OWN_PROPERTY_NAME)
+                && matches!(
+                    call.args.as_slice(),
+                    [arg] if arg.spread.is_none()
+                        && matches!(
+                            unwrap_parens(&arg.expr),
+                            ast::Expr::Lit(ast::Lit::Str(literal))
+                                if literal.value == *super::prelude::intrinsics::ERROR_STACK_NAME
+                        )
+                )
+            {
+                lower.error_stack_used.set(true);
+            }
+        }
+        ast::Expr::Assign(assign) => {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member)) = &assign.left
+                && member_named(member, super::prelude::intrinsics::ERROR_STACK_NAME)
+            {
+                lower.error_stack_used.set(true);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result<(), ParseError> {
+    note_error_stack_expr(lower, expression);
     note_function_prototype_surface(
         lower,
         expression,
@@ -4739,6 +4787,7 @@ fn note_function_expr(
     scope: ScopeId,
 ) -> Result<(), ParseError> {
     note_function_prototype_surface(lower, expression, scope);
+    note_error_stack_expr(lower, expression);
     match expression {
         ast::Expr::Ident(ident) => {
             note_builtin_name(lower, ident.sym.as_str(), scope);

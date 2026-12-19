@@ -3357,7 +3357,17 @@ fn append_put(
                         assign(builtin, eq(e.decoded(add(var(getter_base), int(5))),
                             int(super::intrinsics::ERROR_MESSAGE_GET_CODE)), l),
                     ], Vec::new(), l),
-                ], Vec::new(), l),
+                ], if e.lower.error_stack_used.get() {
+                    vec![branch(key_is_ascii(&e, key_base, super::intrinsics::ERROR_STACK_NAME), vec![
+                        assign(getter_base, e.base(var(getter)), l),
+                        branch(eq(e.decoded(var(getter_base)), int(layout::KIND_FUNCTION)), vec![
+                            assign(builtin, eq(e.decoded(add(var(getter_base), int(5))),
+                                int(super::intrinsics::ERROR_STACK_GET_CODE)), l),
+                        ], Vec::new(), l),
+                    ], Vec::new(), l)]
+                } else {
+                    Vec::new()
+                }, l),
             ], Vec::new(), l),
             // Fixed Micro also throws for these getter-only builtin rows in
             // non-strict code. Authenticate the callable and key, rather than
@@ -9270,11 +9280,20 @@ fn append_string_char_code_at(
     Ok(())
 }
 
-pub(super) fn error_proto_code(code: u16) -> E {
-    or(
+pub(super) fn error_proto_code(code: u16, stack: bool) -> E {
+    let base = or(
         eq(var(code), int(super::intrinsics::ERROR_TO_STRING_CODE)),
         eq(var(code), int(super::intrinsics::ERROR_MESSAGE_GET_CODE)),
-    )
+    );
+    // An unreferenced realm keeps the exact previous or-expression.
+    if stack {
+        or(
+            base,
+            eq(var(code), int(super::intrinsics::ERROR_STACK_GET_CODE)),
+        )
+    } else {
+        base
+    }
 }
 
 /// Read the checked Error receiver and its private String edge. Undefined is
@@ -9617,7 +9636,7 @@ fn append_proto_call(
                 ),
                 or(
                     eq(var(code), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
-                    error_proto_code(code),
+                    error_proto_code(code, e.lower.error_stack_used.get()),
                 ),
             ),
             l,
@@ -9932,6 +9951,30 @@ fn append_proto_call(
         branch(tag_is(var(message), value::UNDEFINED), empty, Vec::new(), l),
         assign(out, value::result_ok(value::completion_return(var(message)), sp), l),
     ], &bad_brand)?;
+    let message_else = if e.lower.error_stack_used.get() {
+        let mut stack_ok = Vec::new();
+        let text = super::intrinsics::string(
+            &mut e,
+            super::intrinsics::ERROR_STACK_TEXT,
+            frame,
+            5,
+            &mut stack_ok,
+        )?;
+        stack_ok.push(assign(
+            out,
+            value::result_ok(value::completion_return(var(text)), sp),
+            l,
+        ));
+        let stack_getter = with_error_message(&mut e, receiver, message, stack_ok, &bad_brand)?;
+        vec![branch(
+            eq(var(code), int(super::intrinsics::ERROR_STACK_GET_CODE)),
+            stack_getter,
+            class_string,
+            l,
+        )]
+    } else {
+        class_string
+    };
     body.push(branch(
         eq(var(code), int(super::intrinsics::HAS_OWN_PROPERTY_CODE)),
         own_property,
@@ -9947,7 +9990,7 @@ fn append_proto_call(
                 eq(var(code), int(super::intrinsics::ERROR_TO_STRING_CODE)),
                 error_to_string,
                 vec![branch(eq(var(code), int(super::intrinsics::ERROR_MESSAGE_GET_CODE)),
-                    getter, class_string, l)],
+                    getter, message_else, l)],
                 l,
             )],
             l,
@@ -10248,7 +10291,7 @@ fn append_function_call(
         or(
             eq(var(target), int(super::intrinsics::GC_CODE)),
             or(
-                error_proto_code(target),
+                error_proto_code(target, e.lower.error_stack_used.get()),
                 eq(var(target), int(super::intrinsics::FUNCTION_TO_STRING_CODE)),
             ),
         ),
