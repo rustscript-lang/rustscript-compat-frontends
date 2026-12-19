@@ -695,6 +695,8 @@ mod tests {
                 numeric_globals: std::cell::Cell::new(0),
                 uri_used: std::cell::Cell::new(0),
                 json_used: std::cell::Cell::new(false),
+                date_now_used: std::cell::Cell::new(false),
+                date_now_host: None,
                 number_namespace_used: std::cell::Cell::new(false),
                 number_to_string_used: std::cell::Cell::new(false),
                 number_to_fixed_used: std::cell::Cell::new(false),
