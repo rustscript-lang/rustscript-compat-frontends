@@ -279,6 +279,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         }
         Some(CallablePlan::ReturnNegatedPower(plan)) => emitter.emit_return_negated_power(plan),
         Some(CallablePlan::ReturnRightPower(plan)) => emitter.emit_return_right_power(plan),
+        Some(CallablePlan::ReturnTwoLiteralPower(plan)) => {
+            emitter.emit_return_two_literal_power(plan)
+        }
         Some(CallablePlan::ReturnZeroAndString(plan)) => emitter.emit_return_zero_and_string(plan),
         Some(CallablePlan::ReturnListIndex(plan)) => emitter.emit_return_list_index(plan),
         Some(CallablePlan::ReturnAliasWrite(plan)) => emitter.emit_return_alias_write(plan),
@@ -7037,6 +7040,21 @@ impl<'a> Emitter<'a> {
         let expr = builtin(
             BuiltinFunction::MathPowF,
             vec![Expr::Float(f64::from_bits(witness.base)), inner],
+        );
+        self.emit_scalar(line, expr)
+    }
+
+    fn emit_return_two_literal_power(
+        self,
+        witness: &super::plan::return_two_literal_power::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let expr = builtin(
+            BuiltinFunction::MathPowF,
+            vec![
+                Expr::Float(f64::from_bits(witness.base)),
+                Expr::Float(f64::from_bits(witness.exponent)),
+            ],
         );
         self.emit_scalar(line, expr)
     }

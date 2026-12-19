@@ -232,6 +232,8 @@ pub(super) mod return_negated_literal_mod;
 pub(super) mod return_negated_power;
 #[path = "plan/return_right_power.rs"]
 pub(super) mod return_right_power;
+#[path = "plan/return_two_literal_power.rs"]
+pub(super) mod return_two_literal_power;
 #[path = "plan/return_zero_and_string.rs"]
 pub(super) mod return_zero_and_string;
 #[path = "plan/return_list_index.rs"]
@@ -2791,6 +2793,7 @@ pub(super) enum CallablePlan {
     ReturnNegatedLiteralMod(Box<return_negated_literal_mod::Witness>),
     ReturnNegatedPower(Box<return_negated_power::Witness>),
     ReturnRightPower(Box<return_right_power::Witness>),
+    ReturnTwoLiteralPower(Box<return_two_literal_power::Witness>),
     ReturnZeroAndString(Box<return_zero_and_string::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
@@ -4708,6 +4711,13 @@ pub(super) fn seal_source(
     }
     if let Some(witness) = return_right_power::derive(&unit) {
         return return_right_power::seal(&unit, catalog, profile, witness);
+    }
+    // `return 2^3` is one binary power of two integer leaves. A nested power
+    // has a binary on the right, and a unary minus wraps the power, so those
+    // chunks do not match. The source spelling is exactly `2^3`. Exclusion is
+    // that shape, not this order.
+    if let Some(witness) = return_two_literal_power::derive(&unit) {
+        return return_two_literal_power::seal(&unit, catalog, profile, witness);
     }
     if let Some(witness) = return_zero_and_string::derive(&unit) {
         return return_zero_and_string::seal(&unit, catalog, profile, witness);
@@ -14166,6 +14176,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnRightPower(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnTwoLiteralPower(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnZeroAndString(plan)) => {
