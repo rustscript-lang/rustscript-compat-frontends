@@ -17,6 +17,8 @@ pub(crate) mod shared_upvalue_gc;
 pub(crate) mod method_call;
 #[path = "host_owner/table_call.rs"]
 pub(crate) mod table_call;
+#[path = "host_owner/index_meta.rs"]
+pub(crate) mod index_meta;
 #[path = "host_owner/table_field_callable.rs"]
 pub(crate) mod table_field_callable;
 #[path = "host_owner/table_iteration.rs"]
@@ -477,6 +479,21 @@ pub(crate) fn pack_table_text_catalog() -> Result<Arc<HostApiCatalog>, VmError> 
         .map_err(|message| fault(message.clone()))
 }
 
+pub(crate) fn index_meta_catalog() -> Result<HostApiCatalog, VmError> {
+    let mut builder = HostApiBuilder::new();
+    for (name, params, result) in index_meta::specs() {
+        builder.function(HostFunctionSchema::with_return(
+            name,
+            params
+                .into_iter()
+                .map(|(param, ty)| HostParamSchema::value(param, ty))
+                .collect(),
+            result,
+        ));
+    }
+    builder.build().map_err(|error| fault(error.to_string()))
+}
+
 pub use register as register_lua_hosts;
 
 /// Appends Lua's exact host adapters to Core's registry without binding a VM.
@@ -592,6 +609,18 @@ fn register_adapters(
         let argc = u8::try_from(schema.arity()).map_err(|_| fault("table call host arity"))?;
         registry.register_exact_owned(name, argc, schema, move |_| {
             Box::new(table_call::Adapter(site))
+        })?;
+        registry.authorize_registered_builtin_import(name);
+    }
+    let private = index_meta::catalog()?;
+    for (site, name) in index_meta::OPERATIONS {
+        let function = private
+            .function(name)
+            .ok_or_else(|| fault("missing index meta schema"))?;
+        let schema = HostImportSchema::from_function(&private, function);
+        let argc = u8::try_from(schema.arity()).map_err(|_| fault("index meta host arity"))?;
+        registry.register_exact_owned(name, argc, schema, move |_| {
+            Box::new(index_meta::Adapter(site))
         })?;
         registry.authorize_registered_builtin_import(name);
     }

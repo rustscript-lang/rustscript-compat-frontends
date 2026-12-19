@@ -57,6 +57,9 @@ mod compiler_lua_method_call_tests;
 #[path = "compiler/compiler_lua_table_call_tests.rs"]
 mod compiler_lua_table_call_tests;
 
+#[path = "compiler/compiler_lua_index_meta_tests.rs"]
+mod compiler_lua_index_meta_tests;
+
 #[path = "compiler/compiler_lua_parallel_index_tests.rs"]
 mod compiler_lua_parallel_index_tests;
 
