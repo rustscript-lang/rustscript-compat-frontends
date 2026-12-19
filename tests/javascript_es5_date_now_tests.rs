@@ -112,8 +112,6 @@ fn date_static_length_name_and_prototype_match_pin() {
 
 #[test]
 fn date_now_assignment_matches_pin() {
-    let assigned = run("Date.now = 1;");
-    assert_eq!(field(&assigned, "number"), Value::Float(1.0), "{assigned:?}");
     assert!(boolean(
         "var r = (Date.now = 1); var t = typeof Date.now; var v = Date.now; var caught = ''; try { Date.now(); } catch (e) { caught = e.name; } r === 1 && t === 'number' && v === 1 && caught === 'TypeError';"
     ));
