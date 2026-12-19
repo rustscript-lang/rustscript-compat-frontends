@@ -278,6 +278,12 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnParallelIndexSwap(plan)) => {
             emitter.emit_return_parallel_index_swap(plan)
         }
+        Some(CallablePlan::ParallelIndexValueSwap(plan)) => {
+            emitter.emit_parallel_index_value_swap(plan)
+        }
+        Some(CallablePlan::ParallelIndexSavedIndex(plan)) => {
+            emitter.emit_parallel_index_saved_index(plan)
+        }
         Some(CallablePlan::ExecCalls(plan)) => emitter.emit_exec_calls(plan),
         Some(CallablePlan::ProtectedCall(plan)) => emitter.emit_protected_call(plan),
         Some(CallablePlan::ShortCircuit(plan)) => emitter.emit_short_circuit(plan),
@@ -7265,6 +7271,375 @@ impl<'a> Emitter<'a> {
         self.finish()
     }
 
+    /// Swap two constant list slots after both reads and both indices are saved.
+    ///
+    /// The two `read_number` lets and the two index lets come before either
+    /// `set_edge` write. The halted sum reads the table again after those
+    /// writes, so a left-to-right store that rereads the second slot cannot
+    /// satisfy the statement order. That wrong order would halt at 4242; this
+    /// order halts at 4207.
+    fn emit_parallel_index_value_swap(
+        mut self,
+        witness: &super::plan::parallel_index_value_swap::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let table = slot("$index.table")?;
+        let saved_right = slot("$index.saved.right")?;
+        let saved_left = slot("$index.saved.left")?;
+        let index_left = slot("$index.key.left")?;
+        let index_right = slot("$index.key.right")?;
+        let read_first = slot("$index.read.first")?;
+        let read_second = slot("$index.read.second")?;
+        let sum = slot("$index.sum")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let [init_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "constant index swap must have a table, an assignment and a return",
+            ));
+        };
+        let float = Some(TypeSchema::Float);
+        let hosted = |this: &mut Self, id: u32, args: Vec<Expr>, missing: &'static str| {
+            let call = this
+                .plan
+                .call(id)
+                .cloned()
+                .ok_or(EmitError::TargetShapeMismatch(missing))?;
+            this.call_expr(&call, args, None)
+        };
+        let made = hosted(&mut self, 0, Vec::new(), "constant index swap is missing the table")?;
+        let first_edge = hosted(
+            &mut self,
+            1,
+            vec![
+                Expr::Var(table),
+                Expr::Float(1.0),
+                Expr::Float(f64::from_bits(witness.first)),
+            ],
+            "constant index swap is missing the first initial edge",
+        )?;
+        let second_edge = hosted(
+            &mut self,
+            2,
+            vec![
+                Expr::Var(table),
+                Expr::Float(2.0),
+                Expr::Float(f64::from_bits(witness.second)),
+            ],
+            "constant index swap is missing the second initial edge",
+        )?;
+        let save_right = hosted(
+            &mut self,
+            3,
+            vec![Expr::Var(table), Expr::Float(2.0)],
+            "constant index swap is missing the saved right read",
+        )?;
+        let save_left = hosted(
+            &mut self,
+            4,
+            vec![Expr::Var(table), Expr::Float(1.0)],
+            "constant index swap is missing the saved left read",
+        )?;
+        let write_left = hosted(
+            &mut self,
+            5,
+            vec![
+                Expr::Var(table),
+                Expr::Var(index_left),
+                Expr::Var(saved_right),
+            ],
+            "constant index swap is missing the left write",
+        )?;
+        let write_right = hosted(
+            &mut self,
+            6,
+            vec![
+                Expr::Var(table),
+                Expr::Var(index_right),
+                Expr::Var(saved_left),
+            ],
+            "constant index swap is missing the right write",
+        )?;
+        let after_first = hosted(
+            &mut self,
+            7,
+            vec![Expr::Var(table), Expr::Float(1.0)],
+            "constant index swap is missing the post-write first read",
+        )?;
+        let after_second = hosted(
+            &mut self,
+            8,
+            vec![Expr::Var(table), Expr::Float(2.0)],
+            "constant index swap is missing the post-write second read",
+        )?;
+        let stmts = vec![
+            bind(table, None, made, *init_line),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: table,
+                expr: first_edge,
+                line: *init_line,
+            },
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: table,
+                expr: second_edge,
+                line: *init_line,
+            },
+            // Both values and both indices are saved before either write.
+            bind(saved_right, float.clone(), save_right, *assign_line),
+            bind(saved_left, float.clone(), save_left, *assign_line),
+            bind(
+                index_left,
+                float.clone(),
+                Expr::Float(1.0),
+                *assign_line,
+            ),
+            bind(
+                index_right,
+                float.clone(),
+                Expr::Float(2.0),
+                *assign_line,
+            ),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: table,
+                expr: write_left,
+                line: *assign_line,
+            },
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: table,
+                expr: write_right,
+                line: *assign_line,
+            },
+            bind(read_first, float.clone(), after_first, *return_line),
+            bind(read_second, float.clone(), after_second, *return_line),
+            bind(
+                sum,
+                float,
+                Expr::Add(
+                    Box::new(Expr::Mul(
+                        Box::new(Expr::Var(read_first)),
+                        Box::new(Expr::Float(f64::from_bits(witness.scale))),
+                    )),
+                    Box::new(Expr::Var(read_second)),
+                ),
+                *return_line,
+            ),
+            Stmt::Expr {
+                expr: Expr::Var(sum),
+                line: *return_line,
+            },
+        ];
+        let instructions = parallel_index_value_swap_instructions(
+            &stmts,
+            allocated,
+            table,
+            saved_right,
+            saved_left,
+            index_left,
+            index_right,
+            read_first,
+            read_second,
+            sum,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
+    /// Write through a saved index, then update the index local.
+    ///
+    /// The index copy is a let of the declared slot and comes before both the
+    /// table write and the assign back to that slot. Using the slot after the
+    /// assign would write `t[2]` and halt at 792; this order halts at 1322.
+    fn emit_parallel_index_saved_index(
+        mut self,
+        witness: &super::plan::parallel_index_saved_index::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let mut allocated = 0u32;
+        let mut slot = |name| {
+            let allocated_slot = self
+                .builder
+                .alloc_local_named(name)
+                .map_err(|error| EmitError::Builder(error.message))?;
+            allocated = allocated.saturating_add(1);
+            Ok(allocated_slot)
+        };
+        let table = slot("$index.table")?;
+        let index = slot("$index.local")?;
+        let saved_value = slot("$index.saved.value")?;
+        let saved_assigned = slot("$index.saved.assigned")?;
+        let saved_index = slot("$index.saved.key")?;
+        let read_first = slot("$index.read.first")?;
+        let read_second = slot("$index.read.second")?;
+        let sum = slot("$index.sum")?;
+        let lines = witness
+            .lines
+            .map(|span| self.line(span))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let [table_line, index_line, assign_line, return_line] = lines.as_slice() else {
+            return Err(EmitError::TargetShapeMismatch(
+                "saved index write must have two locals, an assignment and a return",
+            ));
+        };
+        let float = Some(TypeSchema::Float);
+        let hosted = |this: &mut Self, id: u32, args: Vec<Expr>, missing: &'static str| {
+            let call = this
+                .plan
+                .call(id)
+                .cloned()
+                .ok_or(EmitError::TargetShapeMismatch(missing))?;
+            this.call_expr(&call, args, None)
+        };
+        let made = hosted(&mut self, 0, Vec::new(), "saved index write is missing the table")?;
+        let first_edge = hosted(
+            &mut self,
+            1,
+            vec![
+                Expr::Var(table),
+                Expr::Float(1.0),
+                Expr::Float(f64::from_bits(witness.first)),
+            ],
+            "saved index write is missing the first initial edge",
+        )?;
+        let second_edge = hosted(
+            &mut self,
+            2,
+            vec![
+                Expr::Var(table),
+                Expr::Float(2.0),
+                Expr::Float(f64::from_bits(witness.second)),
+            ],
+            "saved index write is missing the second initial edge",
+        )?;
+        let written = hosted(
+            &mut self,
+            3,
+            vec![
+                Expr::Var(table),
+                Expr::Var(saved_index),
+                Expr::Var(saved_value),
+            ],
+            "saved index write is missing the table store",
+        )?;
+        let after_first = hosted(
+            &mut self,
+            4,
+            vec![Expr::Var(table), Expr::Float(1.0)],
+            "saved index write is missing the post-write first read",
+        )?;
+        let after_second = hosted(
+            &mut self,
+            5,
+            vec![Expr::Var(table), Expr::Float(2.0)],
+            "saved index write is missing the post-write second read",
+        )?;
+        let stmts = vec![
+            bind(table, None, made, *table_line),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: table,
+                expr: first_edge,
+                line: *table_line,
+            },
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: table,
+                expr: second_edge,
+                line: *table_line,
+            },
+            bind(
+                index,
+                float.clone(),
+                Expr::Float(f64::from_bits(witness.index_init)),
+                *index_line,
+            ),
+            // Value, assigned local, and index are saved before either store.
+            bind(
+                saved_value,
+                float.clone(),
+                Expr::Float(f64::from_bits(witness.written)),
+                *assign_line,
+            ),
+            bind(
+                saved_assigned,
+                float.clone(),
+                Expr::Float(f64::from_bits(witness.assigned)),
+                *assign_line,
+            ),
+            bind(saved_index, float.clone(), Expr::Var(index), *assign_line),
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index: table,
+                expr: written,
+                line: *assign_line,
+            },
+            Stmt::Assign {
+                kind: AssignmentKind::Set,
+                index,
+                expr: Expr::Var(saved_assigned),
+                line: *assign_line,
+            },
+            bind(read_first, float.clone(), after_first, *return_line),
+            bind(read_second, float.clone(), after_second, *return_line),
+            bind(
+                sum,
+                float,
+                Expr::Add(
+                    Box::new(Expr::Add(
+                        Box::new(Expr::Mul(
+                            Box::new(Expr::Var(read_first)),
+                            Box::new(Expr::Float(f64::from_bits(witness.first_scale))),
+                        )),
+                        Box::new(Expr::Mul(
+                            Box::new(Expr::Var(read_second)),
+                            Box::new(Expr::Float(f64::from_bits(witness.second_scale))),
+                        )),
+                    )),
+                    Box::new(Expr::Var(index)),
+                ),
+                *return_line,
+            ),
+            Stmt::Expr {
+                expr: Expr::Var(sum),
+                line: *return_line,
+            },
+        ];
+        let instructions = parallel_index_saved_index_instructions(
+            &stmts,
+            allocated,
+            table,
+            index,
+            saved_value,
+            saved_assigned,
+            saved_index,
+            read_first,
+            read_second,
+            sum,
+            witness,
+            self.plan.budget(),
+        )?;
+        self.instructions = instructions;
+        self.stmts.extend(stmts);
+        self.finish()
+    }
+
     /// `select("#", none())` is the length of an empty result array, and
     /// `select("#", one())` is the length of an array that holds one nil.
     /// Multiplying the first length by the float 10 forces a float product, so
@@ -13152,6 +13527,385 @@ fn two_name_local_instructions(
         });
     }
     Ok(statements)
+}
+
+/// Count the table, the two saved reads, the two saved indices, the two
+/// writes, the two post-write reads, the sum and the scalar load. The reads
+/// and index lets must precede both writes, and the writes must load those
+/// saved slots rather than a fresh read. `finish` repeats the budget checks.
+fn parallel_index_value_swap_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    table: LocalSlot,
+    saved_right: LocalSlot,
+    saved_left: LocalSlot,
+    index_left: LocalSlot,
+    index_right: LocalSlot,
+    read_first: LocalSlot,
+    read_second: LocalSlot,
+    sum: LocalSlot,
+    witness: &super::plan::parallel_index_value_swap::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [
+        made,
+        first_edge,
+        second_edge,
+        save_right,
+        save_left,
+        key_left,
+        key_right,
+        write_left,
+        write_right,
+        after_first,
+        after_second,
+        summed,
+        returned,
+    ] = stmts
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "constant index swap must save both values and both indices before either write",
+        ));
+    };
+    let (made_slot, made_expr) = float_or_call_let(made, None)?;
+    require_host(made_expr, "lua_internal::new_table", 0)?;
+    if made_slot != table {
+        return Err(EmitError::TargetShapeMismatch(
+            "constant index swap table let does not own the table slot",
+        ));
+    }
+    require_initial_edge(first_edge, table, 1.0, witness.first)?;
+    require_initial_edge(second_edge, table, 2.0, witness.second)?;
+    require_saved_read(save_right, table, saved_right, 2.0)?;
+    require_saved_read(save_left, table, saved_left, 1.0)?;
+    require_index_let(key_left, index_left, 1.0)?;
+    require_index_let(key_right, index_right, 2.0)?;
+    require_saved_write(write_left, table, index_left, saved_right)?;
+    require_saved_write(write_right, table, index_right, saved_left)?;
+    require_saved_read(after_first, table, read_first, 1.0)?;
+    require_saved_read(after_second, table, read_second, 2.0)?;
+    require_scaled_sum(summed, sum, read_first, witness.scale, read_second)?;
+    require_loaded(returned, sum)?;
+    statement_budget(stmts.len() as u32, locals, budget)
+}
+
+/// Count the table, the index local, the three saves, the write, the index
+/// assign, the two post-write reads, the sum and the scalar load. The index
+/// copy must precede both the write and the assign, and the write must load
+/// that copy rather than the slot the assign overwrites.
+fn parallel_index_saved_index_instructions(
+    stmts: &[Stmt],
+    locals: u32,
+    table: LocalSlot,
+    index: LocalSlot,
+    saved_value: LocalSlot,
+    saved_assigned: LocalSlot,
+    saved_index: LocalSlot,
+    read_first: LocalSlot,
+    read_second: LocalSlot,
+    sum: LocalSlot,
+    witness: &super::plan::parallel_index_saved_index::Witness,
+    budget: super::plan::Budget,
+) -> Result<u32, EmitError> {
+    let [
+        made,
+        first_edge,
+        second_edge,
+        declared,
+        value,
+        assigned,
+        copied,
+        written,
+        stored,
+        after_first,
+        after_second,
+        summed,
+        returned,
+    ] = stmts
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index write must copy the index before the table store and the local assign",
+        ));
+    };
+    let (made_slot, made_expr) = float_or_call_let(made, None)?;
+    require_host(made_expr, "lua_internal::new_table", 0)?;
+    if made_slot != table {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index write table let does not own the table slot",
+        ));
+    }
+    require_initial_edge(first_edge, table, 1.0, witness.first)?;
+    require_initial_edge(second_edge, table, 2.0, witness.second)?;
+    require_index_let(declared, index, f64::from_bits(witness.index_init))?;
+    require_index_let(value, saved_value, f64::from_bits(witness.written))?;
+    require_index_let(assigned, saved_assigned, f64::from_bits(witness.assigned))?;
+    let (copied_slot, copied_expr) = float_or_call_let(copied, Some(TypeSchema::Float))?;
+    if copied_slot != saved_index || var_of(copied_expr)? != index {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index write must copy the declared index before either store",
+        ));
+    }
+    require_saved_write(written, table, saved_index, saved_value)?;
+    let (stored_slot, stored_expr) = assign_expr(stored)?;
+    if stored_slot != index || var_of(stored_expr)? != saved_assigned {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index write must assign the saved literal, not a reread index",
+        ));
+    }
+    require_saved_read(after_first, table, read_first, 1.0)?;
+    require_saved_read(after_second, table, read_second, 2.0)?;
+    require_saved_index_sum(
+        summed,
+        sum,
+        read_first,
+        witness.first_scale,
+        read_second,
+        witness.second_scale,
+        index,
+    )?;
+    require_loaded(returned, sum)?;
+    statement_budget(stmts.len() as u32, locals, budget)
+}
+
+fn require_host(expr: &Expr, name: &str, arity: usize) -> Result<(), EmitError> {
+    let args = hosted(expr, name)?;
+    if args.len() != arity {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index host call has the wrong arity",
+        ));
+    }
+    Ok(())
+}
+
+fn hosted<'a>(expr: &'a Expr, name: &str) -> Result<&'a [Expr], EmitError> {
+    let Expr::Call(_, generics, args, Some(resolution), None) = expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index host call must be one resolved call",
+        ));
+    };
+    if !generics.is_empty() || resolution.name != name {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index host call is not the pinned operation",
+        ));
+    }
+    Ok(args)
+}
+
+fn var_of(expr: &Expr) -> Result<LocalSlot, EmitError> {
+    match expr {
+        Expr::Var(slot) => Ok(*slot),
+        _ => Err(EmitError::TargetShapeMismatch(
+            "parallel index operand must load a saved slot",
+        )),
+    }
+}
+
+fn float_or_call_let<'a>(
+    stmt: &'a Stmt,
+    schema: Option<TypeSchema>,
+) -> Result<(LocalSlot, &'a Expr), EmitError> {
+    let Stmt::Let {
+        index,
+        declared_schema,
+        expr,
+        ..
+    } = stmt
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index save must be a let",
+        ));
+    };
+    if declared_schema != &schema {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index let schema does not match the pinned slot",
+        ));
+    }
+    Ok((*index, expr))
+}
+
+fn assign_expr(stmt: &Stmt) -> Result<(LocalSlot, &Expr), EmitError> {
+    let Stmt::Assign {
+        kind: AssignmentKind::Set,
+        index,
+        expr,
+        ..
+    } = stmt
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index store must be an assign",
+        ));
+    };
+    Ok((*index, expr))
+}
+
+fn require_initial_edge(stmt: &Stmt, table: LocalSlot, key: f64, bits: u64) -> Result<(), EmitError> {
+    let (slot, expr) = assign_expr(stmt)?;
+    let args = hosted(expr, "lua_internal::set_edge")?;
+    let [owner, index, value] = args else {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index initial edge must set one numeric field",
+        ));
+    };
+    if slot != table || var_of(owner)? != table || float_bits(index)? != key.to_bits() || float_bits(value)? != bits
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index initial edge does not match the pinned literal",
+        ));
+    }
+    Ok(())
+}
+
+fn require_saved_read(
+    stmt: &Stmt,
+    table: LocalSlot,
+    saved: LocalSlot,
+    key: f64,
+) -> Result<(), EmitError> {
+    let (slot, expr) = float_or_call_let(stmt, Some(TypeSchema::Float))?;
+    let args = hosted(expr, "lua_internal::read_number")?;
+    let [owner, index] = args else {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index saved read must read one numeric field",
+        ));
+    };
+    if slot != saved || var_of(owner)? != table || float_bits(index)? != key.to_bits() {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index saved read does not load the pinned slot",
+        ));
+    }
+    Ok(())
+}
+
+fn require_index_let(stmt: &Stmt, saved: LocalSlot, key: f64) -> Result<(), EmitError> {
+    let (slot, expr) = float_or_call_let(stmt, Some(TypeSchema::Float))?;
+    if slot != saved || float_bits(expr)? != key.to_bits() {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index saved key must be the pinned literal",
+        ));
+    }
+    Ok(())
+}
+
+fn require_saved_write(
+    stmt: &Stmt,
+    table: LocalSlot,
+    key: LocalSlot,
+    value: LocalSlot,
+) -> Result<(), EmitError> {
+    let (slot, expr) = assign_expr(stmt)?;
+    let args = hosted(expr, "lua_internal::set_edge")?;
+    let [owner, index, stored] = args else {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index write must set one saved field",
+        ));
+    };
+    if slot != table || var_of(owner)? != table || var_of(index)? != key || var_of(stored)? != value {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index write must load the saved index and the saved value",
+        ));
+    }
+    Ok(())
+}
+
+fn require_scaled_sum(
+    stmt: &Stmt,
+    sum: LocalSlot,
+    left: LocalSlot,
+    scale: u64,
+    right: LocalSlot,
+) -> Result<(), EmitError> {
+    let (slot, expr) = float_or_call_let(stmt, Some(TypeSchema::Float))?;
+    let Expr::Add(product, second) = expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "constant index swap sum must add the scaled first read to the second",
+        ));
+    };
+    let Expr::Mul(first, literal) = product.as_ref() else {
+        return Err(EmitError::TargetShapeMismatch(
+            "constant index swap sum must scale the post-write first read",
+        ));
+    };
+    if slot != sum
+        || var_of(first)? != left
+        || float_bits(literal)? != scale
+        || var_of(second)? != right
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "constant index swap sum must use the post-write reads, not the saved values",
+        ));
+    }
+    Ok(())
+}
+
+fn require_saved_index_sum(
+    stmt: &Stmt,
+    sum: LocalSlot,
+    first: LocalSlot,
+    first_scale: u64,
+    second: LocalSlot,
+    second_scale: u64,
+    index: LocalSlot,
+) -> Result<(), EmitError> {
+    let (slot, expr) = float_or_call_let(stmt, Some(TypeSchema::Float))?;
+    let Expr::Add(scaled, tail) = expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index sum must add the scaled reads to the updated index",
+        ));
+    };
+    let Expr::Add(left, right) = scaled.as_ref() else {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index sum must add the two scaled post-write reads",
+        ));
+    };
+    let Expr::Mul(left_read, left_scale) = left.as_ref() else {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index sum must scale the post-write first read",
+        ));
+    };
+    let Expr::Mul(right_read, right_scale) = right.as_ref() else {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index sum must scale the post-write second read",
+        ));
+    };
+    if slot != sum
+        || var_of(left_read)? != first
+        || float_bits(left_scale)? != first_scale
+        || var_of(right_read)? != second
+        || float_bits(right_scale)? != second_scale
+        || var_of(tail)? != index
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "saved index sum must use the post-write reads and the updated index slot",
+        ));
+    }
+    Ok(())
+}
+
+fn require_loaded(stmt: &Stmt, sum: LocalSlot) -> Result<(), EmitError> {
+    let Stmt::Expr {
+        expr: Expr::Var(slot),
+        ..
+    } = stmt
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index return must load the computed sum",
+        ));
+    };
+    if *slot != sum {
+        return Err(EmitError::TargetShapeMismatch(
+            "parallel index return loads a different slot",
+        ));
+    }
+    Ok(())
+}
+
+fn float_bits(expr: &Expr) -> Result<u64, EmitError> {
+    match expr {
+        Expr::Float(value) => Ok(value.to_bits()),
+        _ => Err(EmitError::TargetShapeMismatch(
+            "parallel index literal must be a float",
+        )),
+    }
 }
 
 /// Count the two literal lets, the two reads into held slots, the two

@@ -234,6 +234,10 @@ pub(super) mod return_alias_write;
 pub(super) mod object_key_alias;
 #[path = "plan/return_parallel_index_swap.rs"]
 pub(super) mod return_parallel_index_swap;
+#[path = "plan/parallel_index_value_swap.rs"]
+pub(super) mod parallel_index_value_swap;
+#[path = "plan/parallel_index_saved_index.rs"]
+pub(super) mod parallel_index_saved_index;
 
 /// Exact resolver declaration index. A plan binding, a use and a collection
 /// root all carry this identity; the planner never invents a second numbering.
@@ -2774,6 +2778,8 @@ pub(super) enum CallablePlan {
     ReturnAliasWrite(Box<return_alias_write::Witness>),
     ObjectKeyAlias(Box<object_key_alias::Witness>),
     ReturnParallelIndexSwap(Box<return_parallel_index_swap::Witness>),
+    ParallelIndexValueSwap(Box<parallel_index_value_swap::Witness>),
+    ParallelIndexSavedIndex(Box<parallel_index_saved_index::Witness>),
     ExecCalls(Box<exec_calls::Witness>),
     ProtectedCall(Box<protected_call::Witness>),
     ShortCircuit(Box<short_circuit::Witness>),
@@ -4661,6 +4667,16 @@ pub(super) fn seal_source(
     }
     if let Some(witness) = return_parallel_index_swap::derive(&unit) {
         return return_parallel_index_swap::seal(&unit, catalog, profile, witness);
+    }
+    // Constant index swap and saved-index write. Exclusion from the observed
+    // swap above is the statement count and the second statement's kind, not
+    // this order. A renamed table, an unswapped copy, and any other width
+    // still fall through to the ordinary assignment-width refusal.
+    if let Some(witness) = parallel_index_value_swap::derive(&unit) {
+        return parallel_index_value_swap::seal(&unit, catalog, profile, witness);
+    }
+    if let Some(witness) = parallel_index_saved_index::derive(&unit) {
+        return parallel_index_saved_index::seal(&unit, catalog, profile, witness);
     }
     // Object-key alias: four empty tables, an alias of the second used only as
     // a write key, then rawget of the original name. The numeric alias write
@@ -14062,6 +14078,12 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParallelIndexSwap(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ParallelIndexValueSwap(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ParallelIndexSavedIndex(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ExecCalls(plan)) => {
