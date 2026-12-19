@@ -1617,6 +1617,72 @@ return 41
         assert!(alias_tables.iter().all(|table| table.domain() == alias_tables[0].domain()));
     }
 
+    /// A local named `_ENV` makes `rawget` a field of that environment, so the
+    /// object-key alias seal declines and the ordinary planner keeps its alias
+    /// refusal. The plan message cites the initializer name. The entry then
+    /// reports the first line of that statement. Both spans come from the
+    /// rewritten fixture bytes.
+    #[test]
+    fn object_key_alias_with_local_env_keeps_the_alias_refusal() {
+        let fixture = std::fs::read_to_string(fixture("strict-object-key/alias-original.lua"))
+            .expect("alias fixture");
+        assert_eq!(
+            fixture.matches("absent").count(),
+            1,
+            "absent must be the one unused local"
+        );
+        let source = fixture.replacen("absent", "_ENV", 1);
+        let marker = "= original";
+        let start = source.find(marker).expect("alias initializer") + "= ".len();
+        let end = start + "original".len();
+        assert_eq!(&source[start..end], "original");
+        let line_start = source[..start]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let line_end = source[start..]
+            .find('\n')
+            .map(|offset| start + offset)
+            .unwrap_or(source.len());
+        let error = match vm::compile_source_with_flavor_and_options(
+            &source,
+            SourceFlavor::Lua,
+            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+        ) {
+            Ok(_) => panic!("local _ENV must not take the object-key alias seal"),
+            Err(error) => error,
+        };
+        let parse = match error {
+            vm::SourcePathError::Source(vm::SourceError::Parse(parse))
+            | vm::SourcePathError::SourceWithMap {
+                error: vm::SourceError::Parse(parse),
+                ..
+            } => parse,
+            other => panic!("expected a plan refusal, got {other:?}"),
+        };
+        let span_text = format!("Plan refusal at bytes {start}..{end} ");
+        assert!(
+            parse.message.starts_with(&span_text),
+            "{source}\n{}",
+            parse.message
+        );
+        assert!(
+            parse.message.contains(
+                "UnsupportedExpression { shape: \"local initializer aliases another local\" }"
+            ),
+            "{source}\n{}",
+            parse.message
+        );
+        let span = parse.span.expect("plan span");
+        assert_eq!(span.lo, line_start, "{source}\n{}", parse.message);
+        assert_eq!(span.hi, line_end, "{source}\n{}", parse.message);
+        assert_eq!(
+            parse.line,
+            source[..start].matches('\n').count() + 1,
+            "{source}"
+        );
+    }
+
     #[test]
     fn weak_value_self_cycle_collects_while_keep_alive_survives() {
         let mut vm = run_source(ADMITTED_WEAK_VALUE_CYCLE);
