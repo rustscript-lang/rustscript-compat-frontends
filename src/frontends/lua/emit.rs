@@ -268,6 +268,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         )),
         Some(CallablePlan::PendingTableArgument(plan)) => emitter.emit_pending_table_argument(plan),
         Some(CallablePlan::ReturnLiteralQuotient(plan)) => emitter.emit_return_literal_quotient(plan),
+        Some(CallablePlan::ReturnLiteralConcatChain(plan)) => {
+            emitter.emit_return_literal_concat_chain(plan)
+        }
         Some(CallablePlan::ReturnNegatedLiteralMod(plan)) => {
             emitter.emit_return_negated_literal_mod(plan)
         }
@@ -6884,6 +6887,32 @@ impl<'a> Emitter<'a> {
             Box::new(Expr::Float(f64::from_bits(witness.dividend))),
             Box::new(Expr::Float(f64::from_bits(witness.divisor))),
         );
+        self.emit_scalar(line, expr)
+    }
+
+    /// Emit `"a" .. ("b" .. "c")`. Call 0 is the inner concatenation and is the
+    /// right operand, so it runs first. The three literals stay separate.
+    fn emit_return_literal_concat_chain(
+        mut self,
+        witness: &super::plan::return_literal_concat_chain::Witness,
+    ) -> Result<FrontendIr, EmitError> {
+        let line = self.line(witness.line)?;
+        let inner = self.call(super::plan::return_literal_concat_chain::INNER_CALL)?;
+        let outer = self.call(super::plan::return_literal_concat_chain::OUTER_CALL)?;
+        let inner_expr = self.call_expr(
+            inner,
+            vec![
+                Expr::String(witness.mid.clone()),
+                Expr::String(witness.right.clone()),
+            ],
+            None,
+        )?;
+        let expr = self.call_expr(
+            outer,
+            vec![Expr::String(witness.left.clone()), inner_expr],
+            None,
+        )?;
+        return_literal_concat_chain_shape(&expr, witness)?;
         self.emit_scalar(line, expr)
     }
 
@@ -16589,6 +16618,48 @@ fn return_local_self_remainder_instructions(
         });
     }
     Ok(statements)
+}
+
+/// The outer call's left operand is the left literal and its right operand is
+/// the inner `concat_strings` call. A left-associative nesting, a folded
+/// literal, or a reordered operand is not this shape.
+fn return_literal_concat_chain_shape(
+    expr: &Expr,
+    witness: &super::plan::return_literal_concat_chain::Witness,
+) -> Result<(), EmitError> {
+    let Expr::Call(_, generics, args, Some(resolution), None) = expr else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return of \"a\" .. \"b\" .. \"c\" must be one concat_strings call, not a folded literal",
+        ));
+    };
+    if !generics.is_empty() || resolution.name != super::host_owner::CONCAT_STRINGS {
+        return Err(EmitError::TargetShapeMismatch(
+            "return of \"a\" .. \"b\" .. \"c\" must call concat_strings",
+        ));
+    }
+    let [Expr::String(left), Expr::Call(_, inner_generics, inner_args, Some(inner), None)] =
+        args.as_slice()
+    else {
+        return Err(EmitError::TargetShapeMismatch(
+            "return of \"a\" .. \"b\" .. \"c\" must concatenate the left literal with the inner call",
+        ));
+    };
+    let [Expr::String(mid), Expr::String(right)] = inner_args.as_slice() else {
+        return Err(EmitError::TargetShapeMismatch(
+            "the inner concatenation must be two literals, not a folded result",
+        ));
+    };
+    if !inner_generics.is_empty()
+        || inner.name != super::host_owner::CONCAT_STRINGS
+        || left != &witness.left
+        || mid != &witness.mid
+        || right != &witness.right
+    {
+        return Err(EmitError::TargetShapeMismatch(
+            "the inner concatenation must be concat_strings of \"b\" and \"c\"",
+        ));
+    }
+    Ok(())
 }
 
 /// Count the declaration let, the multiply stored back into that slot and the

@@ -226,6 +226,8 @@ mod compiler_lua_terminal_two_local_cmp_assign_tests;
 
 #[path = "compiler/compiler_lua_terminal_local_concat_assign_tests.rs"]
 mod compiler_lua_terminal_local_concat_assign_tests;
+#[path = "compiler/compiler_lua_return_literal_concat_chain_tests.rs"]
+mod compiler_lua_return_literal_concat_chain_tests;
 
 #[path = "compiler/compiler_lua_terminal_two_local_concat_assign_tests.rs"]
 mod compiler_lua_terminal_two_local_concat_assign_tests;
