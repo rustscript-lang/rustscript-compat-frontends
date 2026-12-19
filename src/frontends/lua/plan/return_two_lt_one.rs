@@ -8,14 +8,16 @@
 //!
 //! Exclusion is the `<` operator and the two canonical integers, not
 //! dispatch order. `return 1 < 2` has the operands reversed, so the
-//! one-less-than-two seal owns it. `>`, `<=`, `>=`, `==`, `~=`, `+`,
+//! one-less-than-two seal owns it. `return 1 > 2` is the
+//! one-greater-than-two seal, so it is not a near miss of this one.
+//! `>`, `<=`, `>=`, `==`, `~=`, `+`,
 //! `and`, `or`, and `not` are different operators. Another integer pair,
 //! a second comparison, and a spacing change are different chunks. The
 //! terminal less-than seal requires two locals and an if, so it cannot
 //! own this return.
 //!
 //! Four near misses stay with the ordinary planner, and none is adapted:
-//! `return 3 < 1`, `return 1 > 2`, `return 2 <= 1`, and `return 1 + 1`.
+//! `return 3 < 1`, `return 3 > 1`, `return 2 <= 1`, and `return 1 + 1`.
 //! Each stays `UnsupportedExpression { shape: "non-call return value" }`.
 //! `return (42)` and `return -42` are a parenthesis and a unary minus, so
 //! they are not this shape either.
