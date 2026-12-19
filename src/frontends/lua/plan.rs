@@ -230,6 +230,8 @@ pub(super) mod return_zero_and_string;
 pub(super) mod return_list_index;
 #[path = "plan/return_alias_write.rs"]
 pub(super) mod return_alias_write;
+#[path = "plan/object_key_alias.rs"]
+pub(super) mod object_key_alias;
 #[path = "plan/return_parallel_index_swap.rs"]
 pub(super) mod return_parallel_index_swap;
 
@@ -2770,6 +2772,7 @@ pub(super) enum CallablePlan {
     ReturnZeroAndString(Box<return_zero_and_string::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
     ReturnAliasWrite(Box<return_alias_write::Witness>),
+    ObjectKeyAlias(Box<object_key_alias::Witness>),
     ReturnParallelIndexSwap(Box<return_parallel_index_swap::Witness>),
     ExecCalls(Box<exec_calls::Witness>),
     ProtectedCall(Box<protected_call::Witness>),
@@ -4658,6 +4661,13 @@ pub(super) fn seal_source(
     }
     if let Some(witness) = return_parallel_index_swap::derive(&unit) {
         return return_parallel_index_swap::seal(&unit, catalog, profile, witness);
+    }
+    // Object-key alias: four empty tables, an alias of the second used only as
+    // a write key, then rawget of the original name. The numeric alias write
+    // above is a different statement shape. A weak-table alias receiver and an
+    // ipairs alias do not match, so they keep the ordinary refusal.
+    if let Some(witness) = object_key_alias::derive(&unit) {
+        return object_key_alias::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14045,6 +14055,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnAliasWrite(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ObjectKeyAlias(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnParallelIndexSwap(plan)) => {
