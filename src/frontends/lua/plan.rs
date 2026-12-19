@@ -240,6 +240,8 @@ pub(super) mod return_zero_and_string;
 pub(super) mod return_nil_or_string;
 #[path = "plan/return_false_or_string.rs"]
 pub(super) mod return_false_or_string;
+#[path = "plan/return_true_or_string.rs"]
+pub(super) mod return_true_or_string;
 #[path = "plan/return_true_and_string.rs"]
 pub(super) mod return_true_and_string;
 #[path = "plan/return_false_and_string.rs"]
@@ -2805,6 +2807,7 @@ pub(super) enum CallablePlan {
     ReturnZeroAndString(Box<return_zero_and_string::Witness>),
     ReturnNilOrString(Box<return_nil_or_string::Witness>),
     ReturnFalseOrString(Box<return_false_or_string::Witness>),
+    ReturnTrueOrString(Box<return_true_or_string::Witness>),
     ReturnTrueAndString(Box<return_true_and_string::Witness>),
     ReturnFalseAndString(Box<return_false_and_string::Witness>),
     ReturnListIndex(Box<return_list_index::Witness>),
@@ -4738,7 +4741,8 @@ pub(super) fn seal_source(
     // is or, and the right leaf is the short string "yes". `return 0 and "yes"`
     // has an integer left and an and, so the seal above keeps it. The exact
     // `return false or "yes"` is the seal below. The exact
-    // `return false and "yes"` is a later and seal. Another string and
+    // `return true or "yes"` is a later or seal: its left is true, not nil.
+    // The exact `return false and "yes"` is a later and seal. Another string and
     // `return 1 + 1` do not match. This check is after the producer prefix
     // gate: a one-statement return has no local function, so that gate does
     // not own it. Exclusion is the nil, the or, and the string, not this
@@ -4749,25 +4753,39 @@ pub(super) fn seal_source(
     // `return false or "yes"` is one return. The left leaf is false, the
     // operator is or, and the right leaf is the short string "yes". Nil is
     // the seal above. An integer zero, another string, and `return 1 + 1`
-    // do not match. An and does not match this or. The exact
-    // `return true and "yes"` and `return false and "yes"` are later and
-    // seals. This check is after the producer prefix gate: a
-    // one-statement return has no local function, so that gate does not own
-    // it. Exclusion is the false, the or, and the string, not this order. A
-    // near miss falls through and keeps the original refusal.
+    // do not match. The exact `return true or "yes"` is the next seal. Its
+    // left is true, so this false left does not match it. An and does not
+    // match this or. The exact `return true and "yes"` and
+    // `return false and "yes"` are later and seals. This check is after the
+    // producer prefix gate: a one-statement return has no local function, so
+    // that gate does not own it. Exclusion is the false, the or, and the
+    // string, not this order. A near miss falls through and keeps the
+    // original refusal.
     if let Some(witness) = return_false_or_string::derive(&unit) {
         return return_false_or_string::seal(&unit, catalog, profile, witness);
+    }
+    // `return true or "yes"` is one return. The left leaf is true, the
+    // operator is or, and the right leaf is the short string "yes". False is
+    // the seal above. Nil is an earlier or seal. An and does not match this
+    // or. An integer zero, another string, and `return 1 + 1` do not match.
+    // The exact `return true and "yes"` and `return false and "yes"` are
+    // later and seals. This check is after the producer prefix gate: a
+    // one-statement return has no local function, so that gate does not own
+    // it. Exclusion is the true, the or, and the string, not this order. A
+    // near miss falls through and keeps the original refusal.
+    if let Some(witness) = return_true_or_string::derive(&unit) {
+        return return_true_or_string::seal(&unit, catalog, profile, witness);
     }
     // `return true and "yes"` is one return. The left leaf is true, the
     // operator is and, and the right leaf is the short string "yes". False,
     // nil, or, an integer zero, and another string do not match. The seals
-    // above keep `return 0 and "yes"`, `return nil or "yes"`, and
-    // `return false or "yes"`. The exact `return false and "yes"` is the
-    // seal below. `return 1 + 1` does not match. This check is
-    // after the producer prefix gate: a one-statement return has no local
-    // function, so that gate does not own it. Exclusion is the true, the
-    // and, and the string, not this order. A near miss falls through and
-    // keeps the original refusal.
+    // above keep `return 0 and "yes"`, `return nil or "yes"`,
+    // `return false or "yes"`, and `return true or "yes"`. The exact
+    // `return false and "yes"` is the seal below. `return 1 + 1` does not
+    // match. This check is after the producer prefix gate: a one-statement
+    // return has no local function, so that gate does not own it. Exclusion
+    // is the true, the and, and the string, not this order. A near miss
+    // falls through and keeps the original refusal.
     if let Some(witness) = return_true_and_string::derive(&unit) {
         return return_true_and_string::seal(&unit, catalog, profile, witness);
     }
@@ -4775,11 +4793,12 @@ pub(super) fn seal_source(
     // operator is and, and the right leaf is the short string "yes". True,
     // nil, or, an integer zero, and another string do not match. The seals
     // above keep `return 0 and "yes"`, `return nil or "yes"`,
-    // `return false or "yes"`, and `return true and "yes"`. `return 1 + 1`
-    // does not match. This check is after the producer prefix gate: a
-    // one-statement return has no local function, so that gate does not own
-    // it. Exclusion is the false, the and, and the string, not this order.
-    // A near miss falls through and keeps the original refusal.
+    // `return false or "yes"`, `return true or "yes"`, and
+    // `return true and "yes"`. `return 1 + 1` does not match. This check is
+    // after the producer prefix gate: a one-statement return has no local
+    // function, so that gate does not own it. Exclusion is the false, the
+    // and, and the string, not this order. A near miss falls through and
+    // keeps the original refusal.
     if let Some(witness) = return_false_and_string::derive(&unit) {
         return return_false_and_string::seal(&unit, catalog, profile, witness);
     }
@@ -14249,6 +14268,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnFalseOrString(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnTrueOrString(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnTrueAndString(plan)) => {
