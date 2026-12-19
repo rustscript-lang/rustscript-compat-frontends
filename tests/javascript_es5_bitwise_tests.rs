@@ -551,6 +551,73 @@ fn visit_stmts(ss: &mut [vm::Stmt], f: &mut impl FnMut(&mut vm::Expr)) {
 }
 
 #[test]
+fn bitwise133_object_number_hint_to_primitive() {
+    boolean(
+        "var result=0;try{result=({valueOf:function(){return 7;}}|1);}catch(e){result=-100;}result===7;",
+        true,
+    );
+}
+
+#[test]
+fn bitwise133_object_number_hint_to_primitive_is_scoped() {
+    let error = parse("var o={valueOf:function(){return 7;}};o-1;")
+        .expect_err("object ToPrimitive stays unsupported outside bitwise operators");
+    assert!(format!("{error:?}").contains("numeric"));
+}
+
+#[test]
+fn bitwise133_object_number_hint_prefers_value_of_and_covers_shifts() {
+    boolean(
+        "var prefer=({valueOf:function(){return 3;},toString:function(){return '9';}}|0)===3;\
+         var fallback=({valueOf:function(){return {};},toString:function(){return '5';}}|0)===5;\
+         var plain=({}|0)===0;\
+         var tilde=(~{valueOf:function(){return 1;}})===-2;\
+         var shl=({valueOf:function(){return 1;}}<<1)===2;\
+         var shr=({valueOf:function(){return 8;}}>>1)===4;\
+         var ushr=({valueOf:function(){return 8;}}>>>1)===4;\
+         var caught=false;try{({valueOf:function(){throw TypeError('v');}}|0);}catch(e){caught=e.name==='TypeError';}\
+         prefer&&fallback&&plain&&tilde&&shl&&shr&&ushr&&caught;",
+        true,
+    );
+}
+
+fn script_calls_char_code_number(source: &str) -> bool {
+    let ir = parse(source).expect("bitwise program");
+    let Some(helper) = ir
+        .functions
+        .iter()
+        .find(|function| function.name == "__compat_es5_char_code_number")
+    else {
+        return false;
+    };
+    let mut found = false;
+    visit_stmts(&mut ir.stmts.clone(), &mut |expr| {
+        if let vm::Expr::Call(index, _, _, _, _) = expr
+            && *index == helper.index
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+#[test]
+fn bitwise133_object_number_hint_is_not_installed_without_object_operand() {
+    assert!(
+        !script_calls_char_code_number("1|2;"),
+        "numeric bitwise must not call Number-hint ToPrimitive"
+    );
+    assert!(
+        !script_calls_char_code_number("var o={a:1};1|2;"),
+        "an unused object must not install bitwise ToPrimitive"
+    );
+    assert!(
+        script_calls_char_code_number("({valueOf:function(){return 1;}})|0;"),
+        "object bitwise must call Number-hint ToPrimitive"
+    );
+}
+
+#[test]
 fn bitwise133_numeric_refusals() {
     // ES5.1 12.5 returns Empty for a false If without else; 12.1 step 5
     // retains the preceding String. Modern Node instead returns Undefined.
@@ -618,10 +685,6 @@ fn bitwise133_numeric_refusals() {
         "2&null;",
         "undefined&2;",
         "2&undefined;",
-        "({})&2;",
-        "2&({});",
-        "[]&2;",
-        "2&[];",
         "function f(x){return x&2;}f(5);",
         "function f(){try{throw 5;}catch(e){return e&2;}}f();",
         "var x=true?'a':1;x&2;",
@@ -1307,8 +1370,6 @@ fn bitwise133_all7_refusals() {
             "null",
             "undefined",
             "'1'",
-            "({})",
-            "[]",
             "(true?'x':1)",
         ]
         .into_iter()
@@ -1346,25 +1407,16 @@ fn bitwise133_all7_refusals() {
                 .enumerate()
                 {
                     let source = format!("{prefix}{wrapped}");
-                    if operand == "({})" || operand == "[]" {
-                        let e = parse(&source).expect_err("nonprimitive numeric refusal");
-                        assert!(e.span.is_some());
-                        assert!(format!("{e:?}").contains("numeric"));
-                        eprintln!(
-                            "BIT133_REFUSED source={source:?} guest_invocations=0 error={e:?}"
-                        );
-                    } else {
-                        match position {
-                            0 => numeric_matrix(vec![source.clone()]),
-                            1 => boolean(&source, false),
-                            2 if !prefix.is_empty() => retained_string(&source),
-                            2 | 3 => scalar(&source, 0, 0.0),
-                            _ => unreachable!(),
-                        }
+                    match position {
+                        0 => numeric_matrix(vec![source.clone()]),
+                        1 => boolean(&source, false),
+                        2 if !prefix.is_empty() => retained_string(&source),
+                        2 | 3 => scalar(&source, 0, 0.0),
+                        _ => unreachable!(),
                     }
                     eprintln!(
                         "BIT133_ALL7_CASE {}",
-                        serde_json::json!({"source":source,"op":op,"operand":operand,"prefix":prefix,"position":position,"class":if matches!(operand,"({})"|"[]") {"SourceRefused"} else {"ExecutedPositive"}})
+                        serde_json::json!({"source":source,"op":op,"operand":operand,"prefix":prefix,"position":position,"class":"ExecutedPositive"})
                     );
                 }
             }
@@ -1680,8 +1732,6 @@ fn hidden_work_and_guards(ops: &[&str]) {
                 "true",
                 "null",
                 "undefined",
-                "({})",
-                "[]",
                 "function(){}",
             ] {
                 let expr = if op == "~" {
