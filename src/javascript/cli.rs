@@ -72,6 +72,37 @@ pub fn javascript_es5_cli_host_services() -> CliHostServices<'static> {
         .with_vm_init(initialize)
 }
 
+/// Compile options for a source that may mention `Date.now`.
+///
+/// The catalog is the shared reference-array catalog plus
+/// `compat_date::now_ms`. Sources that never mention `Date.now` must keep
+/// using [`javascript_es5_cli_compile_options`]: this catalog is a different
+/// fingerprint and is only for the demand-gated clock.
+pub fn javascript_es5_date_now_compile_options() -> vm::CompileSourceFileOptions {
+    let catalog = super::date_clock::extend_catalog(
+        &crate::runtime::cli::reference_array_cli_effective_catalog(),
+    );
+    super::javascript_es5_compile_options().with_host_api_catalog(catalog)
+}
+
+fn date_now_registry(catalog: &vm::HostApiCatalog) -> vm::VmResult<HostFunctionRegistry> {
+    let mut registry = registry(catalog)?;
+    super::date_clock::date_now_host_module().install_from_catalog(&mut registry, catalog)?;
+    Ok(registry)
+}
+
+/// Same services as the ES5 CLI, plus the clock host. Pair with
+/// [`javascript_es5_date_now_compile_options`].
+pub fn javascript_es5_date_now_cli_host_services() -> CliHostServices<'static> {
+    let catalog = super::date_clock::extend_catalog(
+        &crate::runtime::cli::reference_array_cli_effective_catalog(),
+    );
+    let registry_catalog = Arc::clone(&catalog);
+    CliHostServices::new(catalog, move || date_now_registry(&registry_catalog))
+        .with_capture_certification()
+        .with_vm_init(initialize)
+}
+
 /// Compile an in-memory Script, retain opaque source authority, and install the
 /// same exact services as the file CLI. Compilation errors retain their concrete
 /// `SourcePathError` type in the boxed embedding boundary.
@@ -83,6 +114,24 @@ pub fn compile_javascript_es5_source(source: &str) -> Result<vm::Vm, Box<dyn std
     )?;
     let mut machine = issued.into_vm()?;
     assemble(&mut machine)?;
+    Ok(machine)
+}
+
+/// In-memory Script compiled against the `Date.now` catalog and registry.
+pub fn compile_javascript_es5_date_now_source(
+    source: &str,
+) -> Result<vm::Vm, Box<dyn std::error::Error>> {
+    let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
+        source,
+        super::javascript_es5_flavor(),
+        javascript_es5_date_now_compile_options(),
+    )?;
+    let mut machine = issued.into_vm()?;
+    let catalog = super::date_clock::extend_catalog(
+        &crate::runtime::cli::reference_array_cli_effective_catalog(),
+    );
+    date_now_registry(&catalog)?.bind_vm_cached(&mut machine)?;
+    initialize(&mut machine)?;
     Ok(machine)
 }
 

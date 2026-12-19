@@ -10342,10 +10342,11 @@ fn append_function_call(
         var(target),
         int(super::intrinsics::FUNCTION_PROTOTYPE_CODE),
     ));
-    // These methods ignore trailing actuals. They need thisArg, but do not
-    // need the argument vector copied by the source-function path. The gc
-    // adapter follows this route because the pinned API ignores call arguments.
-    let drops_actuals = or(
+    // These zero-arity methods ignore trailing actuals. They need thisArg,
+    // but do not need the argument vector copied by the source-function path.
+    // The gc adapter follows this route because the pinned API ignores call
+    // arguments.
+    let mut drops_actuals = or(
         eq(var(target), int(super::intrinsics::DATE_VALUE_OF_CODE)),
         or(
             eq(var(target), int(super::intrinsics::GC_CODE)),
@@ -10355,6 +10356,11 @@ fn append_function_call(
             ),
         ),
     );
+    if e.lower.date_now_used.get() {
+        // `Date.now` ignores trailing actuals. The comparison is the literal 371
+        // and is absent unless the source mentioned the method.
+        drops_actuals = or(drops_actuals, eq(var(target), int(371)));
+    }
     let accepts_args = or(
         eq(var(count), int(1)),
         or(var(forward_own_key), fixed_method.clone()),
@@ -10791,7 +10797,19 @@ fn append_function_apply(
             and(lt(int(1), var(count)), var(dense)),
         ),
         forward,
-        vec![fallback],
+        vec![if e.lower.date_now_used.get() {
+            branch(
+                and(
+                    eq(var(target), int(371)),
+                    and(eq(var(count), int(2)), var(dense)),
+                ),
+                invoke.clone(),
+                vec![fallback],
+                l,
+            )
+        } else {
+            fallback
+        }],
         l,
     );
     if super::super::global_binding::print_requested(&e.lower.globals) {

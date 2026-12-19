@@ -427,6 +427,7 @@ pub(crate) fn append_dispatch(
     // The RangeError rejection path writes the message row through the heap
     // write helper; every other dispatch arm still only reads or calls.
     let helper_write = lower.heap_ref(span)?.helper_write;
+    let date_now_host = lower.date_now_host;
     let mut e = Emit {
         lower,
         span,
@@ -824,6 +825,22 @@ pub(crate) fn append_dispatch(
                 out,
                 value::result_ok(
                     value::completion_return(call(print_api, vec![var(carrier), var(args)])),
+                    source_span,
+                ),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
+    if let Some(host) = date_now_host {
+        // Demand-gated `Date.now`. The comparison is the literal 371.
+        tail = vec![branch(
+            eq(var(code), int(371)),
+            vec![assign(
+                out,
+                value::result_ok(
+                    value::completion_return(value::number(num(call(host, vec![])))),
                     source_span,
                 ),
                 line,
