@@ -78,3 +78,27 @@ fn unused_date_now_is_not_required() {
         "{text}"
     );
 }
+
+#[test]
+fn date_now_and_new_date_zero_coexist() {
+    let direct = run("Date.now(); new Date(0);");
+    assert_eq!(field(&direct, "tag"), Value::Int(5), "{direct:?}");
+    assert!(boolean(
+        "var now = Date.now(); var d = new Date(0); var later = Date.now(); var proto = Object.getPrototypeOf(d); var method = proto.valueOf; typeof now === 'number' && now > 1000000000000 && !(later < now) && typeof d === 'object' && d.valueOf() === 0 && d.getTime() === 0 && method.length === 0 && method.call(d) === 0 && typeof new Date(0) === 'object';"
+    ));
+}
+
+#[test]
+fn local_date_shadow_next_to_date_now_call() {
+    let shadowed_only = "var Date = { now: function () { return 42; } }; Date.now() === 42;";
+    compile_source_with_flavor_and_options(
+        shadowed_only,
+        javascript_es5_flavor(),
+        javascript_es5_cli_compile_options(),
+    )
+    .expect("top-level var Date shadow keeps the clock gate off");
+    assert!(boolean(shadowed_only));
+    assert!(boolean(
+        "function shadowed() { var Date = { now: function () { return 42; } }; return Date.now(); } function shadowedCtor() { function Date() { 'use strict'; this.x = 7; } return typeof Date.now === 'undefined' && new Date(1).x === 7; } var now = Date.now(); shadowed() === 42 && shadowedCtor() && typeof now === 'number' && now > 1000000000000 && new Date(0).valueOf() === 0;"
+    ));
+}
