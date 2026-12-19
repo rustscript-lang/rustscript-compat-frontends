@@ -1776,6 +1776,7 @@ impl<'a> Lower<'a> {
         let result = self.alloc_private(&format!("$lua_fn_value_{}", self.function_id))?;
         stmts.push(let_expr(result, expr, line));
         stmts.extend(closes);
+        self.clear_returned_frame(&mut stmts, line);
         Ok(CoreExpr::Block {
             stmts,
             expr: Box::new(CoreExpr::Var(result)),
@@ -1812,10 +1813,37 @@ impl<'a> Lower<'a> {
         stmts.push(let_expr(result, CoreExpr::Null, line));
         stmts.push(dispatch_loop(state, vec![chain], line));
         stmts.extend(closes);
+        self.clear_returned_frame(&mut stmts, line);
         Ok(CoreExpr::Block {
             stmts,
             expr: Box::new(CoreExpr::Var(result)),
         })
+    }
+
+    fn clear_returned_frame(&self, stmts: &mut Vec<CoreStmt>, line: u32) {
+        // Return closes with DetachLocal, then the frame still stores Null into
+        // each captured slot. That store updates an open cell. After DetachLocal
+        // it only clears the slot, so the closed cell keeps the value from
+        // before the return.
+        for (index, slot) in self.slots.iter().enumerate() {
+            let Some(slot) = *slot else {
+                continue;
+            };
+            if self.result == Some(slot) || self.state == Some(slot) {
+                continue;
+            }
+            if !self.captured.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if self
+                .resolution
+                .bindings
+                .get(index)
+                .is_some_and(|binding| binding.function_id == self.function_id)
+            {
+                stmts.push(let_expr(slot, CoreExpr::Null, line));
+            }
+        }
     }
 
     fn anchor_captures(
