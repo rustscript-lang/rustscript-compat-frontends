@@ -222,6 +222,8 @@ pub(super) mod zero_arg_collect;
 pub(super) mod exec_literal;
 #[path = "plan/return_literal_quotient.rs"]
 pub(super) mod return_literal_quotient;
+#[path = "plan/return_literal_concat_chain.rs"]
+pub(super) mod return_literal_concat_chain;
 #[path = "plan/return_negated_literal_mod.rs"]
 pub(super) mod return_negated_literal_mod;
 #[path = "plan/return_negated_power.rs"]
@@ -2782,6 +2784,7 @@ pub(super) enum CallablePlan {
     DynamicCallParenthesized(Box<dynamic_call::ParenthesizedSingleValue>),
     DynamicCallTailCollect(Box<dynamic_call::TailCollect>),
     ReturnLiteralQuotient(Box<return_literal_quotient::Witness>),
+    ReturnLiteralConcatChain(Box<return_literal_concat_chain::Witness>),
     ReturnNegatedLiteralMod(Box<return_negated_literal_mod::Witness>),
     ReturnNegatedPower(Box<return_negated_power::Witness>),
     ReturnRightPower(Box<return_right_power::Witness>),
@@ -4737,6 +4740,18 @@ pub(super) fn seal_source(
     // original refusal.
     if let Some(witness) = return_local_index::derive(&unit) {
         return return_local_index::seal(&unit, catalog, profile, witness);
+    }
+    // One return of the three double-quoted literals "a", "b" and "c", nested
+    // as "a" .. ("b" .. "c"). The concat-assign seals require a declaration,
+    // so they cannot own this chunk. A two-literal return has a string on the
+    // right and stays with the ordinary planner. A fourth literal, a
+    // parenthesis, a local initializer and `return 1 + 1` do not match. This
+    // check is after the producer prefix gate: a one-statement return has no
+    // local function, so that gate does not own it. Exclusion is the statement
+    // list and the three literal spellings, not this order. A near miss falls
+    // through and keeps the original refusal.
+    if let Some(witness) = return_literal_concat_chain::derive(&unit) {
+        return return_literal_concat_chain::seal(&unit, catalog, profile, witness);
     }
     let draft = build_draft(&unit, catalog, profile)?;
     seal_draft(&unit, catalog, profile, draft)
@@ -14113,6 +14128,9 @@ fn validate_sites_and_calls(
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnLiteralQuotient(plan)) => {
+            plan.validate(unit, catalog, profile, draft, &mut referenced)?;
+        }
+        Some(CallablePlan::ReturnLiteralConcatChain(plan)) => {
             plan.validate(unit, catalog, profile, draft, &mut referenced)?;
         }
         Some(CallablePlan::ReturnNegatedLiteralMod(plan)) => {
