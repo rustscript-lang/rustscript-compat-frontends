@@ -543,9 +543,9 @@ mod tests {
         // numeric-global or URI codes.
         use super::super::super::prelude::intrinsics::{
             CONSOLE_LOG_CODE, DATE_CARRIER_CODE, DATE_NOW_CODE, ERROR_STACK_GET_CODE,
-            FUNCTION_BIND_METHOD_CODE, FUNCTION_NAME_GET_CODE, FUNCTION_PROTOTYPE_GET_CODE,
-            FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE, GC_CODE, PERFORMANCE_NOW_CODE,
-            PRINT_CODE, STRING_MATCH_CODE, STRING_SEARCH_CODE,
+            FUNCTION_BIND_METHOD_CODE, FUNCTION_LENGTH_GET_CODE, FUNCTION_NAME_GET_CODE,
+            FUNCTION_PROTOTYPE_GET_CODE, FUNCTION_PROTOTYPE_SET_CODE, FUNCTION_TO_STRING_CODE,
+            GC_CODE, PERFORMANCE_NOW_CODE, PRINT_CODE, STRING_MATCH_CODE, STRING_SEARCH_CODE,
         };
         for (code, expected, label) in [
             (FUNCTION_NAME_GET_CODE, 352_i64, "Function.prototype.name getter"),
@@ -562,6 +562,11 @@ mod tests {
             (CONSOLE_LOG_CODE, 372, "console.log"),
             (DATE_CARRIER_CODE, 373, "Date carrier code"),
             (PERFORMANCE_NOW_CODE, 374, "performance.now dispatch code"),
+            (
+                FUNCTION_LENGTH_GET_CODE,
+                377,
+                "demand-gated Function.prototype.length getter",
+            ),
         ] {
             assert_eq!(code, expected, "{label}");
             assert!(occupied.insert(code), "guest code collision {code}");

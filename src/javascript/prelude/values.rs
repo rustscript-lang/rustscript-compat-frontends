@@ -832,6 +832,18 @@ pub(crate) fn append_dispatch(
         tail,
         line,
     )];
+    if let Some(length_get) = intrinsic.function_length_get {
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::FUNCTION_LENGTH_GET_CODE)),
+            vec![assign(
+                out,
+                call(length_get, vec![var(carrier), var(receiver)]),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
     if let Some(gc_api) = intrinsic.gc_api {
         tail = vec![branch(
             eq(var(code), int(super::intrinsics::GC_CODE)),
