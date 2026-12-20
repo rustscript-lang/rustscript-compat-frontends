@@ -137,8 +137,14 @@ pub(crate) const DATE_NOW_CODE: i64 = 371;
 /// `Date(number)` and `new Date(number)` keep their existing shapes, and a
 /// direct call of the function value falls through to the dispatch failure arm.
 pub(crate) const DATE_CARRIER_CODE: i64 = 373;
+/// Demand-gated `Function.prototype.length` accessor getter, installed only
+/// when `Date` is demanded so `Date.length` reads 7 as an inherited property
+/// without changing non-Date programs. Code 377 stays clear of `performance.now` at 374.
+pub(crate) const FUNCTION_LENGTH_GET_CODE: i64 = 377;
 const _: () = assert!(DATE_NOW_CODE == 371);
 const _: () = assert!(DATE_CARRIER_CODE == 373);
+const _: () = assert!(FUNCTION_LENGTH_GET_CODE == 377);
+const _: () = assert!(FUNCTION_LENGTH_GET_CODE < 512);
 const _: () = assert!(DATE_NOW_CODE > REGEXP_EXEC_CODE);
 const _: () = assert!(REGEXP_LASTINDEX_SET_CODE < 512);
 const _: () = assert!(REGEXP_EXEC_CODE < 512);
@@ -696,6 +702,9 @@ pub(crate) struct Intrinsics {
     /// Private combined `name` getter/`toString` adapter behind codes 352 and
     /// 353. Only a source that names either property pays it.
     pub function_name_api: Option<u16>,
+    /// Private `Function.prototype.length` getter behind code 377, installed
+    /// only when `Date` is demanded.
+    pub function_length_get: Option<u16>,
     pub uri_error: Option<u16>,
     /// Private reader for the realm's empty packed Array prototype.
     pub array_proto: u16,
@@ -1310,47 +1319,55 @@ pub(crate) fn function_name_empty_root(lower: &Lowerer<'_>) -> i64 {
 }
 
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
-    date_now_root(lower) + i64::from(lower.date_now_used.get())
+    date_now_root(lower) + 2 * i64::from(lower.date_now_used.get())
 }
 
 /// Permanent root of the demand-gated `Date` function. It follows the optional
-/// anonymous-name root, so a source that never mentions `Date.now` keeps every
+/// anonymous-name root, so a source that never mentions `Date` keeps every
 /// earlier index and the previous frame capacity.
 pub(crate) fn date_now_root(lower: &Lowerer<'_>) -> i64 {
     base_root_capacity(lower)
         + i64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
 }
 
-/// Cells and nodes of the demand-gated `Date` function, its `now` method, its
-/// `prototype` object, the `now` key, and the optional `Date` name string.
-/// Zero when the source never mentions `Date.now`.
+/// Permanent root of the shared `Date.prototype` object when `Date` is
+/// demanded. Both `new Date(n)` and `Date(n)` inherit from this root.
+pub(crate) fn date_proto_root(lower: &Lowerer<'_>) -> i64 {
+    date_now_root(lower) + 1
+}
+
+/// Cells and nodes of the demand-gated `Function.prototype.length` getter, the
+/// `Date` function, its `now` method, the shared `Date.prototype` object, its
+/// `valueOf` method, and the `now` key. Zero when the source never demands
+/// `Date`.
 pub(crate) fn date_now_request_cells(lower: &Lowerer<'_>) -> u64 {
     if !lower.date_now_used.get() {
         return 0;
     }
     let name = lower.function_name_used.get() || lower.function_to_string_used.get();
-    // Three- or four-row Date function (`length`, `now`, `prototype`, optional
-    // `name`), one- or two-row `now` function (`length`, optional `name`),
-    // one-row `Date.prototype` (`constructor`), `now` key, and the optional
-    // `Date` name string (`name`/`length`/`prototype`/`constructor` keys are
-    // reused from earlier permanent roots). Measured against the bootstrap
-    // allocator the same way as the JSON manifest (3 + header + rows).
-    let date_rows = 3 + u64::from(name);
-    let date = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * date_rows;
-    let now_rows = 1 + u64::from(name);
-    let now = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * now_rows;
-    let date_proto = 3 + layout::OBJECT_HEADER_CELLS as u64 + layout::ROW_CELLS as u64;
+    // One-row `Function.prototype.length` getter, two-row `Date` function
+    // (`now`, `prototype`), one- or two-row `now` function (`length`, optional
+    // `name`), two-row `Date.prototype` (`valueOf`, `constructor`), one- or
+    // two-row `Date.prototype.valueOf` function (`length`, optional `name`),
+    // and the `now` key (`length`/`name`/`prototype`/`constructor`/`valueOf`
+    // keys are reused from earlier permanent/retained rows). Measured against
+    // the bootstrap allocator the same way as the JSON manifest (3 + header +
+    // rows).
+    let length_getter = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64;
+    let date = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * 2;
+    let method_rows = 1 + u64::from(name);
+    let now = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * method_rows;
+    let date_proto = 3 + layout::OBJECT_HEADER_CELLS as u64 + layout::ROW_CELLS as u64 * 2;
+    let value_of = 3 + layout::FUNCTION_CELLS as u64 + layout::ROW_CELLS as u64 * method_rows;
     let now_key = 6 + 3;
-    let date_name = if name { 6 + 4 } else { 0 };
-    date + now + date_proto + now_key + date_name
+    length_getter + date + now + date_proto + value_of + now_key
 }
 
 pub(crate) fn date_now_request_nodes(lower: &Lowerer<'_>) -> u64 {
     if !lower.date_now_used.get() {
         return 0;
     }
-    let name = lower.function_name_used.get() || lower.function_to_string_used.get();
-    4 + u64::from(name)
+    6
 }
 
 /// Ordinary five-row method table rooted after every public realm root. The
@@ -2380,15 +2397,56 @@ pub(crate) fn append(
             ));
         }
         let length_key = string(&mut e, "length", stage, 0, &mut body)?;
-        trusted_data(
-            &mut e,
-            var(objects[1]),
-            0,
-            var(length_key),
-            value::number(E::Float(0.0)),
-            (false, false, false),
-            &mut body,
-        )?;
+        if e.lower.date_now_used.get() {
+            let length_getter = e.boxed()?;
+            body.push(assign(
+                length_getter,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_FUNCTION),
+                        var(objects[1]),
+                        int(1),
+                        int(FUNCTION_LENGTH_GET_CODE),
+                        int(0),
+                        int(0),
+                        var(stage),
+                        int(1),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(length_getter),
+                0,
+                var(length_key),
+                value::number(E::Float(0.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            trusted_accessor(
+                &mut e,
+                var(objects[1]),
+                0,
+                var(length_key),
+                var(length_getter),
+                (false, false),
+                &mut body,
+            )?;
+        } else {
+            trusted_data(
+                &mut e,
+                var(objects[1]),
+                0,
+                var(length_key),
+                value::number(E::Float(0.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+        }
         trusted_data(
             &mut e,
             var(objects[4]),
@@ -2662,6 +2720,7 @@ pub(crate) fn append(
         // The `toString` key node stays retained by this row; the gated
         // `Function.prototype.toString` row reuses it instead of allocating a
         // second eight-unit String.
+        let mut object_value_of_key = None;
         let mut object_to_string_key = None;
         for (i, (position, name, code)) in [
             (1, "valueOf", super::math::OBJECT_VALUE_OF),
@@ -2672,6 +2731,9 @@ pub(crate) fn append(
         .enumerate()
         {
             let key = string(&mut e, name, stage, 0, &mut body)?;
+            if name == "valueOf" {
+                object_value_of_key = Some(key);
+            }
             if name == FUNCTION_TO_STRING_NAME {
                 object_to_string_key = Some(key);
             }
@@ -4074,17 +4136,18 @@ pub(crate) fn append(
             )?;
         }
         if e.lower.date_now_used.get() {
-            // Demand-gated `Date` function (`length: 7`, `now`, `prototype`,
-            // optional `name: "Date"`), its `now` method (dispatch code 371),
-            // and `Date.prototype`. A source that never mentions `Date.now`
-            // does not allocate any of these nodes.
+            // Demand-gated `Date` function (arity 7, own enumerable `now` and
+            // `prototype`, inherited `length` and `name` from
+            // `Function.prototype`), its `now` method (dispatch code 371), and
+            // the shared `Date.prototype` (`valueOf`, `constructor`). A source
+            // that never demands `Date` does not allocate any of these nodes.
             let date = e.boxed()?;
             let now_fn = e.boxed()?;
             let date_proto = e.boxed()?;
+            let value_of_fn = e.boxed()?;
             let name_used =
                 e.lower.function_name_used.get() || e.lower.function_to_string_used.get();
-            let date_rows = 3 + i64::from(name_used);
-            let now_rows = 1 + i64::from(name_used);
+            let method_rows = 1 + i64::from(name_used);
             body.push(assign(
                 date,
                 call(
@@ -4093,7 +4156,7 @@ pub(crate) fn append(
                         var(carrier),
                         int(4),
                         var(objects[1]),
-                        int(date_rows),
+                        int(2),
                         int(DATE_CARRIER_CODE),
                         int(7),
                         int(0),
@@ -4104,15 +4167,6 @@ pub(crate) fn append(
                 ),
                 line,
             ));
-            trusted_data(
-                &mut e,
-                var(date),
-                0,
-                var(length_key),
-                value::number(E::Float(7.0)),
-                (false, false, false),
-                &mut body,
-            )?;
             body.push(assign(
                 now_fn,
                 call(
@@ -4121,7 +4175,7 @@ pub(crate) fn append(
                         var(carrier),
                         int(4),
                         var(objects[1]),
-                        int(now_rows),
+                        int(method_rows),
                         int(371),
                         int(0),
                         int(0),
@@ -4156,10 +4210,10 @@ pub(crate) fn append(
             trusted_data(
                 &mut e,
                 var(date),
-                1,
+                0,
                 var(now_key),
                 var(now_fn),
-                (true, false, true),
+                (true, true, true),
                 &mut body,
             )?;
             body.push(assign(
@@ -4170,8 +4224,27 @@ pub(crate) fn append(
                         var(carrier),
                         int(3),
                         var(objects[0]),
-                        int(1),
+                        int(2),
                         int(0),
+                        int(0),
+                        int(0),
+                        var(permanent),
+                        int(date_proto_root(e.lower)),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            body.push(assign(
+                value_of_fn,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(4),
+                        var(objects[1]),
+                        int(method_rows),
+                        int(DATE_VALUE_OF_CODE),
                         int(0),
                         int(0),
                         var(stage),
@@ -4183,8 +4256,38 @@ pub(crate) fn append(
             ));
             trusted_data(
                 &mut e,
+                var(value_of_fn),
+                0,
+                var(length_key),
+                value::number(E::Float(0.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            let value_of_key = object_value_of_key.expect("Object.prototype.valueOf key");
+            if name_used {
+                trusted_data(
+                    &mut e,
+                    var(value_of_fn),
+                    1,
+                    var(name),
+                    var(value_of_key),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+            trusted_data(
+                &mut e,
                 var(date_proto),
                 0,
+                var(value_of_key),
+                var(value_of_fn),
+                (true, true, true),
+                &mut body,
+            )?;
+            trusted_data(
+                &mut e,
+                var(date_proto),
+                1,
                 var(constructor),
                 var(date),
                 (true, true, true),
@@ -4193,24 +4296,12 @@ pub(crate) fn append(
             trusted_data(
                 &mut e,
                 var(date),
-                2,
+                1,
                 var(prototype),
                 var(date_proto),
                 (true, true, true),
                 &mut body,
             )?;
-            if name_used {
-                let date_name = string(&mut e, "Date", stage, 6, &mut body)?;
-                trusted_data(
-                    &mut e,
-                    var(date),
-                    3,
-                    var(name),
-                    var(date_name),
-                    (false, false, false),
-                    &mut body,
-                )?;
-            }
         }
         if e.lower.math_used.get() {
             super::math::bootstrap(
@@ -4771,18 +4862,34 @@ pub(crate) fn append(
         let header = decode_header(&mut e, base, &mut body)?;
         body.push(assert_stmt(not(lt(var(header.count), int(1))), line));
         let (desc, _) = decode_row(&mut e, row, &mut body)?;
-        for test in [
-            eq(field(var(desc), "present"), int(51)),
-            not(field(var(desc), "writable")),
-            not(field(var(desc), "enumerable")),
-            not(field(var(desc), "configurable")),
-            tag_is(field(var(desc), "value"), value::NUMBER),
-            eq(
-                num(field(field(var(desc), "value"), "number")),
-                E::Float(0.0),
-            ),
-        ] {
-            body.push(assert_stmt(test, line));
+        if e.lower.date_now_used.get() {
+            // Demand-gated `Date` installs `Function.prototype.length` as a
+            // non-enumerable, non-configurable getter-only accessor (encoding 60)
+            // rather than an ordinary data row (encoding 51).
+            for test in [
+                eq(field(var(desc), "present"), int(60)),
+                not(field(var(desc), "writable")),
+                not(field(var(desc), "enumerable")),
+                not(field(var(desc), "configurable")),
+                tag_is(field(var(desc), "get"), value::OBJECT),
+                tag_is(field(var(desc), "set"), value::UNDEFINED),
+            ] {
+                body.push(assert_stmt(test, line));
+            }
+        } else {
+            for test in [
+                eq(field(var(desc), "present"), int(51)),
+                not(field(var(desc), "writable")),
+                not(field(var(desc), "enumerable")),
+                not(field(var(desc), "configurable")),
+                tag_is(field(var(desc), "value"), value::NUMBER),
+                eq(
+                    num(field(field(var(desc), "value"), "number")),
+                    E::Float(0.0),
+                ),
+            ] {
+                body.push(assert_stmt(test, line));
+            }
         }
         body.extend([
             assign(
@@ -5276,7 +5383,8 @@ pub(crate) fn append(
             e.root(var(frame), int(3), var(err))?,
             assign(out, value::result_err(var(err), sp), line),
         ];
-        let mut ordinary = vec![
+        let mut ordinary = Vec::new();
+        let default_empty = vec![
             assign(
                 name,
                 call(
@@ -5287,6 +5395,20 @@ pub(crate) fn append(
             ),
             e.root(var(frame), int(1), var(name))?,
         ];
+        if e.lower.date_now_used.get() {
+            let mut date_default = Vec::new();
+            let date_name = string(&mut e, "Date", frame, 1, &mut date_default)?;
+            date_default.push(assign(name, var(date_name), line));
+            date_default.push(assign(base, e.base(var(receiver)), line));
+            ordinary.push(branch(
+                eq(e.decoded(add(var(base), int(5))), int(DATE_CARRIER_CODE)),
+                date_default,
+                default_empty,
+                line,
+            ));
+        } else {
+            ordinary.extend(default_empty);
+        }
         let header = decode_header(&mut e, base, &mut ordinary)?;
         ordinary.extend([
             assign(count, var(header.count), line),
@@ -5473,6 +5595,67 @@ pub(crate) fn append(
     } else {
         None
     };
+    let function_length_get = if lower.date_now_used.get() {
+        let index = super::heap::fresh_index(lower, ir, span)?;
+        let carrier = lower.slot(span)?;
+        let receiver = lower.slot(span)?;
+        let mut e = Emit::new(lower, span, carrier)?;
+        let sp = e.lower.ir_span(span);
+        let base = e.integer()?;
+        let out = e.temp(
+            value::logical_result_schema(),
+            value::result_ok(value::completion_normal(), sp),
+        )?;
+        let fail = vec![assign(
+            out,
+            value::result_err(call(type_error, vec![var(carrier)]), sp),
+            line,
+        )];
+        let ok = vec![assign(
+            out,
+            value::result_ok(
+                value::completion_return(value::number(e.read(add(var(base), int(9))))),
+                sp,
+            ),
+            line,
+        )];
+        let body = vec![branch(
+            tag_is(var(receiver), value::OBJECT),
+            vec![
+                assign(base, e.base(var(receiver)), line),
+                branch(
+                    and(
+                        eq(e.decoded(var(base)), int(layout::KIND_FUNCTION)),
+                        not(eq(
+                            e.decoded(add(var(base), int(5))),
+                            int(FUNCTION_PROTOTYPE_CODE),
+                        )),
+                    ),
+                    ok,
+                    fail.clone(),
+                    line,
+                ),
+            ],
+            fail,
+            line,
+        )];
+        let body = e.finish(body);
+        declare(
+            ir,
+            stmts,
+            "__compat_es5_function_length_get",
+            index,
+            vec![carrier, receiver],
+            vec![carrier_schema.clone(), value::schema()],
+            value::logical_result_schema(),
+            body,
+            var(out),
+            line,
+        );
+        Some(index)
+    } else {
+        None
+    };
     Ok(Intrinsics {
         root,
         allocate,
@@ -5484,6 +5667,7 @@ pub(crate) fn append(
         function_name_key,
         function_name_empty,
         function_name_api,
+        function_length_get,
         uri_error,
         array_proto,
         array_buffer: None,

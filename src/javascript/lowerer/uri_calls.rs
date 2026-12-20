@@ -553,11 +553,21 @@ mod tests {
             assert_eq!(code, expected, "{label}");
             assert!(occupied.insert(code), "guest code collision {code}");
         }
-        use super::super::super::prelude::intrinsics::{DATE_CARRIER_CODE, DATE_NOW_CODE};
+        use super::super::super::prelude::intrinsics::{
+            DATE_CARRIER_CODE, DATE_NOW_CODE, FUNCTION_LENGTH_GET_CODE,
+        };
         assert_eq!(DATE_NOW_CODE, 371, "Date.now dispatch code");
         assert_eq!(DATE_CARRIER_CODE, 373, "Date carrier code");
+        assert_eq!(
+            FUNCTION_LENGTH_GET_CODE, 377,
+            "demand-gated Function.prototype.length getter"
+        );
         assert!(occupied.insert(DATE_NOW_CODE), "guest code collision {DATE_NOW_CODE}");
         assert!(occupied.insert(DATE_CARRIER_CODE), "guest code collision {DATE_CARRIER_CODE}");
+        assert!(
+            occupied.insert(FUNCTION_LENGTH_GET_CODE),
+            "guest code collision {FUNCTION_LENGTH_GET_CODE}"
+        );
         for code in (286..=288).chain(302..=303) {
             assert!(!occupied.contains(&code), "reserved guest code {code}");
         }

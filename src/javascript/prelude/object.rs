@@ -15988,54 +15988,66 @@ fn append_date_number(
         call(heap.root_enter, vec![var(c), int(4)]),
         l,
     )];
-    let value_of = super::intrinsics::string(&mut e, "valueOf", frame, 0, &mut body)?;
-    body.push(assign(
-        method,
-        call(
-            intrinsic.allocate,
-            vec![
-                var(c),
-                int(layout::KIND_FUNCTION),
-                function_proto.clone(),
-                int(0),
-                int(super::intrinsics::DATE_VALUE_OF_CODE),
-                int(0),
-                int(0),
-                var(frame),
-                int(1),
-                E::Float(0.0),
-            ],
-        ),
-        l,
-    ));
-    body.push(assign(
-        date_proto,
-        call(
-            intrinsic.allocate,
-            vec![
-                var(c),
-                int(layout::KIND_OBJECT),
-                object_proto,
-                int(1),
-                int(0),
-                int(0),
-                int(0),
-                var(frame),
-                int(2),
-                E::Float(0.0),
-            ],
-        ),
-        l,
-    ));
-    super::intrinsics::trusted_data(
-        &mut e,
-        var(date_proto),
-        0,
-        var(value_of),
-        var(method),
-        (true, true, true),
-        &mut body,
-    )?;
+    if e.lower.date_now_used.get() {
+        body.push(assign(
+            date_proto,
+            call(
+                intrinsic.root,
+                vec![var(c), int(super::intrinsics::date_proto_root(e.lower))],
+            ),
+            l,
+        ));
+        body.push(e.root(var(frame), int(2), var(date_proto))?);
+    } else {
+        let value_of = super::intrinsics::string(&mut e, "valueOf", frame, 0, &mut body)?;
+        body.push(assign(
+            method,
+            call(
+                intrinsic.allocate,
+                vec![
+                    var(c),
+                    int(layout::KIND_FUNCTION),
+                    function_proto.clone(),
+                    int(0),
+                    int(super::intrinsics::DATE_VALUE_OF_CODE),
+                    int(0),
+                    int(0),
+                    var(frame),
+                    int(1),
+                    E::Float(0.0),
+                ],
+            ),
+            l,
+        ));
+        body.push(assign(
+            date_proto,
+            call(
+                intrinsic.allocate,
+                vec![
+                    var(c),
+                    int(layout::KIND_OBJECT),
+                    object_proto,
+                    int(1),
+                    int(0),
+                    int(0),
+                    int(0),
+                    var(frame),
+                    int(2),
+                    E::Float(0.0),
+                ],
+            ),
+            l,
+        ));
+        super::intrinsics::trusted_data(
+            &mut e,
+            var(date_proto),
+            0,
+            var(value_of),
+            var(method),
+            (true, true, true),
+            &mut body,
+        )?;
+    }
     // Root 2 traces valueOf's key and function; the legacy branch can reuse
     // roots 0 and 1 for its two compatibility rows.
     let mut legacy = Vec::new();

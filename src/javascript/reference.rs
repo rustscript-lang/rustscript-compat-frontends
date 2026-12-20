@@ -4133,29 +4133,21 @@ fn note_source_construct_gate(
 }
 
 
-/// Unshadowed `Date.now` / `Date["now"]`. The flag is still false during this
-/// walk, so the unshadowed constructor is `Missing`, the same answer
-/// `date_number_call_shape` uses. A local, parameter, catch binding or shared
-/// global named `Date` does not select the method.
-fn note_date_now_member(
+/// True when an expression is a bare `Date` identifier (possibly parenthesized),
+/// used to keep `new Date(...)` and `Date(...)` callee sites on their catalog-free
+/// construction route without installing the `Date` global value or clock.
+fn is_bare_date_ident(expr: &ast::Expr) -> bool {
+    matches!(unwrap_parens(expr), ast::Expr::Ident(ident) if ident.sym == *"Date")
+}
+
+/// Unshadowed non-callee `Date` identifier (e.g. `Date.now`, `Date.length`,
+/// `Date.name`, `Date.prototype`, `Object.keys(Date)`). A local, parameter,
+/// catch binding or shared global named `Date` does not select the builtin.
+fn note_date_value_ident(
     lower: &Lowerer<'_>,
-    member: &ast::MemberExpr,
+    ident: &ast::Ident,
     scope: Option<ScopeId>,
 ) {
-    let now = match &member.prop {
-        ast::MemberProp::Ident(prop) => prop.sym.as_str() == "now",
-        ast::MemberProp::Computed(computed) => matches!(
-            unwrap_parens(&computed.expr),
-            ast::Expr::Lit(ast::Lit::Str(literal)) if literal.value == *"now"
-        ),
-        ast::MemberProp::PrivateName(_) => false,
-    };
-    if !now {
-        return;
-    }
-    let ast::Expr::Ident(ident) = unwrap_parens(&member.obj) else {
-        return;
-    };
     if ident.sym != *"Date" {
         return;
     }
@@ -4178,6 +4170,14 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
         lower.catch_overlay.get().unwrap_or(lower.active_scope),
     );
     match expression {
+        ast::Expr::Ident(ident) => {
+            note_date_value_ident(
+                lower,
+                ident,
+                Some(lower.catch_overlay.get().unwrap_or(lower.active_scope)),
+            );
+            Ok(())
+        }
         ast::Expr::Fn(func) => note_function_for_builtins(lower, &func.function),
         ast::Expr::Paren(paren) => note_expr_for_builtins(lower, &paren.expr),
         ast::Expr::Member(member) => {
@@ -4198,11 +4198,6 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 lower.range_error_used.set(true);
                 lower.needs_ordinary_realm.set(true);
             }
-            note_date_now_member(
-                lower,
-                member,
-                Some(lower.catch_overlay.get().unwrap_or(lower.active_scope)),
-            );
             if let ast::MemberProp::Ident(prop) = &member.prop
                 && prop.sym.as_str()
                     == super::prelude::intrinsics::NUMBER_TO_FIXED_NAME
@@ -4329,7 +4324,9 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
             if direct_range_error_one(lower, call, None) {
                 note_range_error_one(lower);
             }
-            if let ast::Callee::Expr(callee) = &call.callee {
+            if let ast::Callee::Expr(callee) = &call.callee
+                && !is_bare_date_ident(callee)
+            {
                 note_expr_for_builtins(lower, callee)?;
             }
             for arg in &call.args {
@@ -4370,11 +4367,6 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 // name checks never see it: `o.search = v`, `o["search"] = v`,
                 // and `Date.now = v` spell gated rows in the assignment left side.
                 note_target_member_for_builtins(lower, member);
-                note_date_now_member(
-                    lower,
-                    member,
-                    Some(lower.catch_overlay.get().unwrap_or(lower.active_scope)),
-                );
                 if let ast::MemberProp::Computed(computed) = &member.prop {
                     note_expr_for_builtins(lower, &computed.expr)?;
                 }
@@ -4390,7 +4382,9 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 construct,
                 lower.catch_overlay.get().unwrap_or(lower.active_scope),
             );
-            note_expr_for_builtins(lower, &construct.callee)?;
+            if !is_bare_date_ident(&construct.callee) {
+                note_expr_for_builtins(lower, &construct.callee)?;
+            }
             if let Some(args) = &construct.args {
                 for arg in args {
                     note_expr_for_builtins(lower, &arg.expr)?;
@@ -4469,6 +4463,7 @@ fn note_function_expr(
     match expression {
         ast::Expr::Ident(ident) => {
             note_builtin_name(lower, ident.sym.as_str(), scope);
+            note_date_value_ident(lower, ident, Some(scope));
             Ok(())
         }
         ast::Expr::Fn(func) => note_function_for_builtins(lower, &func.function),
@@ -4483,7 +4478,6 @@ fn note_function_expr(
             // spelling is the only feature site a source may have, and it
             // must never depend on a later Script-side read to open the gate.
             note_function_prototype_member(lower, member);
-            note_date_now_member(lower, member, Some(scope));
             if let ast::MemberProp::Ident(prop) = &member.prop
                 && prop.sym.as_str() == super::prelude::intrinsics::STRING_SEARCH_NAME
             {
@@ -4522,7 +4516,9 @@ fn note_function_expr(
             if direct_range_error_one(lower, call, Some(scope)) {
                 note_range_error_one(lower);
             }
-            if let ast::Callee::Expr(callee) = &call.callee {
+            if let ast::Callee::Expr(callee) = &call.callee
+                && !is_bare_date_ident(callee)
+            {
                 note_function_expr(lower, callee, scope)?;
             }
             for arg in &call.args {
@@ -4553,7 +4549,6 @@ fn note_function_expr(
             {
                 note_function_expr(lower, &member.obj, scope)?;
                 note_target_member_for_builtins(lower, member);
-                note_date_now_member(lower, member, Some(scope));
                 if let ast::MemberProp::Computed(computed) = &member.prop {
                     note_function_expr(lower, &computed.expr, scope)?;
                 }
@@ -4562,7 +4557,9 @@ fn note_function_expr(
         }
         ast::Expr::New(construct) => {
             note_source_construct_gate(lower, construct, scope);
-            note_function_expr(lower, &construct.callee, scope)?;
+            if !is_bare_date_ident(&construct.callee) {
+                note_function_expr(lower, &construct.callee, scope)?;
+            }
             if let Some(args) = &construct.args {
                 for arg in args {
                     note_function_expr(lower, &arg.expr, scope)?;
