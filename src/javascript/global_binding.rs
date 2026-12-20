@@ -100,7 +100,6 @@ impl Scan<'_> {
     fn is_global_this_value(&self, expression: &a::Expr, scope: ScopeId) -> bool {
         match expression {
             a::Expr::Paren(paren) => self.is_global_this_value(&paren.expr, scope),
-            a::Expr::This(_) => scope == self.g.script,
             a::Expr::Ident(ident) => {
                 let name = ident.sym.as_str();
                 if name == "globalThis" && self.defined & (1 << GLOBAL_THIS_INDEX) == 0 {

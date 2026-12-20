@@ -3731,7 +3731,13 @@ impl Lowerer<'_> {
                 .get(object.sym.as_str())
                 .map(|(_, kind)| *kind)
                 .unwrap_or(Kind::Undefined),
-            ast::Expr::This(_) => Kind::Object,
+            ast::Expr::This(_) => {
+                if self.active_scope == self.graph.script {
+                    Kind::Null
+                } else {
+                    Kind::Object
+                }
+            }
             _ => Kind::Dynamic,
         };
         if kind == Kind::Array {
@@ -7593,7 +7599,7 @@ fn stmt_needs_heap(statement: &ast::Stmt) -> bool {
                     .is_some_and(|update| expr_needs_heap(update))
                 || stmt_needs_heap(&loop_.body)
         }
-        ast::Stmt::ForOf(_) => true,
+        ast::Stmt::ForIn(_) | ast::Stmt::ForOf(_) => true,
         ast::Stmt::Labeled(labeled) => stmt_needs_heap(&labeled.body),
         ast::Stmt::Return(ret) => ret.arg.as_deref().is_some_and(expr_needs_heap),
         ast::Stmt::Switch(select) => {
@@ -9832,7 +9838,13 @@ pub(super) fn lower_member_write_stmt(
                 .get(object.sym.as_str())
                 .map(|(_, kind)| *kind)
                 .unwrap_or(Kind::Undefined),
-            ast::Expr::This(_) => Kind::Object,
+            ast::Expr::This(_) => {
+                if lower.active_scope == lower.graph.script {
+                    Kind::Null
+                } else {
+                    Kind::Object
+                }
+            }
             _ => Kind::Undefined,
         }
     };
