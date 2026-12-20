@@ -989,12 +989,72 @@ fn reset(machine: &mut vm::Vm) {
     assert!(pd_vm_compat_frontends::runtime::array::owned_array_runtime_stats(machine).is_none());
 }
 
-struct ParserCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+const GC_SWITCH_HOST: &str = "rel145_observer::gc_switch";
+
+fn gc_switch_schema() -> vm::HostFunctionSchema {
+    vm::HostFunctionSchema::with_return(
+        GC_SWITCH_HOST,
+        vec![
+            vm::HostParamSchema::value("action", vm::HostTypeSchema::Int),
+            vm::HostParamSchema::value("collections", vm::HostTypeSchema::Int),
+        ],
+        vm::HostTypeSchema::Bool,
+    )
+}
+
+struct ProbeCounts {
+    parser: std::sync::atomic::AtomicUsize,
+    gc_armed: std::sync::atomic::AtomicBool,
+    bootstrap_node_begins: std::sync::atomic::AtomicUsize,
+    arm_calls: std::sync::atomic::AtomicUsize,
+    arm_collections: std::sync::atomic::AtomicI64,
+    compare_entry_samples: std::sync::atomic::AtomicUsize,
+    compare_entry_collections: std::sync::atomic::AtomicI64,
+}
+struct GcSwitchHost(std::sync::Arc<ProbeCounts>);
+impl vm::HostFunction for GcSwitchHost {
+    fn call(&mut self, _vm: &mut vm::Vm, args: &[vm::Value]) -> vm::VmResult<vm::CallOutcome> {
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(args.len(), 2);
+        let (vm::Value::Int(action), vm::Value::Int(collections)) = (&args[0], &args[1]) else {
+            panic!("typed gc switch args");
+        };
+        let result = match *action {
+            0 => {
+                let armed = self.0.gc_armed.load(SeqCst);
+                if !armed {
+                    self.0.bootstrap_node_begins.fetch_add(1, SeqCst);
+                }
+                armed
+            }
+            1 => {
+                self.0.arm_collections.store(*collections, SeqCst);
+                self.0.gc_armed.store(true, SeqCst);
+                self.0.arm_calls.fetch_add(1, SeqCst);
+                true
+            }
+            2 => {
+                let armed = self.0.gc_armed.load(SeqCst);
+                let arm_c = self.0.arm_collections.load(SeqCst);
+                self.0.compare_entry_collections.store(*collections, SeqCst);
+                self.0.compare_entry_samples.fetch_add(1, SeqCst);
+                armed && arm_c >= 0 && *collections > arm_c
+            }
+            other => panic!("unexpected gc switch action {other}"),
+        };
+        Ok(vm::CallOutcome::Return(vm::CallReturn::one(
+            vm::Value::Bool(result),
+        )))
+    }
+}
+struct ParserCounter(std::sync::Arc<ProbeCounts>);
 impl vm::HostFunction for ParserCounter {
     fn call(&mut self, _vm: &mut vm::Vm, args: &[vm::Value]) -> vm::VmResult<vm::CallOutcome> {
         assert_eq!(args.len(), 1);
         if args[0] == vm::Value::string("REL145_PARSER_ENTER") {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0
+                .parser
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(vm::CallOutcome::Return(vm::CallReturn::one(
                 vm::Value::Null,
             )))
@@ -1010,9 +1070,18 @@ fn probe_vm(
     source: &str,
     observer: &'static dyn vm::SourcePlugin,
     id: &'static str,
-) -> (vm::Vm, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+) -> (vm::Vm, std::sync::Arc<ProbeCounts>) {
     eprintln!("REL145_OBSERVER_SOURCE source={source:?} observer={id}");
-    let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    let base = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    let mut builder = vm::HostApiCatalog::builder();
+    for resource in base.resources() {
+        builder.resource(resource.clone());
+    }
+    for function in base.functions() {
+        builder.function(function.clone());
+    }
+    builder.function(gc_switch_schema());
+    let catalog = std::sync::Arc::new(builder.build().unwrap());
     let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
         source,
         vm::SourceFlavor::Plugin(vm::FrontendId::new(id)),
@@ -1035,6 +1104,7 @@ fn probe_vm(
     registry.set_capability_profile(
         vm::CapabilityProfile::builder()
             .allow_host_import("typescript::throw_error")
+            .allow_host_import(GC_SWITCH_HOST)
             .build(),
     );
     for module in [
@@ -1047,7 +1117,15 @@ fn probe_vm(
             .install_from_catalog(&mut registry, &catalog)
             .unwrap();
     }
-    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::new(ProbeCounts {
+        parser: std::sync::atomic::AtomicUsize::new(0),
+        gc_armed: std::sync::atomic::AtomicBool::new(false),
+        bootstrap_node_begins: std::sync::atomic::AtomicUsize::new(0),
+        arm_calls: std::sync::atomic::AtomicUsize::new(0),
+        arm_collections: std::sync::atomic::AtomicI64::new(-1),
+        compare_entry_samples: std::sync::atomic::AtomicUsize::new(0),
+        compare_entry_collections: std::sync::atomic::AtomicI64::new(-1),
+    });
     let calls = counter.clone();
     let schema = vm::catalog_import_schemas(&catalog, "typescript::throw_error")
         .into_iter()
@@ -1055,6 +1133,16 @@ fn probe_vm(
         .unwrap();
     registry
         .register_catalog(schema, move || Box::new(ParserCounter(calls.clone())))
+        .unwrap();
+    let switch_counts = counter.clone();
+    let switch_schema = vm::catalog_import_schemas(&catalog, GC_SWITCH_HOST)
+        .into_iter()
+        .next()
+        .unwrap();
+    registry
+        .register_catalog(switch_schema, move || {
+            Box::new(GcSwitchHost(switch_counts.clone()))
+        })
         .unwrap();
     for name in [
         "math::floor",
@@ -1148,8 +1236,90 @@ fn helper(ir: &vm::FrontendIr, name: &str) -> u16 {
         .index
 }
 
+fn arm_post_bootstrap_force_gc(
+    ir: &mut vm::FrontendIr,
+    cx: &vm::SourceFrontendContext<'_>,
+    write: u16,
+    read: u16,
+    decode: u16,
+) -> u16 {
+    use vm::{Expr as E, Stmt as S, TypeSchema as T};
+    let switch = cx.install_host_function(ir, GC_SWITCH_HOST, 2).unwrap();
+    let imported = ir.functions.iter_mut().find(|f| f.index == switch).unwrap();
+    imported.arg_schemas = vec![Some(T::Int), Some(T::Int)];
+    imported.return_schema = Some(T::Bool);
+    imported.return_type = vm::ValueType::Bool;
+
+    let begin = helper(ir, "__compat_es5_node_begin");
+    let ack = fresh(ir);
+    let c = ir.function_impls[&begin].param_slots[0];
+    ir.function_impls
+        .get_mut(&begin)
+        .unwrap()
+        .body_stmts
+        .splice(
+            0..0,
+            [
+                let_(ack, T::Number, E::Float(0.0)),
+                S::IfElse {
+                    condition: call(switch, vec![E::Int(0), E::Int(0)]),
+                    then_branch: vec![set(
+                        ack,
+                        call(write, vec![E::Var(c), E::Float(10.0), E::Float(32.0)]),
+                    )],
+                    else_branch: Vec::new(),
+                    line: 1,
+                },
+            ],
+        );
+
+    let boot = helper(ir, "__compat_es5_intrinsic_bootstrap");
+    assert!(
+        !format!("{:?}", ir.function_impls[&boot]).contains(&format!("Call({switch},")),
+        "bootstrap body must not call gc switch"
+    );
+    let boot_idx = ir
+        .stmts
+        .iter()
+        .position(|stmt| {
+            matches!(
+                stmt,
+                S::Let {
+                    expr: E::Call(id, _, _, _, _),
+                    ..
+                } if *id == boot
+            )
+        })
+        .expect("bootstrap call");
+    let carrier = match &ir.stmts[boot_idx] {
+        S::Let {
+            expr: E::Call(_, _, args, _, _),
+            ..
+        } => match args.first() {
+            Some(E::Var(slot)) => *slot,
+            other => panic!("bootstrap carrier: {other:?}"),
+        },
+        other => panic!("bootstrap stmt: {other:?}"),
+    };
+    assert!(
+        !format!("{:?}", &ir.stmts[..=boot_idx]).contains(&format!("Call({switch},")),
+        "gc switch must not arm before or during bootstrap"
+    );
+    let arm = fresh(ir);
+    let arm_collections = call(
+        decode,
+        vec![num(call(read, vec![E::Var(carrier), num(E::Int(11))]))],
+    );
+    ir.stmts.insert(
+        boot_idx + 1,
+        let_(arm, T::Bool, call(switch, vec![E::Int(1), arm_collections])),
+    );
+    switch
+}
+
 // The observer changes only test IR; production comparison has no collection,
-// allocation, bridge or publication frame. Force-GC is at node_begin entry.
+// allocation, bridge or publication frame. Force-GC is armed after bootstrap
+// returns and triggers at post-bootstrap node_begin entries.
 
 struct RelationObserver(u8);
 impl vm::SourcePlugin for RelationObserver {
@@ -1179,25 +1349,11 @@ impl vm::SourcePlugin for RelationObserver {
             eprintln!("REL145_ABRUPT_HELPER_MUTANT source={source:?} comparator_entry_fatal=true");
             return Ok(ir);
         }
-        let begin = helper(&ir, "__compat_es5_node_begin");
         let write = helper(&ir, "__compat_ref_write");
-        let ack = fresh(&mut ir);
-        let c = ir.function_impls[&begin].param_slots[0];
-        ir.function_impls
-            .get_mut(&begin)
-            .unwrap()
-            .body_stmts
-            .insert(
-                0,
-                let_(
-                    ack,
-                    T::Number,
-                    call(write, vec![E::Var(c), E::Float(10.0), E::Float(32.0)]),
-                ),
-            );
         let checked = helper(&ir, "__compat_es5_checked_base");
         let read = helper(&ir, "__compat_ref_read");
         let decode = helper(&ir, "__compat_es5_decode_int");
+        let switch = arm_post_bootstrap_force_gc(&mut ir, cx, write, read, decode);
         let params = ir.function_impls[&cmp].param_slots.clone();
         assert_eq!(params.len(), 3);
         let (c, l, r) = (params[0], params[1], params[2]);
@@ -1261,6 +1417,7 @@ impl vm::SourcePlugin for RelationObserver {
             let_(lb, T::Int, base(l)),
             let_(rb, T::Int, base(r)),
             check(E::Gt(Box::new(rd(E::Int(11))), Box::new(E::Int(0)))),
+            check(call(switch, vec![E::Int(2), rd(E::Int(11))])),
             S::While {
                 condition: E::Lt(
                     Box::new(E::Var(cursor)),
@@ -1332,7 +1489,7 @@ impl vm::SourcePlugin for RelationObserver {
             .unwrap();
         f.body_stmts.splice(at..at, pre);
         eprintln!(
-            "REL145_ROOT_OBSERVER source={source:?} mode={} input_rows_exact_tag_slot_generation=true rhs_node_begin_gc=true comparator_no_private_frame=true",
+            "REL145_ROOT_OBSERVER source={source:?} mode={} input_rows_exact_tag_slot_generation=true rhs_node_begin_gc=true post_bootstrap_gc_arm=true comparator_no_private_frame=true",
             self.0
         );
         Ok(ir)
@@ -1346,14 +1503,62 @@ fn observed_relation(
     success: bool,
     parser_calls: usize,
 ) {
+    observed_relation_with_gc(source, observer, id, success, parser_calls, false);
+}
+fn observed_relation_with_gc(
+    source: &str,
+    observer: &'static dyn vm::SourcePlugin,
+    id: &'static str,
+    success: bool,
+    parser_calls: usize,
+    expect_post_bootstrap_gc: bool,
+) {
     let source = source.to_owned();
     std::thread::Builder::new().stack_size(33_554_432).spawn(move || {
-        let (mut m,counter)=probe_vm(&source,observer,id);
-        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst),0);
-        let status=m.run();
-        let calls=counter.load(std::sync::atomic::Ordering::SeqCst);
-        eprintln!("REL145_OBSERVER_VM source={source:?} status={status:?} parser_calls={calls} aot={} jit={} stack={:?}",m.aot_exec_count(),m.jit_native_exec_count(),m.stack());
-        assert_eq!(calls,parser_calls,"actual runtime parser entry count");
+        use std::sync::atomic::Ordering::SeqCst;
+        let (mut m, counts) = probe_vm(&source, observer, id);
+        assert_eq!(counts.parser.load(SeqCst), 0);
+        let status = m.run();
+        let calls = counts.parser.load(SeqCst);
+        let boot_begins = counts.bootstrap_node_begins.load(SeqCst);
+        let arm_calls = counts.arm_calls.load(SeqCst);
+        let arm_collections = counts.arm_collections.load(SeqCst);
+        let compare_samples = counts.compare_entry_samples.load(SeqCst);
+        let compare_collections = counts.compare_entry_collections.load(SeqCst);
+        eprintln!(
+            "REL145_OBSERVER_VM source={source:?} status={status:?} parser_calls={calls} bootstrap_node_begins={boot_begins} arm_calls={arm_calls} arm_collections={arm_collections} compare_entry_samples={compare_samples} compare_entry_collections={compare_collections} aot={} jit={} stack={:?}",
+            m.aot_exec_count(),
+            m.jit_native_exec_count(),
+            m.stack()
+        );
+        assert_eq!(calls, parser_calls, "actual runtime parser entry count");
+        if expect_post_bootstrap_gc {
+            assert!(
+                boot_begins > 0,
+                "bootstrap node_begin calls must run unarmed"
+            );
+            assert_eq!(arm_calls, 1, "post-bootstrap gc switch must arm once");
+            assert!(arm_collections >= 0, "arm must record HDR_COLLECTIONS");
+            assert_eq!(
+                compare_samples, 1,
+                "target comparison entry must sample HDR_COLLECTIONS"
+            );
+            assert!(
+                compare_collections > arm_collections,
+                "measured HDR_COLLECTIONS must advance between post-bootstrap arm and comparison entry"
+            );
+        } else {
+            assert_eq!(
+                (
+                    boot_begins,
+                    arm_calls,
+                    compare_samples,
+                    arm_collections,
+                    compare_collections,
+                ),
+                (0, 0, 0, -1, -1)
+            );
+        }
         if success {
             assert_eq!(status.unwrap(),vm::VmStatus::Halted);
             let vm::Value::Map(b)=m.stack().last().unwrap()else{panic!("Boolean box")};
@@ -1413,7 +1618,14 @@ fn primitive145_comparator_gc_roots() {
         let source = format!(
             "function f(){{return '10';}}function g(){{return '2';}}(f(){op}g())==={wanted};"
         );
-        observed_relation(&source, &OBS, "relational145-comparator-observer", true, 0);
+        observed_relation_with_gc(
+            &source,
+            &OBS,
+            "relational145-comparator-observer",
+            true,
+            0,
+            true,
+        );
         oracle(&source, serde_json::json!({"kind":"boolean","value":true}));
     }
 }
