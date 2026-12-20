@@ -42,10 +42,17 @@ pub(super) struct Plan {
     /// globalThis-property writes. These are ordinary shared environment
     /// entries, not lexical captures.
     pub source_bindings: Vec<BindingId>,
+    /// Bindings statically initialized or assigned from `globalThis` (directly
+    /// or transitively), collected before statement scanning so function
+    /// declarations see aliases declared later in the script.
+    pub global_this_aliases: HashSet<BindingId>,
 }
 impl Plan {
     pub fn contains(&self, i: u8) -> bool {
         self.mutated & (1 << i) != 0
+    }
+    pub fn is_global_this_alias(&self, id: BindingId) -> bool {
+        self.global_this_aliases.contains(&id)
     }
     pub fn entry(&self, i: u8) -> i64 {
         (self.mutated & ((1 << i) - 1)).count_ones() as i64
@@ -185,6 +192,202 @@ impl Scan<'_> {
             self.plan.initial |= bit;
         }
     }
+    fn collect_aliases(&mut self, ss: &[a::Stmt], s: ScopeId) {
+        loop {
+            let before = self.global_this_aliases.len();
+            self.collect_aliases_list(ss, s);
+            if self.global_this_aliases.len() == before {
+                break;
+            }
+        }
+    }
+    fn collect_aliases_function(&mut self, f: &a::Function) {
+        if let Some(&s) = self.g.function_scopes.get(&(f.span.lo.0, f.span.hi.0))
+            && let Some(b) = &f.body
+        {
+            self.collect_aliases_list(&b.stmts, s);
+        }
+    }
+    fn collect_aliases_list(&mut self, ss: &[a::Stmt], s: ScopeId) {
+        for st in ss {
+            self.collect_aliases_stmt(st, s);
+        }
+    }
+    fn collect_aliases_var(&mut self, d: &a::VarDecl, s: ScopeId) {
+        for v in &d.decls {
+            if let Some(e) = &v.init {
+                let global_this_value = self.is_global_this_value(e, s);
+                self.collect_aliases_expr(e, s);
+                if global_this_value
+                    && let a::Pat::Ident(n) = &v.name
+                    && let Some(id) = self.binding(s, n.id.sym.as_str())
+                {
+                    self.global_this_aliases.insert(id);
+                }
+            }
+        }
+    }
+    fn collect_aliases_stmt(&mut self, st: &a::Stmt, s: ScopeId) {
+        match st {
+            a::Stmt::Decl(a::Decl::Var(d)) => self.collect_aliases_var(d, s),
+            a::Stmt::Decl(a::Decl::Fn(d)) => self.collect_aliases_function(&d.function),
+            a::Stmt::Expr(e) => self.collect_aliases_expr(&e.expr, s),
+            a::Stmt::Block(b) => self.collect_aliases_list(&b.stmts, s),
+            a::Stmt::Return(r) => {
+                if let Some(e) = &r.arg {
+                    self.collect_aliases_expr(e, s);
+                }
+            }
+            a::Stmt::Throw(t) => self.collect_aliases_expr(&t.arg, s),
+            a::Stmt::If(b) => {
+                self.collect_aliases_expr(&b.test, s);
+                self.collect_aliases_stmt(&b.cons, s);
+                if let Some(e) = &b.alt {
+                    self.collect_aliases_stmt(e, s);
+                }
+            }
+            a::Stmt::While(l) => {
+                self.collect_aliases_expr(&l.test, s);
+                self.collect_aliases_stmt(&l.body, s);
+            }
+            a::Stmt::DoWhile(l) => {
+                self.collect_aliases_stmt(&l.body, s);
+                self.collect_aliases_expr(&l.test, s);
+            }
+            a::Stmt::For(l) => {
+                if let Some(i) = &l.init {
+                    match i {
+                        a::VarDeclOrExpr::VarDecl(d) => self.collect_aliases_var(d, s),
+                        a::VarDeclOrExpr::Expr(e) => self.collect_aliases_expr(e, s),
+                    }
+                }
+                if let Some(e) = &l.test {
+                    self.collect_aliases_expr(e, s);
+                }
+                if let Some(e) = &l.update {
+                    self.collect_aliases_expr(e, s);
+                }
+                self.collect_aliases_stmt(&l.body, s);
+            }
+            a::Stmt::ForIn(l) => {
+                self.collect_aliases_expr(&l.right, s);
+                self.collect_aliases_stmt(&l.body, s);
+            }
+            a::Stmt::ForOf(l) => {
+                self.collect_aliases_expr(&l.right, s);
+                self.collect_aliases_stmt(&l.body, s);
+            }
+            a::Stmt::Labeled(l) => self.collect_aliases_stmt(&l.body, s),
+            a::Stmt::Switch(v) => {
+                self.collect_aliases_expr(&v.discriminant, s);
+                for c in &v.cases {
+                    if let Some(e) = &c.test {
+                        self.collect_aliases_expr(e, s);
+                    }
+                    self.collect_aliases_list(&c.cons, s);
+                }
+            }
+            a::Stmt::Try(t) => {
+                self.collect_aliases_list(&t.block.stmts, s);
+                if let Some(h) = &t.handler {
+                    let hs = self
+                        .g
+                        .catch_scopes
+                        .get(&(h.span.lo.0, h.span.hi.0))
+                        .copied()
+                        .unwrap_or(s);
+                    self.collect_aliases_list(&h.body.stmts, hs);
+                }
+                if let Some(f) = &t.finalizer {
+                    self.collect_aliases_list(&f.stmts, s);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn collect_aliases_expr(&mut self, e: &a::Expr, s: ScopeId) {
+        match e {
+            a::Expr::Paren(p) => self.collect_aliases_expr(&p.expr, s),
+            a::Expr::Assign(x) => {
+                if let a::AssignTarget::Simple(a::SimpleAssignTarget::Member(m)) = &x.left {
+                    self.collect_aliases_member(m, s);
+                }
+                let global_this_value =
+                    x.op == a::AssignOp::Assign && self.is_global_this_value(&x.right, s);
+                self.collect_aliases_expr(&x.right, s);
+                if global_this_value
+                    && let a::AssignTarget::Simple(a::SimpleAssignTarget::Ident(n)) = &x.left
+                    && let Some(id) = self.binding(s, n.id.sym.as_str())
+                {
+                    self.global_this_aliases.insert(id);
+                }
+            }
+            a::Expr::Fn(f) => self.collect_aliases_function(&f.function),
+            a::Expr::Member(m) => self.collect_aliases_member(m, s),
+            a::Expr::Call(c) => {
+                if let a::Callee::Expr(e) = &c.callee {
+                    self.collect_aliases_expr(e, s);
+                }
+                for arg in &c.args {
+                    self.collect_aliases_expr(&arg.expr, s);
+                }
+            }
+            a::Expr::New(n) => {
+                self.collect_aliases_expr(&n.callee, s);
+                if let Some(args) = &n.args {
+                    for arg in args {
+                        self.collect_aliases_expr(&arg.expr, s);
+                    }
+                }
+            }
+            a::Expr::Unary(u) => self.collect_aliases_expr(&u.arg, s),
+            a::Expr::Update(u) => self.collect_aliases_expr(&u.arg, s),
+            a::Expr::Bin(b) => {
+                self.collect_aliases_expr(&b.left, s);
+                self.collect_aliases_expr(&b.right, s);
+            }
+            a::Expr::Seq(v) => {
+                for e in &v.exprs {
+                    self.collect_aliases_expr(e, s);
+                }
+            }
+            a::Expr::Cond(c) => {
+                self.collect_aliases_expr(&c.test, s);
+                self.collect_aliases_expr(&c.cons, s);
+                self.collect_aliases_expr(&c.alt, s);
+            }
+            a::Expr::Array(v) => {
+                for e in v.elems.iter().flatten() {
+                    self.collect_aliases_expr(&e.expr, s);
+                }
+            }
+            a::Expr::Object(v) => {
+                for p in &v.props {
+                    if let a::PropOrSpread::Prop(p) = p {
+                        match p.as_ref() {
+                            a::Prop::KeyValue(p) => {
+                                if let a::PropName::Computed(k) = &p.key {
+                                    self.collect_aliases_expr(&k.expr, s);
+                                }
+                                self.collect_aliases_expr(&p.value, s);
+                            }
+                            a::Prop::Getter(p) => self.collect_aliases_function(&p.function),
+                            a::Prop::Setter(p) => self.collect_aliases_function(&p.function),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn collect_aliases_member(&mut self, m: &a::MemberExpr, s: ScopeId) {
+        self.collect_aliases_expr(&m.obj, s);
+        if let a::MemberProp::Computed(k) = &m.prop {
+            self.collect_aliases_expr(&k.expr, s);
+        }
+    }
+
     fn function(&mut self, f: &a::Function) {
         if let Some(&s) = self.g.function_scopes.get(&(f.span.lo.0, f.span.hi.0))
             && let Some(b) = &f.body
@@ -340,9 +543,6 @@ impl Scan<'_> {
                 self.expr(&x.right, s, proof);
                 if let a::AssignTarget::Simple(a::SimpleAssignTarget::Ident(n)) = &x.left {
                     let name = n.id.sym.as_str();
-                    if let Some(id) = self.binding(s, name) {
-                        self.global_this_aliases.remove(&id);
-                    }
                     self.access(s, name, true, n.span, proof);
                 }
             }
@@ -381,11 +581,6 @@ impl Scan<'_> {
                 self.expr(&u.arg, s, proof);
             }
             a::Expr::Update(u) => {
-                if let a::Expr::Ident(ident) = u.arg.as_ref()
-                    && let Some(id) = self.binding(s, ident.sym.as_str())
-                {
-                    self.global_this_aliases.remove(&id);
-                }
                 self.expr(&u.arg, s, false);
             }
             a::Expr::Bin(b) => {
@@ -459,11 +654,13 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
             scan.access(g.script, &b.name, true, b.first_span, true);
         }
     }
+    scan.collect_aliases(&script.body, g.script);
     scan.list(&script.body, g.script, true);
     scan.plan.shared = scan.plan.mutated & scan.deferred_access != 0;
     let Scan {
         mut plan,
         first,
+        global_this_aliases,
         source_property_writes,
         ..
     } = scan;
@@ -471,6 +668,7 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
     source_bindings.sort_unstable_by_key(|id| id.0);
     plan.shared |= !source_bindings.is_empty();
     plan.source_bindings = source_bindings;
+    plan.global_this_aliases = global_this_aliases;
     for (i, span) in first.into_iter().enumerate() {
         if let Some(span) = span {
             let name = NAMES[i];
@@ -619,6 +817,30 @@ mod tests {
             ("delete globalThis.parseFloat;", 1 << 3, 1 << 3, false),
             ("delete globalThis.isNaN;", 1 << 4, 1 << 4, false),
             ("delete globalThis.isFinite;", 1 << 5, 1 << 5, false),
+            (
+                "function drop(){ delete g.parseInt; } var g = globalThis; drop();",
+                1 << 2,
+                1 << 2,
+                true,
+            ),
+            (
+                "function drop(){ delete g['parseInt']; } var g = globalThis; drop();",
+                1 << 2,
+                1 << 2,
+                true,
+            ),
+            (
+                "function f(){ var parseInt = function(x){ return x + 10; }; delete g.parseInt; return parseInt(5); } var g = globalThis;",
+                1 << 2,
+                1 << 2,
+                true,
+            ),
+            (
+                "function shadow(globalThis){ var g = globalThis; delete g.parseInt; }",
+                0,
+                0,
+                false,
+            ),
         ] {
             let (script, base) = crate::javascript::parser::parse_script(source, 0).unwrap();
             let mut graph = crate::javascript::scope::build(&script, source, 0, base).unwrap();

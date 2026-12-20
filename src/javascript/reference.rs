@@ -3781,7 +3781,7 @@ pub(super) fn lower_expr_value(
     }
 }
 
-fn global_this_object_value(
+pub(super) fn global_this_object_value(
     lower: &Lowerer<'_>,
     span: swc_common::Span,
 ) -> Result<Expr, ParseError> {
@@ -3918,6 +3918,37 @@ fn emit_global_property_delete(
     Ok(())
 }
 
+pub(super) enum GlobalPropertyTarget {
+    Definite(BindingId),
+    Checked(BindingId),
+}
+
+fn script_property_binding_for_member(
+    lower: &Lowerer<'_>,
+    member: &ast::MemberExpr,
+) -> Option<BindingId> {
+    let name = match &member.prop {
+        ast::MemberProp::Ident(property) => property.sym.to_string(),
+        ast::MemberProp::Computed(property)
+            if matches!(
+                unwrap_parens(&property.expr),
+                ast::Expr::Lit(ast::Lit::Str(_))
+            ) =>
+        {
+            let units = lower.member_key_units(member).ok()?;
+            String::from_utf16(&units).ok()?
+        }
+        _ => return None,
+    };
+    let id = lower
+        .graph
+        .scope(lower.graph.script)
+        .by_name
+        .get(&name)
+        .copied()?;
+    (lower.graph.binding(id).scope == lower.graph.script).then_some(id)
+}
+
 pub(super) fn global_this_property_binding(
     lower: &Lowerer<'_>,
     member: &ast::MemberExpr,
@@ -3962,26 +3993,56 @@ pub(super) fn global_this_property_binding(
     if !global_receiver {
         return None;
     }
-    let name = match &member.prop {
-        ast::MemberProp::Ident(property) => property.sym.to_string(),
-        ast::MemberProp::Computed(property)
-            if matches!(
-                unwrap_parens(&property.expr),
-                ast::Expr::Lit(ast::Lit::Str(_))
-            ) =>
-        {
-            let units = lower.member_key_units(member).ok()?;
-            String::from_utf16(&units).ok()?
-        }
-        _ => return None,
+    script_property_binding_for_member(lower, member)
+}
+
+pub(super) fn global_this_property_target(
+    lower: &Lowerer<'_>,
+    member: &ast::MemberExpr,
+    receiver_kind: Kind,
+) -> Option<GlobalPropertyTarget> {
+    if !matches!(receiver_kind, Kind::Object | Kind::Dynamic) {
+        return None;
+    }
+    if receiver_kind == Kind::Object
+        && let Some(binding) = global_this_property_binding(lower, member)
+    {
+        return Some(GlobalPropertyTarget::Definite(binding));
+    }
+    let ast::Expr::Ident(receiver) = unwrap_parens(&member.obj) else {
+        return None;
     };
-    let id = lower
+    let shared_global_this = lower
         .graph
         .scope(lower.graph.script)
         .by_name
-        .get(&name)
-        .copied()?;
-    (lower.graph.binding(id).scope == lower.graph.script).then_some(id)
+        .get("globalThis")
+        .is_some_and(|id| lower.graph.binding(*id).fn_sites.is_empty());
+    let may_be_global_this = match resolve(lower, receiver.sym.as_str()) {
+        NameHit::BuiltinGlobalThis => true,
+        NameHit::Local(id) | NameHit::Outer(id) => {
+            lower.globals.is_global_this_alias(id)
+                || (lower.graph.binding(id).scope == lower.graph.script
+                    && lower.graph.binding(id).name == "globalThis"
+                    && lower.graph.binding(id).fn_sites.is_empty())
+        }
+        NameHit::Global(i) => {
+            (i == super::global_binding::GLOBAL_THIS_INDEX
+                && lower.globals.initial & (1 << i) != 0
+                && shared_global_this)
+                || lower
+                    .graph
+                    .scope(lower.graph.script)
+                    .by_name
+                    .get(receiver.sym.as_str())
+                    .is_some_and(|id| lower.globals.is_global_this_alias(*id))
+        }
+        _ => false,
+    };
+    if !may_be_global_this {
+        return None;
+    }
+    script_property_binding_for_member(lower, member).map(GlobalPropertyTarget::Checked)
 }
 
 /// Store one declared Script binding in the shared environment used by nested
@@ -7643,7 +7704,17 @@ fn validate_expr(
                     {
                         retire_array_shapes(facts);
                     }
-                    return validate_expr(lower, &assign.right, facts);
+                    let rhs = validate_expr(lower, &assign.right, facts)?;
+                    if let Some(target) = global_this_property_target(lower, member, base.kind) {
+                        let binding = match target {
+                            GlobalPropertyTarget::Definite(id)
+                            | GlobalPropertyTarget::Checked(id) => id,
+                        };
+                        if facts.contains_key(&binding) {
+                            facts.insert(binding, ProfileFact::scalar(Kind::Dynamic));
+                        }
+                    }
+                    return Ok(rhs);
                 }
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(binding)) => {
                     ident_fact(lower, &binding.id, facts)?;

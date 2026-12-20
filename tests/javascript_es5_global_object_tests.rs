@@ -286,6 +286,19 @@ fn global_object_numeric_delete_read_and_call() {
         "var g = globalThis; var d = delete g.parseInt; d === true && typeof globalThis.parseInt === 'undefined'",
         true,
     );
+    // Function declaration scanned before later `var g = globalThis` alias.
+    assert_guest_bool(
+        "function drop(){ delete g.parseInt; } var g = globalThis; drop(); var name = ''; try { globalThis.parseInt('3'); } catch (e) { name = e.name; } typeof globalThis.parseInt === 'undefined' && name === 'TypeError' && typeof parseInt === 'function' && parseInt('3') === 3",
+        true,
+    );
+    assert_guest_bool(
+        "function drop(){ delete g['parseInt']; } var g = globalThis; drop(); var name = ''; try { globalThis.parseInt('3'); } catch (e) { name = e.name; } typeof globalThis.parseInt === 'undefined' && name === 'TypeError' && parseInt('3') === 3",
+        true,
+    );
+    assert_guest_bool(
+        "function f(){ var parseInt = function(x){ return x + 10; }; delete g.parseInt; return parseInt(5); } var g = globalThis; f() === 15 && typeof globalThis.parseInt === 'undefined' && parseInt('3') === 3",
+        true,
+    );
 }
 
 #[test]
@@ -306,6 +319,22 @@ fn global_object_numeric_replacement_and_order() {
     );
     assert_guest_bool(
         "globalThis.parseInt = 7; var name = ''; try { globalThis.parseInt('3'); } catch (e) { name = e.name; } globalThis.parseInt === 7 && name === 'TypeError'",
+        true,
+    );
+    assert_guest_bool(
+        "function setIt(fn) { g.parseInt = fn; } var g = globalThis; setIt(function(n) { return n + 1; }); globalThis.parseInt(41) === 42 && parseInt(41) === 42",
+        true,
+    );
+    assert_guest_bool(
+        "function replacement(n) { return n + 1; } globalThis['parseFloat'] = replacement; globalThis.parseFloat(41) === 42 && parseFloat(41) === 42",
+        true,
+    );
+    assert_guest_bool(
+        "function replacement(n) { return n + 1; } if (false) { globalThis.parseInt = replacement; } globalThis.parseInt('41') === 41 && parseInt('41') === 41",
+        true,
+    );
+    assert_guest_bool(
+        "function replacement(n) { return n + 1; } if (true) { globalThis.parseInt = replacement; } globalThis.parseInt(41) === 42 && parseInt(41) === 42",
         true,
     );
 }

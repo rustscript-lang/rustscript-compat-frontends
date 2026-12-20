@@ -3590,12 +3590,9 @@ impl Lowerer<'_> {
         step.extend(saved);
         owned.push(rhs);
         let carrier = self.active_carrier(span)?;
-        let global_property_binding = if left.kind == Kind::Object {
-            reference::global_this_property_binding(self, member)
-        } else {
-            None
-        };
-        let existing_global_property = if global_property_binding.is_some() {
+        let global_property_target =
+            reference::global_this_property_target(self, member, left.kind);
+        let existing_global_property = if let Some(target) = &global_property_target {
             let own = self.slot(span)?;
             let helpers = self
                 .objects
@@ -3609,7 +3606,16 @@ impl Lowerer<'_> {
                 ),
                 line: self.line(span),
             });
-            Some(own)
+            let global_obj = if matches!(target, reference::GlobalPropertyTarget::Checked(_)) {
+                let global_expr = reference::global_this_object_value(self, span)?;
+                let (obj, saved) = self.bind_temp(global_expr, span)?;
+                step.extend(saved);
+                owned.push(obj);
+                Some(obj)
+            } else {
+                None
+            };
+            Some((own, global_obj))
         } else {
             None
         };
@@ -3632,11 +3638,26 @@ impl Lowerer<'_> {
             span,
             &mut put,
         )?;
-        if let (Some(binding), Some(own)) = (global_property_binding, existing_global_property) {
+        if let (Some(target), Some((own, global_obj))) =
+            (global_property_target, existing_global_property)
+        {
+            let binding = match target {
+                reference::GlobalPropertyTarget::Definite(id)
+                | reference::GlobalPropertyTarget::Checked(id) => id,
+            };
             let mut sync = Vec::new();
             reference::sync_global_this_property_binding(self, binding, rhs, span, &mut sync)?;
+            let found = super::prelude::object::field(Expr::Var(own), "found");
+            let condition = if let Some(global_obj) = global_obj {
+                Expr::And(
+                    Box::new(value::strict_equal_flag(base, global_obj, None)),
+                    Box::new(found),
+                )
+            } else {
+                found
+            };
             put.push(Stmt::IfElse {
-                condition: super::prelude::object::field(Expr::Var(own), "found"),
+                condition,
                 then_branch: sync,
                 else_branch: Vec::new(),
                 line: self.line(span),
