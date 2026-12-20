@@ -172,3 +172,168 @@ fn print_unmentioned_does_not_install_or_import_println() {
     assert!(has_function(&present, "println"));
     assert!(has_function(&present, "__compat_es5_print"));
 }
+
+const PINNED_SEVENTEEN_OUTPUT: &str = "\
+1e+21\n\
+1e+22\n\
+-1e+21\n\
+1e-7\n\
+1e-8\n\
+1.5e+21\n\
+123456789012345680000\n\
+1.7976931348623157e+308\n\
+5e-324\n\
+0.1\n\
+0.3333333333333333\n\
+-0\n\
+0\n\
+100000000000000000000\n\
+1e+21\n\
+0.000001\n\
+0.00001\n";
+
+#[test]
+fn print_number_formatting_matches_pinned_mqjs() {
+    let source = "\
+print(1e21);
+print(1e22);
+print(-1e21);
+print(1e-7);
+print(1e-8);
+print(1.5e21);
+print(123456789012345678901);
+print(1.7976931348623157e308);
+print(5e-324);
+print(0.1);
+print(1/3);
+print(-0);
+print(0);
+print(1e20);
+print(999999999999999999999);
+print(1e-6);
+print(1e-5);";
+    assert_eq!(printed(source), PINNED_SEVENTEEN_OUTPUT);
+}
+
+#[test]
+fn console_log_number_formatting_matches_pinned_mqjs() {
+    let source = "\
+console.log(1e21);
+console.log(1e22);
+console.log(-1e21);
+console.log(1e-7);
+console.log(1e-8);
+console.log(1.5e21);
+console.log(123456789012345678901);
+console.log(1.7976931348623157e308);
+console.log(5e-324);
+console.log(0.1);
+console.log(1/3);
+console.log(-0);
+console.log(0);
+console.log(1e20);
+console.log(999999999999999999999);
+console.log(1e-6);
+console.log(1e-5);";
+    assert_eq!(printed(source), PINNED_SEVENTEEN_OUTPUT);
+}
+
+const STRING_NUMBER_MISMATCH_BITS: [(u32, &str); 17] = [
+    (1, "1e21"),
+    (2, "1e22"),
+    (4, "-1e21"),
+    (8, "1e-7"),
+    (16, "1e-8"),
+    (32, "1.5e21"),
+    (64, "123456789012345678901"),
+    (128, "1.7976931348623157e308"),
+    (256, "5e-324"),
+    (512, "0.1"),
+    (1024, "1/3"),
+    (2048, "-0"),
+    (4096, "0"),
+    (8192, "1e20"),
+    (16384, "999999999999999999999"),
+    (32768, "1e-6"),
+    (65536, "1e-5"),
+];
+
+const STRING_NUMBER_SOURCE: &str = "\
+var mask = 0;
+if (String(1e21) !== \"1e+21\") mask = mask + 1;
+if (String(1e22) !== \"1e+22\") mask = mask + 2;
+if (String(-1e21) !== \"-1e+21\") mask = mask + 4;
+if (String(1e-7) !== \"1e-7\") mask = mask + 8;
+if (String(1e-8) !== \"1e-8\") mask = mask + 16;
+if (String(1.5e21) !== \"1.5e+21\") mask = mask + 32;
+if (String(123456789012345678901) !== \"123456789012345680000\") mask = mask + 64;
+if (String(1.7976931348623157e308) !== \"1.7976931348623157e+308\") mask = mask + 128;
+if (String(5e-324) !== \"5e-324\") mask = mask + 256;
+if (String(0.1) !== \"0.1\") mask = mask + 512;
+if (String(1/3) !== \"0.3333333333333333\") mask = mask + 1024;
+if (String(-0) !== \"0\") mask = mask + 2048;
+if (String(0) !== \"0\") mask = mask + 4096;
+if (String(1e20) !== \"100000000000000000000\") mask = mask + 8192;
+if (String(999999999999999999999) !== \"1e+21\") mask = mask + 16384;
+if (String(1e-6) !== \"0.000001\") mask = mask + 32768;
+if (String(1e-5) !== \"0.00001\") mask = mask + 65536;
+mask;";
+
+fn read_number(source: &'static str, completion: Value) -> f64 {
+    let Value::Map(value) = completion else {
+        panic!("expected boxed completion {source:?}: {completion:?}");
+    };
+    assert_eq!(
+        value.get(&Value::string("tag")),
+        Some(&Value::Int(3)),
+        "{source:?} {value:?}"
+    );
+    let Some(Value::Float(number)) = value.get(&Value::string("number")) else {
+        panic!("expected boxed number payload {source:?}: {value:?}");
+    };
+    *number
+}
+
+#[test]
+fn string_call_number_formatting_matches_pinned_mqjs() {
+    let ir = parse(STRING_NUMBER_SOURCE);
+    assert!(
+        !has_function(&ir, "println"),
+        "String(number) regression must not import println"
+    );
+    assert!(
+        !has_function(&ir, "__compat_es5_print"),
+        "String(number) regression must not install print"
+    );
+    let (got, completion) = run(STRING_NUMBER_SOURCE);
+    assert_eq!(got, "", "{STRING_NUMBER_SOURCE:?}");
+    let number = read_number(STRING_NUMBER_SOURCE, completion);
+    assert!(
+        number.is_finite()
+            && !number.is_sign_negative()
+            && number.fract() == 0.0
+            && number < 131_072.0,
+        "expected integral mismatch mask in [0, 131072), got {number}"
+    );
+    let mask = number as u32;
+    let failed: Vec<&str> = STRING_NUMBER_MISMATCH_BITS
+        .iter()
+        .filter(|(bit, _)| (mask & bit) != 0)
+        .map(|(_, label)| *label)
+        .collect();
+    assert_eq!(
+        mask, 0,
+        "String(number) mismatches (mask={mask:#x}): {failed:?}"
+    );
+}
+
+#[test]
+fn print_number_specials_and_negative_small_values() {
+    assert_eq!(
+        printed(
+            "print(NaN, Infinity, -Infinity); \
+             print(-1e-7, -5e-324, -1.7976931348623157e308);"
+        ),
+        "NaN Infinity -Infinity\n-1e-7 -5e-324 -1.7976931348623157e+308\n"
+    );
+}
