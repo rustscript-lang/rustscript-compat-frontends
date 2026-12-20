@@ -818,6 +818,106 @@ pub(crate) fn append(
 /// returned index is the kernel `append_matcher` actually appended, and the
 /// caller records it so the gated `String.prototype.search` row calls that
 /// exact function instead of recomputing it from `test_index`.
+pub(crate) fn extra_regexp_marker(idx: usize, flags: &str) -> i64 {
+    let slot = (idx as i64) + 1;
+    let flag_code = match flags {
+        "" | "m" => 0,
+        "g" => 1,
+        "i" => 2,
+        _ => unreachable!("validated regexp flag"),
+    };
+    slot * 4 + flag_code
+}
+
+/// Predicate: `marker_expr` is an admitted non-global string-op marker
+/// (`0.0`, plus every extra `""`/`"m"`/`"i"` literal marker; canonical
+/// `/a/i` marker `2.0` stays outside `marker_is_nonglobal`).
+pub(crate) fn marker_is_nonglobal(marker_expr: E, extra_literals: &[(char, &'static str)]) -> E {
+    let mut expr = obj::eq(marker_expr.clone(), E::Float(0.0));
+    for (idx, &(_, flags)) in extra_literals.iter().enumerate() {
+        if matches!(flags, "" | "m" | "i") {
+            let m = extra_regexp_marker(idx, flags) as f64;
+            expr = obj::or(expr, obj::eq(marker_expr.clone(), E::Float(m)));
+        }
+    }
+    expr
+}
+
+/// Predicate: `marker_expr` is an admitted global marker (`1.0`, plus every
+/// extra `"g"` literal marker).
+pub(crate) fn marker_is_global(marker_expr: E, extra_literals: &[(char, &'static str)]) -> E {
+    let mut expr = obj::eq(marker_expr.clone(), E::Float(1.0));
+    for (idx, &(_, flags)) in extra_literals.iter().enumerate() {
+        if flags == "g" {
+            let m = extra_regexp_marker(idx, flags) as f64;
+            expr = obj::or(expr, obj::eq(marker_expr.clone(), E::Float(m)));
+        }
+    }
+    expr
+}
+
+/// Predicate: `marker_expr` is an admitted non-global marker including `i`
+/// (used by the `lastIndex` setter where the 3-entry environment admits
+/// `""`, `"m"`, and `"i"`).
+pub(crate) fn marker_is_non_global_any(
+    marker_expr: E,
+    needs_ignore: bool,
+    extra_literals: &[(char, &'static str)],
+) -> E {
+    let mut expr = obj::eq(marker_expr.clone(), E::Float(0.0));
+    if needs_ignore {
+        expr = obj::or(expr, obj::eq(marker_expr.clone(), E::Float(2.0)));
+    }
+    for (idx, &(_, flags)) in extra_literals.iter().enumerate() {
+        if flags != "g" {
+            let m = extra_regexp_marker(idx, flags) as f64;
+            expr = obj::or(expr, obj::eq(marker_expr.clone(), E::Float(m)));
+        }
+    }
+    expr
+}
+
+/// Dispatch to the right compiled regexp matcher kernel for `marker_var`.
+/// When `extra_literals` is empty or `marker_var` is `None`, emits the single
+/// `call(default_matcher, ...)` without any branch.
+pub(crate) fn dispatch_regexp_matcher(
+    default_matcher: u16,
+    extra_base: u16,
+    extra_literals: &[(char, &'static str)],
+    marker_var: Option<u16>,
+    units: E,
+    start: E,
+) -> E {
+    let call_one = |m: u16| {
+        obj::call(
+            m,
+            vec![
+                units.clone(),
+                start.clone(),
+                obj::int(TRANSITION_LIMIT),
+                obj::int(SCRATCH_LIMIT),
+            ],
+        )
+    };
+    let Some(marker_var) = marker_var else {
+        return call_one(default_matcher);
+    };
+    if extra_literals.is_empty() {
+        return call_one(default_matcher);
+    }
+    let mut expr = call_one(default_matcher);
+    for (idx, &(_, flags)) in extra_literals.iter().enumerate().rev() {
+        let marker = extra_regexp_marker(idx, flags) as f64;
+        let extra_matcher = extra_base + (idx as u16) * 2;
+        expr = obj::choose(
+            obj::eq(obj::var(marker_var), E::Float(marker)),
+            call_one(extra_matcher),
+            expr,
+        );
+    }
+    expr
+}
+
 pub(crate) fn append_test_support(
     lower: &mut Lowerer<'_>,
     ir: &mut FrontendIr,
@@ -867,6 +967,7 @@ pub(crate) fn append_test_support(
         stmts,
         value_index,
         "__compat_es5_regexp_test_value",
+        "a",
         "",
         0,
     )?;
@@ -1019,6 +1120,14 @@ fn append_test_adapter(
     } else {
         None
     };
+    let extra_literals: Vec<(char, &'static str)> =
+        e.lower.extra_regexp_literals.borrow().clone();
+    let receiver_marker = if !extra_literals.is_empty() {
+        Some(e.temp(T::Float, E::Float(0.0))?)
+    } else {
+        None
+    };
+    let extra_dispatch = (objects.regexp_extra_base, extra_literals.as_slice(), receiver_marker);
     let mut stored = vec![obj::assign(function_base, e.base(obj::var(callee)), l)];
     let test_match = vec![obj::assign(
         out,
@@ -1041,6 +1150,7 @@ fn append_test_adapter(
         units,
         kernel,
         matcher,
+        extra_dispatch,
         to_units,
         number_string,
         callee,
@@ -1065,6 +1175,7 @@ fn append_test_adapter(
             units,
             kernel,
             objects.regexp_ignore_matcher,
+            (0, &[], None),
             to_units,
             number_string,
             callee,
@@ -1104,6 +1215,7 @@ fn append_test_adapter(
         units,
         kernel,
         matcher,
+        extra_dispatch,
         to_units,
         number_string,
         callee,
@@ -1136,6 +1248,7 @@ fn append_test_adapter(
         units,
         kernel,
         matcher,
+        extra_dispatch,
         to_units,
         number_string,
         callee,
@@ -1160,6 +1273,7 @@ fn append_test_adapter(
             units,
             kernel,
             objects.regexp_ignore_matcher,
+            (0, &[], None),
             to_units,
             number_string,
             callee,
@@ -1190,6 +1304,7 @@ fn append_test_adapter(
         units,
         kernel,
         matcher,
+        extra_dispatch,
         to_units,
         number_string,
         callee,
@@ -1563,29 +1678,24 @@ fn append_test_adapter(
                     obj::int(layout::KIND_REGEXP),
                 ),
                 {
+                    let marker_read = e.read(obj::add(
+                        obj::var(receiver_base),
+                        obj::int(layout::REGEXP_GLOBAL_OFFSET),
+                    ));
                     let mut reads = vec![obj::assign(
                         is_global,
-                        obj::eq(
-                            e.read(obj::add(
-                                obj::var(receiver_base),
-                                obj::int(layout::REGEXP_GLOBAL_OFFSET),
-                            )),
-                            E::Float(1.0),
-                        ),
+                        marker_is_global(marker_read.clone(), &extra_literals),
                         l,
                     )];
                     if let Some(is_ignore) = is_ignore {
                         reads.push(obj::assign(
                             is_ignore,
-                            obj::eq(
-                                e.read(obj::add(
-                                    obj::var(receiver_base),
-                                    obj::int(layout::REGEXP_GLOBAL_OFFSET),
-                                )),
-                                E::Float(2.0),
-                            ),
+                            obj::eq(marker_read.clone(), E::Float(2.0)),
                             l,
                         ));
+                    }
+                    if let Some(rm) = receiver_marker {
+                        reads.push(obj::assign(rm, marker_read, l));
                     }
                     reads.push(obj::branch(
                         obj::tag_is(obj::var(callee), value::OBJECT),
@@ -1652,6 +1762,7 @@ fn argument_arm(
     units: u16,
     kernel: u16,
     matcher: u16,
+    extra_dispatch: (u16, &[(char, &'static str)], Option<u16>),
     to_units: u16,
     number_string: u16,
     callee: u16,
@@ -1816,14 +1927,13 @@ fn argument_arm(
     evaluate.push(S::Let {
         index: kernel,
         declared_schema: None,
-        expr: obj::call(
+        expr: dispatch_regexp_matcher(
             matcher,
-            vec![
-                obj::var(units),
-                kernel_start,
-                obj::int(TRANSITION_LIMIT),
-                obj::int(SCRATCH_LIMIT),
-            ],
+            extra_dispatch.0,
+            extra_dispatch.1,
+            extra_dispatch.2,
+            obj::var(units),
+            kernel_start,
         ),
         line: l,
     });
@@ -2220,6 +2330,7 @@ fn append_test_value(
     stmts: &mut Vec<S>,
     index: u16,
     name: &str,
+    source_text: &str,
     flags_text: &str,
     marker: i64,
 ) -> Result<(), ParseError> {
@@ -2246,7 +2357,7 @@ fn append_test_value(
         l,
     )];
     let test = super::intrinsics::string(&mut e, "test", frame, 0, &mut body)?;
-    let source = super::intrinsics::string(&mut e, "a", frame, 4, &mut body)?;
+    let source = super::intrinsics::string(&mut e, source_text, frame, 4, &mut body)?;
     let flags = super::intrinsics::string(
         &mut e,
         super::super::regexp_lowering::canonical_flags(flags_text),
@@ -2598,10 +2709,47 @@ pub(crate) fn append_flagged_value(
         stmts,
         index,
         name,
+        "a",
         flags,
         brand,
     )?;
     Ok(index)
+}
+
+/// Publish an extra single-character regexp literal beyond `/a/` with its
+/// unique marker in `REGEXP_GLOBAL_OFFSET`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_extra_value(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    stmts: &mut Vec<S>,
+    idx: usize,
+    ch: char,
+    flags: &str,
+    marker: i64,
+) -> Result<u16, ParseError> {
+    let name = format!("__compat_es5_regexp_extra_value_{idx}");
+    let source = ch.to_string();
+    if flags == "g" {
+        append_global_value_with(lower, ir, carrier_schema, span, stmts, &name, &source, marker)
+    } else {
+        let index = super::heap::fresh_index(lower, ir, span)?;
+        append_test_value(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            stmts,
+            index,
+            &name,
+            &source,
+            flags,
+            marker,
+        )?;
+        Ok(index)
+    }
 }
 
 /// Publish the admitted global `/a/g` literal with inherited members.
@@ -2621,6 +2769,29 @@ pub(crate) fn append_global_value(
     carrier_schema: &T,
     span: swc_common::Span,
     stmts: &mut Vec<S>,
+) -> Result<u16, ParseError> {
+    append_global_value_with(
+        lower,
+        ir,
+        carrier_schema,
+        span,
+        stmts,
+        "__compat_es5_regexp_global_value",
+        "a",
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_global_value_with(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &T,
+    span: swc_common::Span,
+    stmts: &mut Vec<S>,
+    name: &str,
+    source_text: &str,
+    marker: i64,
 ) -> Result<u16, ParseError> {
     let index = super::heap::fresh_index(lower, ir, span)?;
     let c = lower.slot(span)?;
@@ -2646,7 +2817,7 @@ pub(crate) fn append_global_value(
         l,
     )];
     let test = super::intrinsics::string(&mut e, "test", frame, 0, &mut body)?;
-    let source = super::intrinsics::string(&mut e, "a", frame, 3, &mut body)?;
+    let source = super::intrinsics::string(&mut e, source_text, frame, 3, &mut body)?;
     let flags = super::intrinsics::string(&mut e, "g", frame, 4, &mut body)?;
     let index_key = super::intrinsics::string(&mut e, "lastIndex", frame, 5, &mut body)?;
     let source_key = super::intrinsics::string(&mut e, "source", frame, 6, &mut body)?;
@@ -2836,6 +3007,17 @@ pub(crate) fn append_global_value(
         ),
         l,
     ));
+    if marker != 1 {
+        let marker_base = e.integer()?;
+        body.push(obj::assign(marker_base, e.base(obj::var(object)), l));
+        body.push(e.write(
+            obj::add(
+                obj::var(marker_base),
+                obj::int(layout::REGEXP_GLOBAL_OFFSET),
+            ),
+            E::Float(marker as f64),
+        )?);
+    }
     // The owner, both metadata Strings and the marker stay in caller roots
     // while the environment is pending; no function points to it before every
     // entry is initialized.
@@ -2943,7 +3125,7 @@ pub(crate) fn append_global_value(
     obj::declare(
         ir,
         stmts,
-        "__compat_es5_regexp_global_value",
+        name,
         index,
         vec![c],
         vec![carrier_schema.clone()],
@@ -3038,28 +3220,20 @@ pub(crate) fn append_lastindex_set_adapter(
                 ),
                 vec![obj::branch(
                     {
+                        let extra_literals = e.lower.extra_regexp_literals.borrow();
                         let marker = e.read(obj::add(
                             obj::var(receiver_base),
                             obj::int(layout::REGEXP_GLOBAL_OFFSET),
                         ));
-                        let nong = obj::eq(marker.clone(), E::Float(0.0));
-                        let nong = if e.lower.needs_regexp_ignore.get() {
-                            obj::or(nong, obj::eq(marker, E::Float(2.0)))
-                        } else {
-                            nong
-                        };
+                        let nong = marker_is_non_global_any(
+                            marker.clone(),
+                            e.lower.needs_regexp_ignore.get(),
+                            &extra_literals,
+                        );
+                        let glob = marker_is_global(marker, &extra_literals);
                         obj::or(
                             obj::and(obj::eq(obj::var(env_count), obj::int(3)), nong),
-                            obj::and(
-                                obj::eq(obj::var(env_count), obj::int(4)),
-                                obj::eq(
-                                    e.read(obj::add(
-                                        obj::var(receiver_base),
-                                        obj::int(layout::REGEXP_GLOBAL_OFFSET),
-                                    )),
-                                    E::Float(1.0),
-                                ),
-                            ),
+                            obj::and(obj::eq(obj::var(env_count), obj::int(4)), glob),
                         )
                     },
                     vec![

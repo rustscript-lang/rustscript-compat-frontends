@@ -537,6 +537,7 @@ mod tests {
             needs_regexp_lastindex: std::cell::Cell::new(false),
             needs_regexp_ignore: std::cell::Cell::new(false),
             needs_regexp_multiline: std::cell::Cell::new(false),
+            extra_regexp_literals: std::cell::RefCell::new(Vec::new()),
             pending_normal: None,
             pending_completion: None,
             pending_payload: None,

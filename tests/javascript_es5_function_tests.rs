@@ -3706,7 +3706,7 @@ fn new_error_message_and_inherited_name_are_preserved() {
 fn new_error_unsupported_constructor_inputs_stay_refused() {
     for source in [
         "new Error();",
-        "new Error(\"other\");",
+        "new Error(1);",
         "var Error=1;new Error(\"boom\");",
     ] {
         match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source) {

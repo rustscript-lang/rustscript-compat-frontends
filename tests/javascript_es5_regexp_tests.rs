@@ -2014,3 +2014,82 @@ fn regexp_flags_on_plain_object_is_undefined() {
         &[("plain-object-flags", true)],
     );
 }
+
+#[test]
+fn fixed_micro_regexp_shared_single_char_literal_argument_and_base() {
+    shared(
+        r#"
+var matchHit = 'abc'.match(/b/)[0] === 'b';
+matchHit;
+var matchType = typeof ('abc'.match(/b/)) === 'object';
+matchType;
+var replaceHit = 'aXc'.replace(/X/, 'b') === 'abc';
+replaceHit;
+var testHit = /b/.test('abc') === true;
+testHit;
+"#,
+        &[
+            ("matchHit", true),
+            ("matchType", true),
+            ("replaceHit", true),
+            ("testHit", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_shared_extra_ignore_case_string_ops() {
+    shared(
+        r#"
+var r = /B/i;
+r.lastIndex = 2;
+var m = 'abc'.match(r);
+var matchHit = m !== null && m[0] === 'b' && m.index === 1 && m.input === 'abc' && r.lastIndex === 2;
+matchHit;
+var matchMiss = 'abc'.match(/x/i) === null;
+matchMiss;
+var searchHit = 'abc'.search(r) === 1 && r.lastIndex === 2;
+searchHit;
+var searchMiss = 'abc'.search(/x/i) === -1;
+searchMiss;
+var replaceHit = 'abc'.replace(r, 'Z') === 'aZc' && r.lastIndex === 2;
+replaceHit;
+var replaceMiss = 'abc'.replace(/x/i, 'Z') === 'abc';
+replaceMiss;
+var splitParts = 'abc'.split(r);
+var splitHit = splitParts.length === 2 && splitParts[0] === 'a' && splitParts[1] === 'c' && r.lastIndex === 0;
+splitHit;
+var splitMissParts = 'abc'.split(/x/i);
+var splitMiss = splitMissParts.length === 1 && splitMissParts[0] === 'abc';
+splitMiss;
+"#,
+        &[
+            ("matchHit", true),
+            ("matchMiss", true),
+            ("searchHit", true),
+            ("searchMiss", true),
+            ("replaceHit", true),
+            ("replaceMiss", true),
+            ("splitHit", true),
+            ("splitMiss", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_micro_regexp_refuses_multi_char_and_metachar_patterns() {
+    for source in ["'abc'.match(/ab/);", "'abc'.match(/a+/);", "/[a-z]/.test('a');"] {
+        let Err(error) = compile_javascript_es5_source(source) else {
+            panic!("unsupported regexp pattern was admitted: {source}");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<SourcePathError>(),
+                Some(SourcePathError::Source(_) | SourcePathError::SourceWithMap { .. })
+            ) && error
+                .to_string()
+                .contains("unsupported JavaScript ES5 P0 primitive expression"),
+            "unexpected refusal for {source}: {error:?}"
+        );
+    }
+}
