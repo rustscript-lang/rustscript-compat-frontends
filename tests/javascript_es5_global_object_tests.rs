@@ -304,7 +304,7 @@ fn global_object_numeric_delete_read_and_call() {
 #[test]
 fn global_object_numeric_replacement_and_order() {
     assert_guest_bool(
-        "function replacement(n) { return n + 1; } globalThis.parseInt = replacement; globalThis.parseInt(41) === 42 && parseInt(41) === 42",
+        "function replacement(n) { return n + 1; } globalThis.parseInt = replacement; globalThis.parseInt(41) === 42 && parseInt(41) === 42 && parseInt('41') === '411'",
         true,
     );
     // Pinned mquickjs 6d4d7eb6: delete then overwrite updates the member without re-binding bare parseInt.
