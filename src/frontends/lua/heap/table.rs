@@ -51,6 +51,12 @@ const CURRENT_EDGE: u32 = 0;
 /// Table-to-cell field. Not `__mode`, and not the per-closure field that
 /// points at that closure's own node. This id is not a Lua number.
 const CELL_EDGE: u32 = 2;
+/// First private field of an environment table. Each captured binding is a
+/// later field, so several cells stay distinct edges the collector already
+/// walks. Field 0 is `__mode` and field 2 is the single-cell helper.
+const ENV_CELL_BASE: u32 = 8;
+/// Closure-to-environment field. Not the single test upvalue edge.
+const CLOSURE_ENV_EDGE: u32 = 1;
 
 /// Hard caps. Edges and root slots are counted separately so fields cannot
 /// grow past the edge cap by avoiding the node cap.
@@ -932,6 +938,10 @@ impl EdgeKey {
     }
 
     fn closure_key(key: ClosureRef) -> Self {
+        Self::identity(key.slot(), key.generation(), key.kind())
+    }
+
+    fn upvalue_key(key: UpvalueRef) -> Self {
         Self::identity(key.slot(), key.generation(), key.kind())
     }
 
@@ -2334,6 +2344,13 @@ impl LuaHeap {
         Ok(UpvalueRef::upvalue(self.domain, index, generation))
     }
 
+    /// Rebuilds a cell handle for this heap. A stale generation is not a cell.
+    pub fn open_upvalue(&self, slot: u32, generation: u32) -> Result<UpvalueRef, HeapError> {
+        let cell = UpvalueRef::upvalue(self.domain, slot, generation);
+        self.require_upvalue(cell)?;
+        Ok(cell)
+    }
+
     pub(crate) fn check_capture_idle(&self) -> Result<(), HeapError> {
         self.deny_unbarriered()?;
         if self.has_mark_cleanup() {
@@ -3136,6 +3153,19 @@ impl LuaHeap {
         Ok(())
     }
 
+    /// Drops one unrooted closure that never became a guest hold.
+    ///
+    /// Used when publish fails before the shell is issued. A rooted or edged
+    /// closure is not a candidate; callers release the hold first.
+    pub(crate) fn rollback_closure(&mut self, closure: ClosureRef) -> Result<(), HeapError> {
+        self.require_closure(closure)?;
+        self.ensure_sweep_open()?;
+        self.remove_edges_touching(closure.slot());
+        self.slots[closure.slot() as usize].carrier = None;
+        self.release_slot(closure.slot());
+        Ok(())
+    }
+
     /// Issues the guest array for a live table.
     ///
     /// The slot keeps one array until release. A second issue for that live
@@ -3428,6 +3458,29 @@ impl LuaHeap {
             Some(SlotCarrier::Callable(callable)) => Ok(Arc::clone(callable)),
             Some(SlotCarrier::Table(_)) | None => Err(HeapError::CarrierNotBound),
         }
+    }
+
+    /// Binds the exact Core callable to one fresh closure generation.
+    ///
+    /// Production closures may carry a Core environment. That environment is
+    /// not a Lua upvalue. The stored Arc is the identity later returned by
+    /// [`Self::closure_callable`].
+    pub(crate) fn bind_closure_callable(
+        &mut self,
+        closure: ClosureRef,
+        callable: Arc<CallableValue>,
+    ) -> Result<(), HeapError> {
+        self.require_closure(closure)?;
+        self.deny_unbarriered()?;
+        if callable.kind != CallableKind::FunctionItem {
+            return Err(HeapError::WrongKind);
+        }
+        let index = closure.slot() as usize;
+        if self.slots[index].carrier.is_some() {
+            return Err(HeapError::CarrierAlreadyBound);
+        }
+        self.slots[index].carrier = Some(SlotCarrier::Callable(callable));
+        Ok(())
     }
 
     /// Test-only: a closure handle naming this live table's slot and
@@ -3745,6 +3798,101 @@ impl LuaHeap {
         let cell = UpvalueRef::upvalue(self.domain, *slot, *generation);
         self.require_upvalue(cell)?;
         Ok(cell)
+    }
+
+    fn env_cell_field(index: u32) -> Result<u32, HeapError> {
+        // LuaJIT's distinct-upvalue cap. A larger index is not a field id.
+        if index >= 60 {
+            return Err(HeapError::WrongKind);
+        }
+        Ok(ENV_CELL_BASE + index)
+    }
+
+    /// Points one private environment field at one live cell.
+    ///
+    /// The field id is not a Lua key. Repeating the same index overwrites that
+    /// one edge and does not allocate another. The collector follows every
+    /// upvalue value on a table, so this is the multi-cell graph. It does not
+    /// use the single closure upvalue edge.
+    pub(crate) fn link_env_cell(
+        &mut self,
+        env: TableRef,
+        index: u32,
+        cell: UpvalueRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(env)?;
+        self.require_upvalue(cell)?;
+        let field = Self::env_cell_field(index)?;
+        self.write_from(
+            env.slot(),
+            EdgeKey::Field(field),
+            EdgeValue::Upvalue {
+                slot: cell.slot(),
+                generation: cell.generation(),
+            },
+        )
+    }
+
+    /// The cell stored at one environment field. The handle is rebuilt from
+    /// that edge and checked against this heap's live generation.
+    pub(crate) fn env_cell(&self, env: TableRef, index: u32) -> Result<UpvalueRef, HeapError> {
+        self.require_live(env)?;
+        let field = Self::env_cell_field(index)?;
+        let Some(value) = self.stored_from(env.slot(), &EdgeKey::Field(field)) else {
+            return Err(HeapError::StaleHandle);
+        };
+        let EdgeValue::Upvalue { slot, generation } = value else {
+            return Err(HeapError::WrongKind);
+        };
+        let cell = UpvalueRef::upvalue(self.domain, *slot, *generation);
+        self.require_upvalue(cell)?;
+        Ok(cell)
+    }
+
+    /// Points a closure at the private environment table that owns its cells.
+    ///
+    /// One edge. The table, not this edge, names every cell. A mark that
+    /// reaches the closure follows the table and then each cell.
+    pub(crate) fn link_closure_env(
+        &mut self,
+        closure: ClosureRef,
+        env: TableRef,
+    ) -> Result<(), HeapError> {
+        self.require_closure(closure)?;
+        self.require_live(env)?;
+        self.write_from(
+            closure.slot(),
+            EdgeKey::Field(CLOSURE_ENV_EDGE),
+            EdgeValue::Table {
+                slot: env.slot(),
+                generation: env.generation(),
+            },
+        )
+    }
+
+    /// The environment table a closure publishes. A missing edge is not an
+    /// empty capture list; production closures always carry one.
+    pub(crate) fn closure_env(&self, closure: ClosureRef) -> Result<TableRef, HeapError> {
+        self.require_closure(closure)?;
+        let Some(value) = self.stored_from(closure.slot(), &EdgeKey::Field(CLOSURE_ENV_EDGE))
+        else {
+            return Err(HeapError::StaleHandle);
+        };
+        let EdgeValue::Table { slot, generation } = value else {
+            return Err(HeapError::WrongKind);
+        };
+        let env = TableRef::table(self.domain, *slot, *generation);
+        self.require_live(env)?;
+        Ok(env)
+    }
+
+    /// Drops one unrooted cell that never received an environment edge.
+    pub(crate) fn rollback_upvalue(&mut self, cell: UpvalueRef) -> Result<(), HeapError> {
+        self.require_upvalue(cell)?;
+        self.ensure_sweep_open()?;
+        self.remove_edges_touching(cell.slot());
+        self.release_slot(cell.slot());
+        Ok(())
     }
 
     /// The table currently stored in a cell.
@@ -4103,6 +4251,64 @@ impl LuaHeap {
     ) -> Result<(), HeapError> {
         self.require_live(key)?;
         self.write_table_edge(from, EdgeKey::object(key), to)
+    }
+
+    /// Roots one closure from the private anchor. The key is the closure
+    /// identity, not a guest field and not a second object id.
+    pub(crate) fn hold_closure(
+        &mut self,
+        anchor: TableRef,
+        closure: ClosureRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(anchor)?;
+        self.require_closure(closure)?;
+        self.deny_unbarriered()?;
+        self.write_edge(
+            anchor,
+            EdgeKey::closure_key(closure),
+            EdgeValue::Closure {
+                slot: closure.slot(),
+                generation: closure.generation(),
+            },
+        )
+    }
+
+    /// Drops the anchor hold for one closure generation. A missing edge is
+    /// still success: the lease count is the authority for whether it was held.
+    pub(crate) fn release_hold_closure(
+        &mut self,
+        anchor: TableRef,
+        closure: ClosureRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(anchor)?;
+        self.clear_edge(anchor, &EdgeKey::closure_key(closure))
+    }
+
+    pub(crate) fn hold_upvalue(
+        &mut self,
+        anchor: TableRef,
+        cell: UpvalueRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(anchor)?;
+        self.require_upvalue(cell)?;
+        self.deny_unbarriered()?;
+        self.write_edge(
+            anchor,
+            EdgeKey::upvalue_key(cell),
+            EdgeValue::Upvalue {
+                slot: cell.slot(),
+                generation: cell.generation(),
+            },
+        )
+    }
+
+    pub(crate) fn release_hold_upvalue(
+        &mut self,
+        anchor: TableRef,
+        cell: UpvalueRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(anchor)?;
+        self.clear_edge(anchor, &EdgeKey::upvalue_key(cell))
     }
 
     /// Writes one string under an object key, in the same record and quota.
@@ -9304,6 +9510,7 @@ pub enum GuestKey {
     Number(f64),
     Bytes(Vec<u8>),
     Object(TableRef),
+    Closure(ClosureRef),
 }
 
 /// One stored field. Absence is nil, not a stored null shell.
@@ -9312,6 +9519,7 @@ pub enum StoredField {
     Absent,
     Scalar(Value),
     Table(TableRef),
+    Closure(ClosureRef),
 }
 
 impl GuestKey {
@@ -9329,6 +9537,7 @@ impl GuestKey {
                 Err(_) => Ok(EdgeKey::Bytes(bytes.clone())),
             },
             Self::Object(table) => Ok(EdgeKey::object(*table)),
+            Self::Closure(closure) => Ok(EdgeKey::closure_key(*closure)),
         }
     }
 }
@@ -9366,6 +9575,28 @@ impl LuaHeap {
         self.write_table_edge(from, key.edge()?, to)
     }
 
+    /// Stores the original closure generation under a guest key.
+    ///
+    /// The edge is the same graph record as a table field. It does not allocate
+    /// another closure or copy the callable Arc.
+    pub fn write_guest_closure(
+        &mut self,
+        from: TableRef,
+        key: &GuestKey,
+        to: ClosureRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(from)?;
+        self.require_closure(to)?;
+        self.write_edge(
+            from,
+            key.edge()?,
+            EdgeValue::Closure {
+                slot: to.slot(),
+                generation: to.generation(),
+            },
+        )
+    }
+
     pub fn clear_guest(&mut self, from: TableRef, key: &GuestKey) -> Result<(), HeapError> {
         self.require_live(from)?;
         self.clear_edge(from, &key.edge()?)
@@ -9380,6 +9611,9 @@ impl LuaHeap {
             Some(EdgeValue::Scalar(value)) => StoredField::Scalar(value.clone()),
             Some(EdgeValue::Table { slot, generation }) => {
                 StoredField::Table(TableRef::table(self.domain, *slot, *generation))
+            }
+            Some(EdgeValue::Closure { slot, generation }) => {
+                StoredField::Closure(ClosureRef::closure(self.domain, *slot, *generation))
             }
             Some(_) => return Err(HeapError::WrongKind),
         })

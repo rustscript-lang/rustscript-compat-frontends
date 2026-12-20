@@ -3513,6 +3513,7 @@ fn mode_string_len(heap: &LuaHeap, edge_index: u32) -> Option<usize> {
     let edge = heap.edge_slots[edge_index as usize].edge.as_ref()?;
     match &edge.value {
         EdgeValue::Scalar(Value::String(mode)) => Some(mode.len()),
+        EdgeValue::Scalar(Value::Bytes(mode)) => Some(mode.len()),
         _ => None,
     }
 }
@@ -3521,6 +3522,7 @@ fn mode_string_byte(heap: &LuaHeap, edge_index: u32, at: usize) -> Option<u8> {
     let edge = heap.edge_slots[edge_index as usize].edge.as_ref()?;
     match &edge.value {
         EdgeValue::Scalar(Value::String(mode)) => mode.as_bytes().get(at).copied(),
+        EdgeValue::Scalar(Value::Bytes(mode)) => mode.get(at).copied(),
         _ => None,
     }
 }
@@ -3757,7 +3759,7 @@ impl LuaHeap {
         let edge = self.edge_slots[index as usize].edge.as_ref()?;
         let (value_slot, value_string) = match &edge.value {
             EdgeValue::Table { slot, .. } => (Some(*slot), false),
-            EdgeValue::Scalar(Value::String(_)) => (None, true),
+            EdgeValue::Scalar(Value::String(_) | Value::Bytes(_)) => (None, true),
             _ => (None, false),
         };
         Some((index, value_slot, value_string))

@@ -29,6 +29,11 @@ pub(crate) mod table_iteration;
 pub(crate) mod table_length;
 #[path = "host_owner/table_runtime.rs"]
 pub(crate) mod table_runtime;
+#[path = "host_owner/call_runtime.rs"]
+pub(crate) mod call_runtime;
+#[cfg(test)]
+#[path = "host_owner/call_final_acceptance.rs"]
+mod call_final_acceptance;
 
 pub(crate) use gc_numeric_string::parse_gc_numeric_string;
 
@@ -74,21 +79,31 @@ impl Collection {
                 state.detached_inner_capture.retire();
                 state.mutable_number_upvalue.retire();
             }
-        }
-        if outcome.is_err() {
-            value_carrier::close_owned(vm);
+            if outcome.is_err() {
+                value_carrier::close_owned(vm);
+            }
+            call_runtime::close_open(vm);
         }
         outcome
     }
 
-    /// Strict Lua product projection. Every input must already be a live
-    /// `lua.value` carrier in this VM. Raw integers, non-resource values,
-    /// foreign resources, closed handles, and handles from another arena are
-    /// rejected. This is not a guesser for an arbitrary Core stack; callers
-    /// that need the original stack use `vm.stack()`. Projection borrows the
-    /// carrier and does not consume it.
+    /// Strict Lua product projection. A halted chunk leaves one `lua.completion`
+    /// transport; an Ok completion expands to the exact guest list, including
+    /// zero values. A stack of live `lua.value` carriers is still projected for
+    /// the existing carrier checks. Raw integers, foreign resources, closed
+    /// handles, and handles from another arena are rejected. Callers that need
+    /// the original stack use `vm.stack()`. Projection borrows and does not
+    /// consume the transport.
     pub fn product_values(vm: &mut Vm) -> Result<Vec<Value>, VmError> {
         let stack = vm.stack().to_vec();
+        if stack.len() == 1 {
+            if let Some(payloads) = call_runtime::expand_root(vm, &stack[0])? {
+                return payloads
+                    .iter()
+                    .map(|payload| Ok(value_carrier::project_payload(payload)))
+                    .collect();
+            }
+        }
         stack
             .iter()
             .map(|value| project_product_value(vm, value))
@@ -526,7 +541,8 @@ pub use register as register_lua_hosts;
 pub fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
     register_adapters(registry, |op| Box::new(Adapter { op }))?;
     register_values(registry)?;
-    register_tables(registry)
+    register_tables(registry)?;
+    register_calls(registry)
 }
 
 fn register_values(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
@@ -598,6 +614,49 @@ fn register_tables(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
         let owned_name = name.clone();
         registry.register_exact_owned(&name, arity, schema, move |_| {
             table_runtime::owned_adapter(&owned_name)
+        })?;
+        registry.authorize_registered_builtin_import(&name);
+    }
+    Ok(())
+}
+
+pub(crate) fn call_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                value_carrier::LuaValueCarrier::key(),
+                "Lua value",
+            ));
+            builder.resource(ResourceTypeSchema::new(call_runtime::pack_key(), "Lua pack"));
+            builder.resource(ResourceTypeSchema::new(
+                call_runtime::completion_key(),
+                "Lua completion",
+            ));
+            builder.resource(ResourceTypeSchema::new(call_runtime::env_key(), "Lua environment"));
+            for function in call_runtime::specs() {
+                builder.function(function);
+            }
+            builder
+                .build()
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
+fn register_calls(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
+    let catalog = call_catalog()?;
+    for function in call_runtime::specs() {
+        let name = function.name.clone();
+        let schema = HostImportSchema::from_function(&catalog, &function);
+        let arity = u8::try_from(schema.arity()).map_err(|_| fault("call host arity overflow"))?;
+        let owned_name = name.clone();
+        registry.register_exact_owned(&name, arity, schema, move |_| {
+            call_runtime::owned_adapter(&owned_name)
         })?;
         registry.authorize_registered_builtin_import(&name);
     }

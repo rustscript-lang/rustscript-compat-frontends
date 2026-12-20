@@ -6,7 +6,7 @@
 use super::analysis::{self, AnalysisError, AnalyzedLuaUnit};
 use super::ast::{self, AssignTarget, BinOp, Block, Chunk, Expr, Span, Stmt, UnOp};
 use super::resolve::{self, Resolution};
-use super::runtime::host_owner::{self, table_runtime, value_carrier};
+use super::runtime::host_owner::{self, call_runtime, table_runtime, value_carrier};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -52,7 +52,15 @@ pub(super) fn lower_production(source: &str) -> Result<FrontendIr, ParseError> {
         host_owner::value_catalog().map_err(|error| ParseError::at_line(1, error.to_string()))?;
     let table_catalog =
         host_owner::table_catalog().map_err(|error| ParseError::at_line(1, error.to_string()))?;
-    let mut lower = Lowerer::new(source, unit.resolution(), catalog, table_catalog)?;
+    let call_catalog =
+        host_owner::call_catalog().map_err(|error| ParseError::at_line(1, error.to_string()))?;
+    let mut lower = Lowerer::new(
+        source,
+        unit.resolution(),
+        catalog,
+        table_catalog,
+        call_catalog,
+    )?;
     lower.finish(unit.chunk())
 }
 
@@ -62,18 +70,33 @@ struct Lowerer<'a> {
     builder: LocalIrBuilder,
     catalog: Arc<HostApiCatalog>,
     table_catalog: Arc<HostApiCatalog>,
+    call_catalog: Arc<HostApiCatalog>,
     preamble: Vec<CoreStmt>,
+    frame_lets: Option<Vec<CoreStmt>>,
     bindings: Vec<Option<Place>>,
     transfer: LocalSlot,
     exited: LocalSlot,
-    displace: LocalSlot,
     discard: LocalSlot,
-    result: Place,
     loops: Vec<LoopFrame>,
     dispatch_labels: Vec<Vec<usize>>,
     live: HashSet<LocalSlot>,
     temp_seq: u32,
-    spare: Vec<Place>,
+    scratch: FrameScratch,
+    open_owned: Vec<OwnedTransport>,
+    emitted_host: Vec<&'static str>,
+    function_id: u32,
+    cell_map: Vec<(Span, Vec<usize>)>,
+    func_span: Span,
+    outcome: LocalSlot,
+    arg_pack: Option<LocalSlot>,
+    param_count: u32,
+    env_slot: Option<LocalSlot>,
+    chunk_env: Option<LocalSlot>,
+    dispatch_env: Option<LocalSlot>,
+    call_dispatch: Option<u16>,
+    globals: Option<LocalSlot>,
+    code_seq: u32,
+    codes: Vec<ScriptCode>,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +106,42 @@ struct Place {
 
 struct LoopFrame {
     break_flag: LocalSlot,
+}
+
+/// Slots reused inside one function frame. High water follows active nesting,
+/// not source statement count. Lexical bindings never enter these lists.
+/// Nested functions save and restore the whole scratch so their pools cannot
+/// alias the caller.
+#[derive(Clone, Default)]
+struct FrameScratch {
+    values_free: Vec<Place>,
+    values_out: HashSet<LocalSlot>,
+    lexical: HashSet<LocalSlot>,
+    install_free: Vec<LocalSlot>,
+    completion_free: Vec<LocalSlot>,
+    completion_live: HashSet<LocalSlot>,
+    pack_free: Vec<LocalSlot>,
+    pack_live: HashSet<LocalSlot>,
+    env_free: Vec<LocalSlot>,
+    env_live: HashSet<LocalSlot>,
+    loaded_free: Vec<LocalSlot>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnedTransport {
+    Pack(LocalSlot),
+    Env(LocalSlot),
+    Completion(LocalSlot),
+}
+
+/// One capture-free script body. Core names its prototype from the declaration
+/// schemas, not from the flat slot-colored local schema map.
+struct ScriptCode {
+    index: u16,
+    params: Vec<LocalSlot>,
+    stmts: Vec<CoreStmt>,
+    body_expr: CoreExpr,
+    line: u32,
 }
 
 struct Region {
@@ -96,6 +155,7 @@ impl<'a> Lowerer<'a> {
         resolution: &'a Resolution,
         catalog: Arc<HostApiCatalog>,
         table_catalog: Arc<HostApiCatalog>,
+        call_catalog: Arc<HostApiCatalog>,
     ) -> Result<Self, ParseError> {
         let mut builder = LocalIrBuilder::new();
         let transfer = builder
@@ -104,11 +164,11 @@ impl<'a> Lowerer<'a> {
         let exited = builder
             .alloc_local_named("$lua_exited")
             .map_err(|error| ParseError::at_line(1, error.message))?;
-        let displace = builder
-            .alloc_local_named("$lua_displace")
-            .map_err(|error| ParseError::at_line(1, error.message))?;
         let discard = builder
             .alloc_local_named("$lua_discard")
+            .map_err(|error| ParseError::at_line(1, error.message))?;
+        let outcome = builder
+            .alloc_local_named("$lua_outcome")
             .map_err(|error| ParseError::at_line(1, error.message))?;
         let mut lower = Self {
             source,
@@ -116,50 +176,91 @@ impl<'a> Lowerer<'a> {
             builder,
             catalog,
             table_catalog,
+            call_catalog,
             preamble: Vec::new(),
+            frame_lets: None,
             bindings: vec![None; resolution.bindings.len()],
             transfer,
             exited,
-            displace,
             discard,
-            result: Place { slot: 0 },
             loops: Vec::new(),
             dispatch_labels: Vec::new(),
             live: HashSet::new(),
             temp_seq: 0,
-            spare: Vec::new(),
+            scratch: FrameScratch::default(),
+            open_owned: Vec::new(),
+            emitted_host: Vec::new(),
+            function_id: 0,
+            cell_map: Vec::new(),
+            func_span: Span::new(0, 0),
+            outcome,
+            arg_pack: None,
+            param_count: 0,
+            env_slot: None,
+            chunk_env: None,
+            dispatch_env: None,
+            call_dispatch: None,
+            globals: None,
+            code_seq: 0,
+            codes: Vec::new(),
         };
         lower.preamble.push(let_int(transfer, 0));
         lower.preamble.push(let_int(exited, 0));
-        let nil = lower.host_call(value_carrier::NIL, Vec::new(), &[], 1)?;
-        lower.preamble.push(CoreStmt::Let {
-            index: displace,
-            declared_schema: Some(value_schema()),
-            expr: nil,
-            line: 1,
-        });
         lower.preamble.push(CoreStmt::Let {
             index: discard,
             declared_schema: Some(TypeSchema::Null),
             expr: CoreExpr::Null,
             line: 1,
         });
-        lower.live.insert(displace);
-        lower.result = lower.fresh_place()?;
+        let empty = lower.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], 1)?;
+        lower.preamble.push(CoreStmt::Let {
+            index: outcome,
+            declared_schema: Some(call_runtime::completion_type()),
+            expr: empty,
+            line: 1,
+        });
         Ok(lower)
     }
 
     fn finish(&mut self, chunk: &Chunk) -> Result<FrontendIr, ParseError> {
+        self.func_span = chunk.span;
+        self.prepare_cells(chunk)?;
+        self.install_builtins()?;
         let body = self.emit_sequence(&chunk.body)?;
+        let globals = self.globals_place()?;
+        for host in std::mem::take(&mut self.emitted_host) {
+            self.define_builtin(host, &globals, 1)?;
+        }
         let mut stmts = std::mem::take(&mut self.preamble);
         stmts.extend(body);
+        if let Some(slot) = self.chunk_env {
+            let close = self.host_call(
+                call_runtime::ENV_CLOSE,
+                vec![var(slot)],
+                &[call_runtime::env_type()],
+                1,
+            )?;
+            stmts.push(assign(self.discard, close, 1));
+        }
+        if let Some(slot) = self.dispatch_env {
+            let close = self.host_call(
+                call_runtime::ENV_CLOSE,
+                vec![var(slot)],
+                &[call_runtime::env_type()],
+                1,
+            )?;
+            stmts.push(assign(self.discard, close, 1));
+        }
         stmts.extend(self.close_remaining(1)?);
         stmts.push(CoreStmt::Expr {
-            expr: var(self.result.slot),
+            expr: var(self.outcome),
             line: 1,
         });
+        let codes = std::mem::take(&mut self.codes);
         let builder = std::mem::take(&mut self.builder);
-        Ok(builder.finish(stmts))
+        let mut ir = builder.finish(stmts);
+        self.attach_codes(&mut ir, codes)?;
+        Ok(ir)
     }
 
     fn emit_sequence(&mut self, block: &Block) -> Result<Vec<CoreStmt>, ParseError> {
@@ -214,15 +315,39 @@ impl<'a> Lowerer<'a> {
         let state = self.fresh_int(0)?;
         let mut loop_body = Vec::new();
         for (index, region) in regions.iter().enumerate() {
-            let mut arm = Vec::new();
-            for stmt in &flat[region.range.clone()] {
-                if matches!(stmt, Stmt::Label { .. }) {
-                    continue;
-                }
+            let region_stmts: Vec<&Stmt> = flat[region.range.clone()]
+                .iter()
+                .copied()
+                .filter(|stmt| !matches!(stmt, Stmt::Label { .. }))
+                .collect();
+            let mut seq = Vec::new();
+            let count = region_stmts.len();
+            for (stmt_idx, stmt) in region_stmts.into_iter().enumerate() {
                 let line = self.line(stmt_span(stmt));
                 let body = self.statement(stmt)?;
-                arm.extend(self.guarded(body, line));
+                if body.is_empty() {
+                    continue;
+                }
+                seq.extend(body);
+                if stmt_idx + 1 < count && stmt_can_exit_without_break(stmt) {
+                    let check = if let Some(frame) = self.loops.last() {
+                        self.leave_loop(frame.break_flag, line)
+                    } else {
+                        CoreStmt::IfElse {
+                            condition: not(self.running()),
+                            then_branch: vec![CoreStmt::Break { line }],
+                            else_branch: Vec::new(),
+                            line,
+                        }
+                    };
+                    seq.push(check);
+                }
             }
+            let mut arm = if seq.is_empty() {
+                Vec::new()
+            } else {
+                vec![once(seq, 1)]
+            };
             let next = if index + 1 == regions.len() {
                 -1
             } else {
@@ -289,12 +414,34 @@ impl<'a> Lowerer<'a> {
     }
 
     fn stmts(&mut self, block: &Block) -> Result<Vec<CoreStmt>, ParseError> {
-        let mut out = Vec::new();
-        for stmt in &block.stmts {
+        let mut seq = Vec::new();
+        let count = block.stmts.len();
+        for (idx, stmt) in block.stmts.iter().enumerate() {
             let line = self.line(stmt_span(stmt));
             let body = self.statement(stmt)?;
-            out.extend(self.guarded(body, line));
+            if body.is_empty() {
+                continue;
+            }
+            seq.extend(body);
+            if idx + 1 < count && stmt_can_exit_without_break(stmt) {
+                let check = if let Some(frame) = self.loops.last() {
+                    self.leave_loop(frame.break_flag, line)
+                } else {
+                    CoreStmt::IfElse {
+                        condition: not(self.running()),
+                        then_branch: vec![CoreStmt::Break { line }],
+                        else_branch: Vec::new(),
+                        line,
+                    }
+                };
+                seq.push(check);
+            }
         }
+        let mut out = if seq.is_empty() {
+            Vec::new()
+        } else {
+            vec![once(seq, self.line(block.span))]
+        };
         out.extend(self.close_ended(block.span.end, self.line(block.span))?);
         Ok(out)
     }
@@ -354,10 +501,10 @@ impl<'a> Lowerer<'a> {
             Stmt::Break { span } => self.emit_break(*span),
             Stmt::Continue { span } => self.emit_continue(*span),
             Stmt::Return { values, span } => self.emit_return(values, *span),
-            Stmt::LocalFunction { span, .. } | Stmt::Function { span, .. } => Err(self.fail(
-                *span,
-                "uncomposed: call is not closed; the call work package is not composed into this lowering",
-            )),
+            Stmt::LocalFunction { name, func, span, .. } => {
+                self.emit_local_function(name, func, *span)
+            }
+            Stmt::Function { name, body, span } => self.emit_function(name, body, *span),
             Stmt::Call { call, span } => self.emit_call_stmt(call, *span),
         }
     }
@@ -441,6 +588,9 @@ impl<'a> Lowerer<'a> {
         out.extend(self.coerce(&start_place, &counter, line)?);
         out.extend(self.coerce(&limit_place, &limit_n, line)?);
         out.extend(self.coerce(&step_place, &step_n, line)?);
+        out.extend(self.release(start_place, line)?);
+        out.extend(self.release(limit_place, line)?);
+        out.extend(self.release(step_place, line)?);
         let binding = self.binding_of_decl(name.span)?;
         let index = self.place_for(binding)?;
         let flag = self.fresh_int(0)?;
@@ -451,7 +601,11 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         let mut loop_body = vec![assign(flag, int(0), line)];
-        loop_body.extend(self.copy(&counter, &index, line)?);
+        if let Some((env, cell)) = self.cell_access(binding) {
+            loop_body.extend(self.renew_cell(env, cell, &counter, line)?);
+        } else {
+            loop_body.extend(self.copy(&counter, &index, line)?);
+        }
         let inner = self.with_loop(flag, |this| this.emit_sequence(body))?;
         loop_body.push(once(inner, line));
         loop_body.push(self.leave_loop(flag, line));
@@ -461,9 +615,6 @@ impl<'a> Lowerer<'a> {
             body: loop_body,
             line,
         });
-        out.extend(self.release(start_place, line)?);
-        out.extend(self.release(limit_place, line)?);
-        out.extend(self.release(step_place, line)?);
         out.extend(self.release(counter, line)?);
         out.extend(self.release(limit_n, line)?);
         out.extend(self.release(step_n, line)?);
@@ -484,14 +635,16 @@ impl<'a> Lowerer<'a> {
         for arm in arms.iter().rev() {
             let place = self.fresh_place()?;
             let mut head = self.eval(&arm.cond, &place)?;
+            let cond = self.fresh_bool(false)?;
+            head.push(assign(cond, self.truthy(&place, line)?, line));
+            head.extend(self.release(place, line)?);
             let then_body = self.emit_sequence(&arm.body)?;
             head.push(CoreStmt::IfElse {
-                condition: self.truthy(&place, line)?,
+                condition: var(cond),
                 then_branch: then_body,
                 else_branch: tail,
                 line,
             });
-            head.extend(self.release(place, line)?);
             tail = head;
         }
         Ok(tail)
@@ -503,25 +656,70 @@ impl<'a> Lowerer<'a> {
         values: &ast::ExprList,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let mut temps = Vec::new();
-        let mut out = Vec::new();
-        for expr in &values.exprs {
-            let temp = self.fresh_place()?;
-            out.extend(self.eval(expr, &temp)?);
-            temps.push(temp);
+        if values.exprs.is_empty() {
+            let mut out = Vec::new();
+            for name in names {
+                let binding = self.binding_of_decl(name.name.span)?;
+                if let Some((env, cell)) = self.cell_access(binding) {
+                    let temp = self.fresh_place()?;
+                    out.extend(self.store_nil(&temp, line)?);
+                    if !self.loops.is_empty() {
+                        out.extend(self.renew_cell(env, cell, &temp, line)?);
+                    } else {
+                        out.extend(self.store_cell(env, cell, &temp, line)?);
+                    }
+                    out.extend(self.release(temp, line)?);
+                } else {
+                    let place = self.place_for(binding)?;
+                    out.extend(self.store_nil(&place, line)?);
+                }
+            }
+            return Ok(out);
         }
+        if names.len() == 1 && values.exprs.len() == 1 {
+            let binding = self.binding_of_decl(names[0].name.span)?;
+            if let Some((env, cell)) = self.cell_access(binding) {
+                let temp = self.fresh_place()?;
+                let mut out = self.eval(&values.exprs[0], &temp)?;
+                if !self.loops.is_empty() {
+                    out.extend(self.renew_cell(env, cell, &temp, line)?);
+                } else {
+                    out.extend(self.store_cell(env, cell, &temp, line)?);
+                }
+                out.extend(self.release(temp, line)?);
+                return Ok(out);
+            }
+            let place = self.place_for(binding)?;
+            return self.eval(&values.exprs[0], &place);
+        }
+        let pack = self.checkout_pack()?;
+        let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
+        let mut out = self.bind_pack(pack, new_pack, line)?;
+        out.extend(self.collect_list(&values.exprs, pack, line)?);
         for (index, name) in names.iter().enumerate() {
             let binding = self.binding_of_decl(name.name.span)?;
-            let place = self.place_for(binding)?;
-            if let Some(temp) = temps.get(index) {
-                out.extend(self.copy(temp, &place, line)?);
+            let temp = self.fresh_place()?;
+            let raw = self.host_call(
+                call_runtime::PACK_GET,
+                vec![var(pack), int(index as i64)],
+                &[call_runtime::pack_type(), TypeSchema::Int],
+                line,
+            )?;
+            out.extend(self.install(&temp, raw, line)?);
+            if let Some((env, cell)) = self.cell_access(binding) {
+                if !self.loops.is_empty() {
+                    out.extend(self.renew_cell(env, cell, &temp, line)?);
+                } else {
+                    out.extend(self.store_cell(env, cell, &temp, line)?);
+                }
             } else {
-                out.extend(self.store_nil(&place, line)?);
+                let place = self.place_for(binding)?;
+                out.extend(self.copy(&temp, &place, line)?);
             }
-        }
-        for temp in temps {
             out.extend(self.release(temp, line)?);
         }
+        out.extend(self.close_pack(pack, line)?);
+        self.park_closed_pack(pack);
         Ok(out)
     }
 
@@ -537,25 +735,33 @@ impl<'a> Lowerer<'a> {
         for target in targets {
             addresses.push(self.capture_address(target, &mut out)?);
         }
-        let mut temps = Vec::new();
-        for expr in &values.exprs {
+        if addresses.len() == 1 && values.exprs.len() == 1 {
+            let address = addresses.pop().expect("checked len == 1");
             let temp = self.fresh_place()?;
-            out.extend(self.eval(expr, &temp)?);
-            temps.push(temp);
+            out.extend(self.eval(&values.exprs[0], &temp)?);
+            out.extend(self.store_address(&address, &temp, line)?);
+            out.extend(self.release(temp, line)?);
+            self.release_address(address, line, &mut out)?;
+            return Ok(out);
         }
+        let pack = self.checkout_pack()?;
+        let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
+        out.extend(self.bind_pack(pack, new_pack, line)?);
+        out.extend(self.collect_list(&values.exprs, pack, line)?);
         for (index, address) in addresses.iter().enumerate().rev() {
-            if let Some(temp) = temps.get(index) {
-                out.extend(self.store_address(address, temp, line)?);
-            } else {
-                let nil = self.fresh_place()?;
-                out.extend(self.store_nil(&nil, line)?);
-                out.extend(self.store_address(address, &nil, line)?);
-                out.extend(self.release(nil, line)?);
-            }
-        }
-        for temp in temps {
+            let temp = self.fresh_place()?;
+            let raw = self.host_call(
+                call_runtime::PACK_GET,
+                vec![var(pack), int(index as i64)],
+                &[call_runtime::pack_type(), TypeSchema::Int],
+                line,
+            )?;
+            out.extend(self.install(&temp, raw, line)?);
+            out.extend(self.store_address(address, &temp, line)?);
             out.extend(self.release(temp, line)?);
         }
+        out.extend(self.close_pack(pack, line)?);
+        self.park_closed_pack(pack);
         for address in addresses {
             self.release_address(address, line, &mut out)?;
         }
@@ -573,11 +779,7 @@ impl<'a> Lowerer<'a> {
             return Err(self.fail(span, "uncomposed: index assignment is not closed; the table work package is not composed into this lowering"));
         };
         let binding = self.binding_of_use(name.span)?;
-        let place = self
-            .bindings
-            .get(binding)
-            .and_then(|slot| *slot)
-            .ok_or_else(|| self.fail(name.span, "local is not initialized"))?;
+        let place = self.place_of_use(binding, name.span)?;
         let rhs = self.fresh_place()?;
         let mut out = self.eval(value, &rhs)?;
         out.extend(self.apply_binary(op, &place, &rhs, &place, self.line(span))?);
@@ -633,21 +835,25 @@ impl<'a> Lowerer<'a> {
         values: &ast::ExprList,
         span: Span,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        if values.exprs.len() > 1 {
-            return Err(self.fail(span, "uncomposed: multiple return values are not closed; the call work package is not composed into this lowering"));
-        }
         let line = self.line(span);
-        let dest = self.result;
-        let mut out = if let Some(expr) = values.exprs.first() {
-            self.eval(expr, &dest)?
-        } else {
-            self.store_nil(&dest, line)?
-        };
+        let pack = self.checkout_pack()?;
+        let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
+        let mut out = self.bind_pack(pack, new_pack, line)?;
+        out.extend(self.collect_list(&values.exprs, pack, line)?);
+        let ok = self.host_call(
+            call_runtime::OK_PACK,
+            vec![var(pack)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        out.extend(self.replace_outcome(ok, line)?);
+        out.extend(self.close_pack(pack, line)?);
+        self.park_closed_pack(pack);
         out.push(assign(self.exited, int(1), line));
         if let Some(frame) = self.loops.last() {
             out.push(assign(frame.break_flag, int(1), line));
-            out.push(CoreStmt::Break { line });
         }
+        out.push(CoreStmt::Break { line });
         Ok(out)
     }
 
@@ -666,17 +872,25 @@ impl<'a> Lowerer<'a> {
                 self.store_number(dest, number, line)
             }
             Expr::String { bytes, .. } => self.store_bytes(dest, bytes.clone(), line),
+            Expr::Vararg { span } => self.eval_vararg(dest, *span),
             Expr::Table { fields, span } => self.eval_table(fields, dest, *span),
             Expr::SuffixChain { base, steps, span } => self.eval_suffix(base, steps, dest, *span),
-            Expr::Name { name, .. } => {
-                let binding = self.binding_of_use(name.span)?;
-                let src = self
-                    .bindings
-                    .get(binding)
-                    .and_then(|place| *place)
-                    .ok_or_else(|| self.fail(name.span, "local is not initialized"))?;
-                Ok(self.copy(&src, dest, line)?)
-            }
+            Expr::Name { name, .. } => match self.binding_of_use_opt(name.span)? {
+                Some(binding) => {
+                    if let Some((env, cell)) = self.cell_access(binding) {
+                        let got = self.host_call(
+                            call_runtime::ENV_GET,
+                            vec![var(env), int(i64::from(cell))],
+                            &[call_runtime::env_type(), TypeSchema::Int],
+                            line,
+                        )?;
+                        return self.install(dest, got, line);
+                    }
+                    let src = self.place_of_use(binding, name.span)?;
+                    Ok(self.copy(&src, dest, line)?)
+                }
+                None => self.load_global(name, dest, line),
+            },
             Expr::Paren { inner, .. } => self.eval(inner, dest),
             Expr::Unary { op, expr, span } => self.eval_unary(*op, expr, dest, *span),
             Expr::Binary {
@@ -726,6 +940,7 @@ impl<'a> Lowerer<'a> {
                 out.extend(self.release(cond_place, self.line(*span))?);
                 Ok(out)
             }
+            Expr::Function { body, .. } => self.publish_function(body, dest, line),
             other => Err(self.uncomposed_expr(other)),
         }
     }
@@ -749,9 +964,9 @@ impl<'a> Lowerer<'a> {
                 )?;
                 out.extend(self.install(dest, call, line)?);
             }
-            UnOp::Neg => out.extend(self.apply_unary(value_carrier::UNM, dest, dest, line)?),
-            UnOp::Len => out.extend(self.apply_unary(value_carrier::LEN, dest, dest, line)?),
-            UnOp::BNot => out.extend(self.apply_unary(value_carrier::BNOT, dest, dest, line)?),
+            UnOp::Neg => out.extend(self.apply_guest_unary(0, dest, line)?),
+            UnOp::Len => out.extend(self.apply_guest_unary(1, dest, line)?),
+            UnOp::BNot => out.extend(self.apply_guest_unary(2, dest, line)?),
         }
         Ok(out)
     }
@@ -813,15 +1028,23 @@ impl<'a> Lowerer<'a> {
         Ok(out)
     }
 
-    fn apply_unary(
+    fn apply_guest_unary(
         &mut self,
-        name: &'static str,
-        src: &Place,
+        opcode: i64,
         dest: &Place,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let call = self.host_call(name, vec![var(src.slot)], &[value_schema()], line)?;
-        self.install(dest, call, line)
+        let completion = self.checkout_completion()?;
+        let raw = self.host_call(
+            call_runtime::GUEST_UN,
+            vec![int(opcode), var(dest.slot)],
+            &[TypeSchema::Int, value_schema()],
+            line,
+        )?;
+        let mut out = self.bind_completion(completion, raw, line)?;
+        out.extend(self.finish_guest(completion, Some(dest), line)?);
+        self.park_closed_completion(completion);
+        Ok(out)
     }
 
     fn apply_binary(
@@ -832,26 +1055,26 @@ impl<'a> Lowerer<'a> {
         dest: &Place,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let (name, swapped, negate) = match op {
-            BinOp::Add => (value_carrier::ADD, false, false),
-            BinOp::Sub => (value_carrier::SUB, false, false),
-            BinOp::Mul => (value_carrier::MUL, false, false),
-            BinOp::Div => (value_carrier::DIV, false, false),
-            BinOp::Mod => (value_carrier::MOD, false, false),
-            BinOp::Pow => (value_carrier::POW, false, false),
-            BinOp::Concat => (value_carrier::CONCAT, false, false),
-            BinOp::Band => (value_carrier::BAND, false, false),
-            BinOp::Bor => (value_carrier::BOR, false, false),
-            BinOp::BXor => (value_carrier::BXOR, false, false),
-            BinOp::Shl => (value_carrier::SHL, false, false),
-            BinOp::Shr => (value_carrier::SHR, false, false),
-            BinOp::Sar => (value_carrier::SAR, false, false),
-            BinOp::Eq => (value_carrier::EQ, false, false),
-            BinOp::Ne => (value_carrier::EQ, false, true),
-            BinOp::Lt => (value_carrier::LT, false, false),
-            BinOp::Gt => (value_carrier::LT, true, false),
-            BinOp::Le => (value_carrier::LE, false, false),
-            BinOp::Ge => (value_carrier::LE, true, false),
+        let (opcode, swapped, negate) = match op {
+            BinOp::Add => (0, false, false),
+            BinOp::Sub => (1, false, false),
+            BinOp::Mul => (2, false, false),
+            BinOp::Div => (3, false, false),
+            BinOp::Mod => (4, false, false),
+            BinOp::Pow => (5, false, false),
+            BinOp::Concat => (6, false, false),
+            BinOp::Band => (7, false, false),
+            BinOp::Bor => (8, false, false),
+            BinOp::BXor => (9, false, false),
+            BinOp::Shl => (10, false, false),
+            BinOp::Shr => (11, false, false),
+            BinOp::Sar => (12, false, false),
+            BinOp::Eq => (13, false, false),
+            BinOp::Ne => (13, false, true),
+            BinOp::Lt => (14, false, false),
+            BinOp::Gt => (14, true, false),
+            BinOp::Le => (15, false, false),
+            BinOp::Ge => (15, true, false),
             BinOp::And | BinOp::Or | BinOp::Coal => {
                 return Err(ParseError::at_line(
                     line as usize,
@@ -859,40 +1082,27 @@ impl<'a> Lowerer<'a> {
                 ));
             }
         };
-        let (left, right) = if swapped {
-            (right, left)
-        } else {
-            (left, right)
-        };
-        let call = self.host_call(
-            name,
-            vec![var(left.slot), var(right.slot)],
-            &[value_schema(), value_schema()],
+        let (left, right) = if swapped { (right, left) } else { (left, right) };
+        let completion = self.checkout_completion()?;
+        let raw = self.host_call(
+            call_runtime::GUEST_BIN,
+            vec![int(opcode), var(left.slot), var(right.slot)],
+            &[TypeSchema::Int, value_schema(), value_schema()],
             line,
         )?;
-        let value = if negate {
-            let shell =
-                self.host_call(value_carrier::BOOL, vec![call], &[TypeSchema::Bool], line)?;
-            let temp = self.fresh_place()?;
-            let mut out = self.install(&temp, shell, line)?;
+        let mut out = self.bind_completion(completion, raw, line)?;
+        out.extend(self.finish_guest(completion, Some(dest), line)?);
+        self.park_closed_completion(completion);
+        if negate {
             let flipped = self.host_call(
                 value_carrier::NOT,
-                vec![var(temp.slot)],
+                vec![var(dest.slot)],
                 &[value_schema()],
                 line,
             )?;
             out.extend(self.install(dest, flipped, line)?);
-            out.extend(self.release(temp, line)?);
-            return Ok(out);
-        } else if matches!(
-            op,
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
-        ) {
-            self.host_call(value_carrier::BOOL, vec![call], &[TypeSchema::Bool], line)?
-        } else {
-            call
-        };
-        self.install(dest, value, line)
+        }
+        Ok(out)
     }
 
     fn coerce(
@@ -938,6 +1148,8 @@ impl<'a> Lowerer<'a> {
     fn catalog_for(&self, name: &str) -> &HostApiCatalog {
         if name.starts_with("lua_table::") {
             self.table_catalog.as_ref()
+        } else if name.starts_with("lua_call::") {
+            self.call_catalog.as_ref()
         } else {
             self.catalog.as_ref()
         }
@@ -1069,29 +1281,57 @@ impl<'a> Lowerer<'a> {
         self.install(dest, call, line)
     }
 
-    /// Stores a fresh shell. The new handle is evaluated before the previous
-    /// owner is closed, then moved into `dest`. `displace` is cleared so the
-    /// raw id is not a second owner.
+    /// Stores a fresh shell. When `value` does not reference `dest.slot`,
+    /// closes `dest.slot` directly and assigns `value` without bouncing
+    /// through a transfer slot and `clone`/`close`/`nil` churn. Otherwise
+    /// evaluates into a dedicated transfer slot before closing `dest.slot`.
     fn install(
         &mut self,
         dest: &Place,
         value: CoreExpr,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let mut out = self.take_shell(self.displace, line)?;
-        out.push(assign(self.displace, value, line));
+        if !expr_uses_slot(&value, dest.slot) {
+            let mut out = self.take_shell(dest.slot, line)?;
+            out.push(assign(dest.slot, value, line));
+            self.live.insert(dest.slot);
+            return Ok(out);
+        }
+        let transfer = self.checkout_install()?;
+        if transfer == dest.slot {
+            return Err(ParseError::at_line(line as usize, "install transfer aliases its destination"));
+        }
+        let mut out = self.take_shell(transfer, line)?;
+        out.push(assign(transfer, value, line));
+        self.live.insert(transfer);
         out.extend(self.take_shell(dest.slot, line)?);
-        out.push(assign(dest.slot, var(self.displace), line));
-        let nil = self.host_call(value_carrier::NIL, Vec::new(), &[], line)?;
-        out.push(assign(self.displace, nil, line));
-        self.live.insert(self.displace);
+        let cloned = self.host_call(
+            value_carrier::CLONE,
+            vec![var(transfer)],
+            &[value_schema()],
+            line,
+        )?;
+        out.push(assign(dest.slot, cloned, line));
         self.live.insert(dest.slot);
+        out.extend(self.take_shell(transfer, line)?);
+        let nil = self.host_call(value_carrier::NIL, Vec::new(), &[], line)?;
+        out.push(assign(transfer, nil, line));
+        self.live.insert(transfer);
+        self.scratch.install_free.push(transfer);
         Ok(out)
     }
 
     fn release(&mut self, place: Place, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
-        let out = self.close_slot(place.slot, line)?;
-        self.spare.push(place);
+        if self.scratch.lexical.contains(&place.slot) {
+            return Err(ParseError::at_line(
+                line as usize,
+                "lexical binding cannot enter the temporary pool",
+            ));
+        }
+        let out = self.take_shell(place.slot, line)?;
+        if self.scratch.values_out.remove(&place.slot) {
+            self.scratch.values_free.push(place);
+        }
         Ok(out)
     }
 
@@ -1156,19 +1396,28 @@ impl<'a> Lowerer<'a> {
     }
 
     fn close_remaining(&mut self, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
-        let slots = self
-            .live
-            .iter()
-            .copied()
-            .filter(|slot| *slot != self.result.slot)
-            .collect::<Vec<_>>();
+        let slots = self.live.iter().copied().collect::<Vec<_>>();
         let mut out = Vec::new();
         for slot in slots {
             // Terminal destruction consumes the shell. Re-issuing nil here would
-            // leave a live replacement for every local and the displace scratch.
+            // leave a live replacement for every local.
             out.extend(self.take_shell(slot, line)?);
         }
         Ok(out)
+    }
+
+    fn eval_vararg(&mut self, dest: &Place, span: Span) -> Result<Vec<CoreStmt>, ParseError> {
+        let Some(arg_pack) = self.arg_pack else {
+            return Err(self.fail(span, "vararg is outside a function"));
+        };
+        let line = self.line(span);
+        let raw = self.host_call(
+            call_runtime::PACK_GET,
+            vec![var(arg_pack), int(i64::from(self.param_count))],
+            &[call_runtime::pack_type(), TypeSchema::Int],
+            line,
+        )?;
+        self.install(dest, raw, line)
     }
 
     fn eval_table(
@@ -1180,18 +1429,38 @@ impl<'a> Lowerer<'a> {
         let line = self.line(span);
         let call = self.host_call(table_runtime::NEW, Vec::new(), &[], line)?;
         let mut out = self.install(dest, call, line)?;
-        let mut index = 1.0f64;
-        for field in fields {
+        let mut index = 1i64;
+        let last_expands = matches!(fields.last(), Some(ast::Field::Item { value, .. }) if value.is_multi());
+        for (field_index, field) in fields.iter().enumerate() {
             match field {
+                ast::Field::Item { value, span } if last_expands && field_index + 1 == fields.len() => {
+                    let item_line = self.line(*span);
+                    let pack = self.checkout_pack()?;
+                    let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], item_line)?;
+                    out.extend(self.bind_pack(pack, new_pack, item_line)?);
+                    out.extend(self.append_multi(value, pack)?);
+                    let spilled = self.host_call(
+                        call_runtime::TABLE_SPILL,
+                        vec![var(dest.slot), var(pack), int(index)],
+                        &[value_schema(), call_runtime::pack_type(), TypeSchema::Int],
+                        item_line,
+                    )?;
+                    let completion = self.checkout_completion()?;
+                    out.extend(self.bind_completion(completion, spilled, item_line)?);
+                    out.extend(self.finish_guest(completion, None, item_line)?);
+                    self.park_closed_completion(completion);
+                    out.extend(self.close_pack(pack, item_line)?);
+                    self.park_closed_pack(pack);
+                }
                 ast::Field::Item { value, span } => {
                     let stored = self.fresh_place()?;
                     let key = self.fresh_place()?;
                     out.extend(self.eval(value, &stored)?);
-                    out.extend(self.store_number(&key, index, self.line(*span))?);
+                    out.extend(self.store_number(&key, index as f64, self.line(*span))?);
                     out.extend(self.set_field(dest, &key, &stored, self.line(*span))?);
                     out.extend(self.release(stored, self.line(*span))?);
                     out.extend(self.release(key, self.line(*span))?);
-                    index += 1.0;
+                    index += 1;
                 }
                 ast::Field::Name { name, value, span } => {
                     let stored = self.fresh_place()?;
@@ -1223,9 +1492,6 @@ impl<'a> Lowerer<'a> {
         dest: &Place,
         span: Span,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        if let Some(out) = self.try_collect(base, steps, dest)? {
-            return Ok(out);
-        }
         let line = self.line(span);
         let mut current = self.fresh_place()?;
         let mut out = self.eval(base, &current)?;
@@ -1250,11 +1516,50 @@ impl<'a> Lowerer<'a> {
                     out.extend(self.get_field(&current, &key_place, &next, self.line(*span))?);
                     out.extend(self.release(key_place, self.line(*span))?);
                 }
-                ast::Suffix::Call { span, .. } | ast::Suffix::Method { span, .. } => {
-                    return Err(self.fail(
+                ast::Suffix::Call { args, span, .. } => {
+                    let callee_name = match base {
+                        Expr::Name { name, .. } if steps.len() == 1 => Some(name.bytes.clone()),
+                        _ => None,
+                    };
+                    out.extend(self.emit_dynamic_call(
+                        &current,
+                        args,
+                        &next,
                         *span,
-                        "uncomposed: call is not closed; the call work package is not composed into this lowering",
-                    ));
+                        None,
+                        None,
+                        callee_name,
+                    )?);
+                }
+                ast::Suffix::Method {
+                    method,
+                    args,
+                    span,
+                    receiver_nav,
+                    method_nav,
+                } => {
+                    if *receiver_nav || *method_nav {
+                        return Err(self.fail(*span, "uncomposed: safe navigation is not closed"));
+                    }
+                    let method_line = self.line(*span);
+                    let receiver = self.fresh_place()?;
+                    out.extend(self.copy(&current, &receiver, method_line)?);
+                    let key = self.fresh_place()?;
+                    out.extend(self.store_bytes(&key, method.bytes.clone(), method_line)?);
+                    let callee = self.fresh_place()?;
+                    out.extend(self.get_field(&receiver, &key, &callee, method_line)?);
+                    out.extend(self.release(key, method_line)?);
+                    out.extend(self.emit_dynamic_call(
+                        &callee,
+                        args,
+                        &next,
+                        *span,
+                        Some(&receiver),
+                        None,
+                        None,
+                    )?);
+                    out.extend(self.release(callee, method_line)?);
+                    out.extend(self.release(receiver, method_line)?);
                 }
             }
             out.extend(self.release(current, line)?);
@@ -1265,53 +1570,700 @@ impl<'a> Lowerer<'a> {
         Ok(out)
     }
 
-    fn try_collect(
+    fn eval_suffix_pack(
         &mut self,
         base: &Expr,
         steps: &[ast::Suffix],
-        dest: &Place,
-    ) -> Result<Option<Vec<CoreStmt>>, ParseError> {
-        let Expr::Name { name, .. } = base else {
-            return Ok(None);
-        };
-        if name.bytes.as_slice() != b"collectgarbage" || steps.len() != 1 {
-            return Ok(None);
+        pack: LocalSlot,
+        span: Span,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let line = self.line(span);
+        let (prefix, last) = steps.split_at(steps.len().saturating_sub(1));
+        let mut current = self.fresh_place()?;
+        let mut out = self.eval(base, &current)?;
+        for step in prefix {
+            let next = self.fresh_place()?;
+            match step {
+                ast::Suffix::Field { name, span, .. } => {
+                    let key = self.fresh_place()?;
+                    out.extend(self.store_bytes(&key, name.bytes.clone(), self.line(*span))?);
+                    out.extend(self.get_field(&current, &key, &next, self.line(*span))?);
+                    out.extend(self.release(key, self.line(*span))?);
+                }
+                ast::Suffix::Index { key, span, .. } => {
+                    let key_place = self.fresh_place()?;
+                    out.extend(self.eval(key, &key_place)?);
+                    out.extend(self.get_field(&current, &key_place, &next, self.line(*span))?);
+                    out.extend(self.release(key_place, self.line(*span))?);
+                }
+                ast::Suffix::Call { args, span, .. } => {
+                    out.extend(self.emit_dynamic_call(
+                        &current,
+                        args,
+                        &next,
+                        *span,
+                        None,
+                        None,
+                        None,
+                    )?);
+                }
+                _ => return Err(self.fail(step.span(), "multi-value suffix is not a trailing call")),
+            }
+            out.extend(self.release(current, line)?);
+            current = next;
         }
-        let ast::Suffix::Call { args, span, nav } = &steps[0] else {
-            return Ok(None);
-        };
-        if *nav {
-            return Err(self.fail(*span, "uncomposed: safe navigation is not closed"));
+        let sink = self.fresh_place()?;
+        match last.first() {
+            Some(ast::Suffix::Call { args, span, .. }) => {
+                let callee_name = match base {
+                    Expr::Name { name, .. } if prefix.is_empty() => Some(name.bytes.clone()),
+                    _ => None,
+                };
+                out.extend(self.emit_dynamic_call(
+                    &current,
+                    args,
+                    &sink,
+                    *span,
+                    None,
+                    Some(pack),
+                    callee_name,
+                )?);
+            }
+            Some(ast::Suffix::Method { method, args, span, .. }) => {
+                let method_line = self.line(*span);
+                let receiver = self.fresh_place()?;
+                out.extend(self.copy(&current, &receiver, method_line)?);
+                let key = self.fresh_place()?;
+                out.extend(self.store_bytes(&key, method.bytes.clone(), method_line)?);
+                let callee = self.fresh_place()?;
+                out.extend(self.get_field(&receiver, &key, &callee, method_line)?);
+                out.extend(self.release(key, method_line)?);
+                out.extend(self.emit_dynamic_call(
+                    &callee,
+                    args,
+                    &sink,
+                    *span,
+                    Some(&receiver),
+                    Some(pack),
+                    None,
+                )?);
+                out.extend(self.release(callee, method_line)?);
+                out.extend(self.release(receiver, method_line)?);
+            }
+            _ => return Err(self.fail(span, "multi-value expression is not a call")),
         }
-        let ast::Args::List(list) = args else {
-            return Err(self.fail(
-                *span,
-                "uncomposed: collectgarbage argument shape is not a list",
-            ));
-        };
-        if list.exprs.len() > 1 {
-            return Err(self.fail(
-                *span,
-                "collectgarbage in this lowering takes at most one option",
-            ));
-        }
-        let line = self.line(*span);
-        let option = self.fresh_place()?;
-        let mut out = if list.exprs.is_empty() {
-            let nil = self.host_call(value_carrier::NIL, Vec::new(), &[], line)?;
-            self.install(&option, nil, line)?
+        out.extend(self.release(current, line)?);
+        out.extend(self.release(sink, line)?);
+        Ok(out)
+    }
+
+    fn emit_local_function(
+        &mut self,
+        name: &ast::Name,
+        func: &ast::FuncBody,
+        span: Span,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let line = self.line(span);
+        let binding = self.binding_of_decl(name.span)?;
+        if let Some((env, cell)) = self.cell_access(binding) {
+            let mut out = Vec::new();
+            if !self.loops.is_empty() {
+                let fresh_nil = self.fresh_place()?;
+                out.extend(self.store_nil(&fresh_nil, line)?);
+                out.extend(self.renew_cell(env, cell, &fresh_nil, line)?);
+                out.extend(self.release(fresh_nil, line)?);
+            }
+            let temp = self.fresh_place()?;
+            out.extend(self.publish_function(func, &temp, line)?);
+            out.extend(self.store_cell(env, cell, &temp, line)?);
+            out.extend(self.release(temp, line)?);
+            Ok(out)
         } else {
-            self.eval(&list.exprs[0], &option)?
+            let place = self.place_for(binding)?;
+            self.publish_function(func, &place, line)
+        }
+    }
+
+    fn emit_function(
+        &mut self,
+        name: &ast::FuncName,
+        func: &ast::FuncBody,
+        span: Span,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        if name.external {
+            return Err(self.fail(
+                span,
+                "uncomposed: external function declaration is not a Lua script function",
+            ));
+        }
+        if name.segments.is_empty() {
+            return Err(self.fail(span, "function declaration has no name"));
+        }
+        let line = self.line(span);
+        let value = self.fresh_place()?;
+        let mut out = self.publish_function(func, &value, line)?;
+        if name.method.is_none() && name.segments.len() == 1 {
+            out.extend(self.store_function_name(&name.segments[0], &value, line)?);
+        } else {
+            out.extend(self.store_function_fields(name, &value, line)?);
+        }
+        out.extend(self.release(value, line)?);
+        Ok(out)
+    }
+
+    fn store_function_name(
+        &mut self,
+        name: &ast::Name,
+        value: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        match self.binding_of_use_opt(name.span)? {
+            Some(binding) => {
+                if let Some((env, cell)) = self.cell_access(binding) {
+                    self.store_cell(env, cell, value, line)
+                } else {
+                    let place = self.place_of_use(binding, name.span)?;
+                    self.copy(value, &place, line)
+                }
+            }
+            None => {
+                let globals = self.fresh_place()?;
+                let key = self.fresh_place()?;
+                let mut out = self.read_globals(&globals, line)?;
+                out.extend(self.store_bytes(&key, name.bytes.clone(), line)?);
+                out.extend(self.set_field(&globals, &key, value, line)?);
+                out.extend(self.release(key, line)?);
+                out.extend(self.release(globals, line)?);
+                Ok(out)
+            }
+        }
+    }
+
+    fn store_function_fields(
+        &mut self,
+        name: &ast::FuncName,
+        value: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut fields: Vec<&ast::Name> = name.segments[1..].iter().collect();
+        if let Some(method) = &name.method {
+            fields.push(method);
+        }
+        if fields.is_empty() {
+            return Err(self.fail(name.span, "function field path is empty"));
+        }
+        let base = self.fresh_place()?;
+        let mut out = self.eval_name_place(&name.segments[0], &base)?;
+        let mut receiver = base;
+        for (index, field) in fields.iter().enumerate() {
+            let key = self.fresh_place()?;
+            out.extend(self.store_bytes(&key, field.bytes.clone(), line)?);
+            if index + 1 == fields.len() {
+                out.extend(self.set_field(&receiver, &key, value, line)?);
+                out.extend(self.release(key, line)?);
+                out.extend(self.release(receiver, line)?);
+            } else {
+                let next = self.fresh_place()?;
+                out.extend(self.get_field(&receiver, &key, &next, line)?);
+                out.extend(self.release(key, line)?);
+                out.extend(self.release(receiver, line)?);
+                receiver = next;
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_name_place(
+        &mut self,
+        name: &ast::Name,
+        dest: &Place,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let line = self.line(name.span);
+        match self.binding_of_use_opt(name.span)? {
+            Some(binding) => {
+                if let Some((env, cell)) = self.cell_access(binding) {
+                    let got = self.host_call(
+                        call_runtime::ENV_GET,
+                        vec![var(env), int(i64::from(cell))],
+                        &[call_runtime::env_type(), TypeSchema::Int],
+                        line,
+                    )?;
+                    self.install(dest, got, line)
+                } else {
+                    let place = self.place_of_use(binding, name.span)?;
+                    self.copy(&place, dest, line)
+                }
+            }
+            None => self.load_global(name, dest, line),
+        }
+    }
+
+    fn publish_function(
+        &mut self,
+        func: &ast::FuncBody,
+        dest: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let code = self.lower_function(func, line)?;
+        let (child_env, seal) = self.seal_env(func.span, line)?;
+        let mut out = seal;
+        let published = self.host_call(
+            call_runtime::PUBLISH,
+            vec![code, var(child_env)],
+            &[TypeSchema::Unknown, call_runtime::env_type()],
+            line,
+        )?;
+        out.extend(self.install(dest, published, line)?);
+        let close = self.host_call(
+            call_runtime::ENV_CLOSE,
+            vec![var(child_env)],
+            &[call_runtime::env_type()],
+            line,
+        )?;
+        out.push(assign(self.discard, close, line));
+        Ok(out)
+    }
+
+    fn lower_function(
+        &mut self,
+        func: &ast::FuncBody,
+        line: u32,
+    ) -> Result<CoreExpr, ParseError> {
+        let (index, seq, env, pack) = self.reserve_code(line)?;
+        let saved_live = std::mem::take(&mut self.live);
+        let saved_loops = std::mem::take(&mut self.loops);
+        let saved_exited = self.exited;
+        let saved_transfer = self.transfer;
+        let saved_discard = self.discard;
+        let saved_function_id = self.function_id;
+        let saved_env = self.env_slot;
+        let saved_span = self.func_span;
+        let saved_outcome = self.outcome;
+        let saved_pack = self.arg_pack;
+        let saved_params = self.param_count;
+        let function_id = self.function_id.saturating_add(1);
+        self.function_id = function_id;
+        self.func_span = func.span;
+        self.param_count = u32::try_from(func.params.len() + usize::from(func.self_param)).unwrap_or(u32::MAX);
+        let cells = self.cells_for(func.span);
+        let has_owned_cells = cells
+            .iter()
+            .any(|binding| self.binding_owned_by(*binding, func.span));
+        let transfer = self.alloc(&format!("$lua_code_{seq}_transfer"))?;
+        let exited = self.alloc(&format!("$lua_code_{seq}_exited"))?;
+        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
+        self.transfer = transfer;
+        self.exited = exited;
+        self.discard = discard;
+        self.arg_pack = Some(pack);
+        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
+        self.outcome = outcome;
+        let mut prologue = vec![
+            CoreStmt::Let {
+                index: transfer,
+                declared_schema: Some(TypeSchema::Int),
+                expr: int(0),
+                line,
+            },
+            CoreStmt::Let {
+                index: exited,
+                declared_schema: Some(TypeSchema::Int),
+                expr: int(0),
+                line,
+            },
+            CoreStmt::Let {
+                index: discard,
+                declared_schema: Some(TypeSchema::Null),
+                expr: CoreExpr::Null,
+                line,
+            },
+        ];
+        let pin_env = self.host_call(
+            call_runtime::ENV_PIN,
+            vec![var(env)],
+            &[call_runtime::env_type()],
+            line,
+        )?;
+        let pin_pack = self.host_call(
+            call_runtime::PACK_PIN,
+            vec![var(pack)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        prologue.push(assign(discard, pin_env, line));
+        prologue.push(assign(discard, pin_pack, line));
+        let frame_env = if has_owned_cells {
+            let slot = self.alloc(&format!("$lua_code_{seq}_frame_env"))?;
+            let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], line)?;
+            prologue.push(CoreStmt::Let {
+                index: slot,
+                declared_schema: Some(call_runtime::env_type()),
+                expr: created,
+                line,
+            });
+            for (cell_index, binding) in cells.iter().copied().enumerate() {
+                if self.binding_owned_by(binding, func.span) {
+                    let add = self.host_call(
+                        call_runtime::ENV_ADD,
+                        vec![var(slot), int(cell_index as i64)],
+                        &[call_runtime::env_type(), TypeSchema::Int],
+                        line,
+                    )?;
+                    prologue.push(assign(discard, add, line));
+                } else {
+                    let link = self.host_call(
+                        call_runtime::ENV_LINK,
+                        vec![var(slot), var(env), int(cell_index as i64), int(cell_index as i64)],
+                        &[
+                            call_runtime::env_type(),
+                            call_runtime::env_type(),
+                            TypeSchema::Int,
+                            TypeSchema::Int,
+                        ],
+                        line,
+                    )?;
+                    prologue.push(assign(discard, link, line));
+                }
+            }
+            let globals_index = i64::try_from(cells.len()).unwrap_or(i64::MAX);
+            let link_globals = self.host_call(
+                call_runtime::ENV_LINK,
+                vec![var(slot), var(env), int(globals_index), int(globals_index)],
+                &[
+                    call_runtime::env_type(),
+                    call_runtime::env_type(),
+                    TypeSchema::Int,
+                    TypeSchema::Int,
+                ],
+                line,
+            )?;
+            prologue.push(assign(discard, link_globals, line));
+            self.env_slot = Some(slot);
+            Some(slot)
+        } else {
+            self.env_slot = Some(env);
+            None
         };
-        let call = self.host_call(
-            table_runtime::COLLECT,
-            vec![var(option.slot)],
+        let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
+        prologue.push(CoreStmt::Let {
+            index: outcome,
+            declared_schema: Some(call_runtime::completion_type()),
+            expr: empty,
+            line,
+        });
+        let saved_frame_lets = self.frame_lets.take();
+        let saved_scratch = std::mem::take(&mut self.scratch);
+        let saved_owned = std::mem::take(&mut self.open_owned);
+        self.frame_lets = Some(Vec::new());
+        let mut param_installs = Vec::new();
+        let mut pack_index = 0i64;
+        if func.self_param {
+            let binding = self.self_binding(func)?;
+            param_installs.extend(self.install_pack_param(binding, pack, pack_index, line)?);
+            pack_index += 1;
+        }
+        for param in &func.params {
+            let binding = self.binding_of_decl(param.span)?;
+            param_installs.extend(self.install_pack_param(binding, pack, pack_index, line)?);
+            pack_index += 1;
+        }
+        let param_lets = self.frame_lets.replace(Vec::new()).unwrap_or_default();
+        let body = self.emit_sequence(&func.body)?;
+        let body_lets = self.frame_lets.take().unwrap_or_default();
+        self.frame_lets = saved_frame_lets;
+        self.scratch = saved_scratch;
+        self.open_owned = saved_owned;
+        self.function_id = saved_function_id;
+        self.env_slot = saved_env;
+        self.func_span = saved_span;
+        self.outcome = saved_outcome;
+        self.arg_pack = saved_pack;
+        self.param_count = saved_params;
+        let mut stmts = prologue;
+        stmts.extend(param_lets);
+        stmts.extend(param_installs);
+        stmts.extend(body_lets);
+        stmts.extend(body);
+        stmts.extend(self.close_remaining(line)?);
+        if let Some(slot) = frame_env {
+            stmts.extend(self.close_env_stmt(discard, slot, line)?);
+        }
+        self.live = saved_live;
+        self.loops = saved_loops;
+        self.exited = saved_exited;
+        self.transfer = saved_transfer;
+        self.discard = saved_discard;
+        self.codes.push(ScriptCode {
+            index,
+            params: vec![env, pack],
+            stmts,
+            body_expr: var(outcome),
+            line,
+        });
+        Ok(CoreExpr::FunctionRef(index, Vec::new()))
+    }
+
+    fn ensure_dispatch_env(&mut self) -> Result<LocalSlot, ParseError> {
+        if let Some(slot) = self.env_slot {
+            return Ok(slot);
+        }
+        if let Some(slot) = self.chunk_env {
+            return Ok(slot);
+        }
+        if let Some(slot) = self.dispatch_env {
+            return Ok(slot);
+        }
+        let slot = self.alloc("$dispatch_env")?;
+        let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], 1)?;
+        self.preamble.push(CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(call_runtime::env_type()),
+            expr: created,
+            line: 1,
+        });
+        self.dispatch_env = Some(slot);
+        Ok(slot)
+    }
+
+    fn ensure_call_dispatch(&mut self, line: u32) -> Result<u16, ParseError> {
+        if let Some(index) = self.call_dispatch {
+            return Ok(index);
+        }
+        let (index, seq, env, pack) = self.reserve_code(line)?;
+        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
+        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
+        let target = self.alloc("$call_dispatch_target")?;
+        let label = self.alloc("$call_dispatch_label")?;
+        let args = self.alloc("$call_dispatch_args")?;
+        let resolve_c = self.alloc("$call_dispatch_resolve")?;
+        let resolved = self.alloc("$call_dispatch_resolved")?;
+        let loaded = self.alloc("$call_dispatch_loaded")?;
+        let call_env = self.alloc("$call_dispatch_env")?;
+        let call_c = self.alloc("$call_dispatch_call")?;
+        let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
+        let pin_env = self.host_call(
+            call_runtime::ENV_PIN,
+            vec![var(env)],
+            &[call_runtime::env_type()],
+            line,
+        )?;
+        let pin_pack = self.host_call(
+            call_runtime::PACK_PIN,
+            vec![var(pack)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        let mut stmts = vec![
+            CoreStmt::Let {
+                index: discard,
+                declared_schema: Some(TypeSchema::Null),
+                expr: CoreExpr::Null,
+                line,
+            },
+            assign(discard, pin_env, line),
+            assign(discard, pin_pack, line),
+            CoreStmt::Let {
+                index: outcome,
+                declared_schema: Some(call_runtime::completion_type()),
+                expr: empty,
+                line,
+            },
+        ];
+        stmts.extend(self.pack_get_value(pack, target, 0, line)?);
+        stmts.extend(self.pack_get_value(pack, label, 1, line)?);
+        let slice = self.host_call(
+            call_runtime::PACK_SLICE,
+            vec![var(pack), int(2)],
+            &[call_runtime::pack_type(), TypeSchema::Int],
+            line,
+        )?;
+        stmts.push(self.let_typed(args, call_runtime::pack_type(), slice, line));
+        let pushed_self = self.host_call(
+            call_runtime::PUSH_RECEIVER,
+            vec![var(args), var(target)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        stmts.push(assign(discard, pushed_self, line));
+        let resolved_raw = self.host_call(
+            call_runtime::RESOLVE_GUEST,
+            vec![var(target), var(label)],
+            &[value_schema(), value_schema()],
+            line,
+        )?;
+        stmts.push(self.let_typed(resolve_c, call_runtime::completion_type(), resolved_raw, line));
+        let ok = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(resolve_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let first_resolved = self.host_call(
+            call_runtime::FIRST,
+            vec![var(resolve_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut then_branch = vec![self.let_typed(resolved, value_schema(), first_resolved, line)];
+        then_branch.extend(self.close_completion_stmt(discard, resolve_c, line)?);
+        let load_expr = self.host_call(
+            call_runtime::LOAD,
+            vec![var(resolved)],
             &[value_schema()],
             line,
         )?;
-        out.extend(self.install(dest, call, line)?);
-        out.extend(self.release(option, line)?);
-        Ok(Some(out))
+        then_branch.push(self.let_typed(
+            loaded,
+            TypeSchema::Optional(Box::new(TypeSchema::Unknown)),
+            load_expr,
+            line,
+        ));
+        let opened = self.host_call(
+            call_runtime::ENV_OF,
+            vec![var(resolved)],
+            &[value_schema()],
+            line,
+        )?;
+        then_branch.push(self.let_typed(call_env, call_runtime::env_type(), opened, line));
+        then_branch.push(CoreStmt::Let {
+            index: call_c,
+            declared_schema: Some(call_runtime::completion_type()),
+            expr: CoreExpr::LocalCall(loaded, Vec::new(), vec![var(call_env), var(args)], None),
+            line,
+        });
+        then_branch.extend(self.swap_completion(discard, outcome, var(call_c), line)?);
+        then_branch.extend(self.close_env_stmt(discard, call_env, line)?);
+        then_branch.extend(self.close_pack_stmt(discard, args, line)?);
+        then_branch.extend(self.close_value_stmt(discard, resolved, line)?);
+        then_branch.extend(self.close_value_stmt(discard, target, line)?);
+        then_branch.extend(self.close_value_stmt(discard, label, line)?);
+        let mut else_branch = self.swap_completion(discard, outcome, var(resolve_c), line)?;
+        else_branch.extend(self.close_pack_stmt(discard, args, line)?);
+        else_branch.extend(self.close_value_stmt(discard, target, line)?);
+        else_branch.extend(self.close_value_stmt(discard, label, line)?);
+        stmts.push(CoreStmt::IfElse {
+            condition: ok,
+            then_branch,
+            else_branch,
+            line,
+        });
+        self.codes.push(ScriptCode {
+            index,
+            params: vec![env, pack],
+            stmts,
+            body_expr: var(outcome),
+            line,
+        });
+        self.call_dispatch = Some(index);
+        Ok(index)
+    }
+
+    fn emit_dynamic_call(
+        &mut self,
+        callee: &Place,
+        args: &ast::Args,
+        dest: &Place,
+        span: Span,
+        prefix: Option<&Place>,
+        into_pack: Option<LocalSlot>,
+        callee_name: Option<Vec<u8>>,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let line = self.line(span);
+        let ast::Args::List(list) = args else {
+            return Err(self.fail(span, "uncomposed: call argument shape is not a list"));
+        };
+        let dispatch_index = self.ensure_call_dispatch(line)?;
+        let dispatch_env = self.ensure_dispatch_env()?;
+        let pack = self.checkout_pack()?;
+        let completion = self.checkout_completion()?;
+        let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
+        let mut out = self.bind_pack(pack, new_pack, line)?;
+        let push_callee = self.host_call(
+            call_runtime::PACK_PUSH,
+            vec![var(pack), var(callee.slot)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        out.push(assign(self.discard, push_callee, line));
+        let label = self.fresh_place()?;
+        if let Some(bytes) = callee_name {
+            out.extend(self.store_bytes(&label, bytes, line)?);
+        } else {
+            out.extend(self.store_nil(&label, line)?);
+        }
+        let push_label = self.host_call(
+            call_runtime::PACK_PUSH,
+            vec![var(pack), var(label.slot)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        out.push(assign(self.discard, push_label, line));
+        out.extend(self.release(label, line)?);
+        if let Some(prefix) = prefix {
+            let push = self.host_call(
+                call_runtime::PACK_PUSH,
+                vec![var(pack), var(prefix.slot)],
+                &[call_runtime::pack_type(), value_schema()],
+                line,
+            )?;
+            out.push(assign(self.discard, push, line));
+        }
+        out.extend(self.collect_list(&list.exprs, pack, line)?);
+        let call_expr = CoreExpr::Call(
+            dispatch_index,
+            Vec::new(),
+            vec![var(dispatch_env), var(pack)],
+            None,
+            None,
+        );
+        out.extend(self.bind_completion(completion, call_expr, line)?);
+        let ok = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let close_pack = self.host_call(
+            call_runtime::PACK_CLOSE,
+            vec![var(pack)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        let close_completion = self.host_call(
+            call_runtime::COMPLETION_CLOSE,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let else_branch = self.propagate(completion, line)?;
+        let mut then_branch = if let Some(dest_pack) = into_pack {
+            let append = self.host_call(
+                call_runtime::APPEND_OK,
+                vec![var(dest_pack), var(completion)],
+                &[call_runtime::pack_type(), call_runtime::completion_type()],
+                line,
+            )?;
+            vec![assign(self.discard, append, line)]
+        } else {
+            let first = self.host_call(
+                call_runtime::FIRST,
+                vec![var(completion)],
+                &[call_runtime::completion_type()],
+                line,
+            )?;
+            self.install(dest, first, line)?
+        };
+        then_branch.push(assign(self.discard, close_pack, line));
+        then_branch.push(assign(self.discard, close_completion, line));
+        out.push(CoreStmt::IfElse {
+            condition: ok,
+            then_branch,
+            else_branch,
+            line,
+        });
+        self.park_closed_pack(pack);
+        self.park_closed_completion(completion);
+        Ok(out)
     }
 
     fn emit_call_stmt(&mut self, call: &Expr, span: Span) -> Result<Vec<CoreStmt>, ParseError> {
@@ -1321,12 +2273,6 @@ impl<'a> Lowerer<'a> {
                 "uncomposed: call is not closed; the call work package is not composed into this lowering",
             ));
         };
-        if !is_collect_name(base) {
-            return Err(self.fail(
-                span,
-                "uncomposed: call is not closed; the call work package is not composed into this lowering",
-            ));
-        }
         let temp = self.fresh_place()?;
         let mut out = self.eval_suffix(base, steps, &temp, span)?;
         out.extend(self.release(temp, self.line(span))?);
@@ -1345,15 +2291,20 @@ impl<'a> Lowerer<'a> {
             ));
         }
         match target {
-            AssignTarget::Name(name) => {
-                let binding = self.binding_of_use(name.span)?;
-                let place = self
-                    .bindings
-                    .get(binding)
-                    .and_then(|place| *place)
-                    .ok_or_else(|| self.fail(name.span, "local is not initialized"))?;
-                Ok(Address::Name(place))
-            }
+            AssignTarget::Name(name) => match self.binding_of_use_opt(name.span)? {
+                Some(binding) => {
+                    if let Some((env, cell)) = self.cell_access(binding) {
+                        return Ok(Address::Cell { env, cell });
+                    }
+                    let place = self.place_of_use(binding, name.span)?;
+                    Ok(Address::Name(place))
+                }
+                None => {
+                    let key = self.fresh_place()?;
+                    out.extend(self.store_bytes(&key, name.bytes.clone(), self.line(name.span))?);
+                    Ok(Address::Global { key })
+                }
+            },
             AssignTarget::Index { table, key, span, .. } => {
                 let receiver = self.fresh_place()?;
                 let key_place = self.fresh_place()?;
@@ -1392,6 +2343,14 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Vec<CoreStmt>, ParseError> {
         match address {
             Address::Name(place) => self.copy(value, place, line),
+            Address::Global { key } => {
+                let globals = self.fresh_place()?;
+                let mut out = self.read_globals(&globals, line)?;
+                out.extend(self.set_field(&globals, key, value, line)?);
+                out.extend(self.release(globals, line)?);
+                Ok(out)
+            }
+            Address::Cell { env, cell } => self.store_cell(*env, *cell, value, line),
             Address::Field { receiver, key, span } => {
                 self.set_field(receiver, key, value, self.line(*span).max(line))
             }
@@ -1404,9 +2363,15 @@ impl<'a> Lowerer<'a> {
         line: u32,
         out: &mut Vec<CoreStmt>,
     ) -> Result<(), ParseError> {
-        if let Address::Field { receiver, key, .. } = address {
-            out.extend(self.release(receiver, line)?);
-            out.extend(self.release(key, line)?);
+        match address {
+            Address::Field { receiver, key, .. } => {
+                out.extend(self.release(receiver, line)?);
+                out.extend(self.release(key, line)?);
+            }
+            Address::Global { key } => {
+                out.extend(self.release(key, line)?);
+            }
+            Address::Name(_) | Address::Cell { .. } => {}
         }
         Ok(())
     }
@@ -1419,12 +2384,16 @@ impl<'a> Lowerer<'a> {
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let call = self.host_call(
-            table_runtime::GET,
+            call_runtime::GUEST_GET,
             vec![var(receiver.slot), var(key.slot)],
             &[value_schema(), value_schema()],
             line,
         )?;
-        self.install(dest, call, line)
+        let completion = self.checkout_completion()?;
+        let mut out = self.bind_completion(completion, call, line)?;
+        out.extend(self.finish_guest(completion, Some(dest), line)?);
+        self.park_closed_completion(completion);
+        Ok(out)
     }
 
     fn set_field(
@@ -1435,12 +2404,16 @@ impl<'a> Lowerer<'a> {
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let call = self.host_call(
-            table_runtime::SET,
+            call_runtime::GUEST_SET,
             vec![var(receiver.slot), var(key.slot), var(value.slot)],
             &[value_schema(), value_schema(), value_schema()],
             line,
         )?;
-        Ok(vec![assign(self.discard, call, line)])
+        let completion = self.checkout_completion()?;
+        let mut out = self.bind_completion(completion, call, line)?;
+        out.extend(self.finish_guest(completion, None, line)?);
+        self.park_closed_completion(completion);
+        Ok(out)
     }
 
     fn uncomposed_expr(&self, expr: &Expr) -> ParseError {
@@ -1469,17 +2442,29 @@ impl<'a> Lowerer<'a> {
         self.fail(span, message)
     }
 
+    fn note_let(&mut self, stmt: CoreStmt) {
+        self.note_stmt(stmt);
+    }
+
+    fn note_stmt(&mut self, stmt: CoreStmt) {
+        if let Some(frame) = self.frame_lets.as_mut() {
+            frame.push(stmt);
+        } else {
+            self.preamble.push(stmt);
+        }
+    }
+
     fn fresh_int(&mut self, value: i64) -> Result<LocalSlot, ParseError> {
         self.temp_seq += 1;
         let slot = self.alloc(&format!("$int{}", self.temp_seq))?;
-        self.preamble.push(let_int(slot, value));
+        self.note_let(let_int(slot, value));
         Ok(slot)
     }
 
     fn fresh_bool(&mut self, value: bool) -> Result<LocalSlot, ParseError> {
         self.temp_seq += 1;
         let slot = self.alloc(&format!("$bool{}", self.temp_seq))?;
-        self.preamble.push(CoreStmt::Let {
+        self.note_let(CoreStmt::Let {
             index: slot,
             declared_schema: Some(TypeSchema::Bool),
             expr: CoreExpr::Bool(value),
@@ -1489,28 +2474,61 @@ impl<'a> Lowerer<'a> {
     }
 
     fn fresh_place(&mut self) -> Result<Place, ParseError> {
-        if let Some(place) = self.spare.pop() {
+        if let Some(place) = self.scratch.values_free.pop() {
+            if !self.scratch.values_out.insert(place.slot) {
+                return Err(ParseError::at_line(1, "temporary place checked out twice"));
+            }
             return Ok(place);
         }
         self.temp_seq += 1;
         let slot = self.alloc(&format!("$value{}", self.temp_seq))?;
         let place = Place { slot };
         let call = self.host_call(value_carrier::NIL, Vec::new(), &[], 1)?;
-        self.preamble.push(CoreStmt::Let {
+        self.note_let(CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(value_schema()),
+            expr: call,
+            line: 1,
+        });
+        let close = self.host_call(
+            value_carrier::CLOSE,
+            vec![var(slot)],
+            &[value_schema()],
+            1,
+        )?;
+        self.note_stmt(assign(self.discard, close, 1));
+        self.scratch.values_out.insert(slot);
+        Ok(place)
+    }
+
+    fn fresh_binding(&mut self) -> Result<Place, ParseError> {
+        self.temp_seq += 1;
+        let slot = self.alloc(&format!("$bind{}", self.temp_seq))?;
+        let place = Place { slot };
+        let call = self.host_call(value_carrier::NIL, Vec::new(), &[], 1)?;
+        self.note_let(CoreStmt::Let {
             index: slot,
             declared_schema: Some(value_schema()),
             expr: call,
             line: 1,
         });
         self.live.insert(slot);
+        self.scratch.lexical.insert(slot);
         Ok(place)
+    }
+
+    fn place_of_use(&mut self, binding: usize, span: Span) -> Result<Place, ParseError> {
+        self.bindings
+            .get(binding)
+            .and_then(|place| *place)
+            .ok_or_else(|| self.fail(span, "local is not initialized"))
     }
 
     fn place_for(&mut self, binding: usize) -> Result<Place, ParseError> {
         if let Some(place) = self.bindings.get(binding).and_then(|place| *place) {
             return Ok(place);
         }
-        let place = self.fresh_place()?;
+        let place = self.fresh_binding()?;
         if let Some(slot) = self.bindings.get_mut(binding) {
             *slot = Some(place);
         }
@@ -1521,6 +2539,422 @@ impl<'a> Lowerer<'a> {
         self.builder
             .alloc_local_named(name)
             .map_err(|error| ParseError::at_line(1, error.message))
+    }
+
+    fn checkout_install(&mut self) -> Result<LocalSlot, ParseError> {
+        if let Some(slot) = self.scratch.install_free.pop() {
+            return Ok(slot);
+        }
+        self.temp_seq += 1;
+        let slot = self.alloc(&format!("$install{}", self.temp_seq))?;
+        let nil = self.host_call(value_carrier::NIL, Vec::new(), &[], 1)?;
+        self.note_let(CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(value_schema()),
+            expr: nil,
+            line: 1,
+        });
+        self.live.insert(slot);
+        Ok(slot)
+    }
+
+    fn checkout_completion(&mut self) -> Result<LocalSlot, ParseError> {
+        if let Some(slot) = self.scratch.completion_free.pop() {
+            return Ok(slot);
+        }
+        self.temp_seq += 1;
+        let slot = self.alloc(&format!("$completion{}", self.temp_seq))?;
+        let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], 1)?;
+        self.note_let(CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(call_runtime::completion_type()),
+            expr: empty,
+            line: 1,
+        });
+        for stmt in self.close_completion_stmt(self.discard, slot, 1)? {
+            self.note_stmt(stmt);
+        }
+        Ok(slot)
+    }
+
+    fn bind_completion(
+        &mut self,
+        slot: LocalSlot,
+        expr: CoreExpr,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut out = Vec::new();
+        if self.scratch.completion_live.remove(&slot) {
+            out.extend(self.close_completion_stmt(self.discard, slot, line)?);
+            self.forget_owned(OwnedTransport::Completion(slot));
+        }
+        out.push(assign(slot, expr, line));
+        self.scratch.completion_live.insert(slot);
+        self.note_owned(OwnedTransport::Completion(slot));
+        Ok(out)
+    }
+
+    fn checkout_pack(&mut self) -> Result<LocalSlot, ParseError> {
+        if let Some(slot) = self.scratch.pack_free.pop() {
+            return Ok(slot);
+        }
+        self.temp_seq += 1;
+        let slot = self.alloc(&format!("$pack{}", self.temp_seq))?;
+        let created = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], 1)?;
+        self.note_let(CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(call_runtime::pack_type()),
+            expr: created,
+            line: 1,
+        });
+        for stmt in self.close_pack(slot, 1)? {
+            self.note_stmt(stmt);
+        }
+        Ok(slot)
+    }
+
+    fn bind_pack(
+        &mut self,
+        slot: LocalSlot,
+        expr: CoreExpr,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut out = Vec::new();
+        if self.scratch.pack_live.remove(&slot) {
+            out.extend(self.close_pack(slot, line)?);
+            self.forget_owned(OwnedTransport::Pack(slot));
+        }
+        out.push(assign(slot, expr, line));
+        self.scratch.pack_live.insert(slot);
+        self.note_owned(OwnedTransport::Pack(slot));
+        Ok(out)
+    }
+
+    fn checkout_env(&mut self) -> Result<LocalSlot, ParseError> {
+        if let Some(slot) = self.scratch.env_free.pop() {
+            return Ok(slot);
+        }
+        self.temp_seq += 1;
+        let slot = self.alloc(&format!("$env{}", self.temp_seq))?;
+        let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], 1)?;
+        self.note_let(CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(call_runtime::env_type()),
+            expr: created,
+            line: 1,
+        });
+        for stmt in self.close_env_stmt(self.discard, slot, 1)? {
+            self.note_stmt(stmt);
+        }
+        Ok(slot)
+    }
+
+    fn bind_env(
+        &mut self,
+        slot: LocalSlot,
+        expr: CoreExpr,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut out = Vec::new();
+        if self.scratch.env_live.remove(&slot) {
+            out.extend(self.close_env_stmt(self.discard, slot, line)?);
+            self.forget_owned(OwnedTransport::Env(slot));
+        }
+        out.push(assign(slot, expr, line));
+        self.scratch.env_live.insert(slot);
+        self.note_owned(OwnedTransport::Env(slot));
+        Ok(out)
+    }
+
+    fn checkout_loaded(&mut self) -> Result<LocalSlot, ParseError> {
+        if let Some(slot) = self.scratch.loaded_free.pop() {
+            return Ok(slot);
+        }
+        self.temp_seq += 1;
+        let slot = self.alloc(&format!("$loaded{}", self.temp_seq))?;
+        self.note_let(CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(TypeSchema::Optional(Box::new(TypeSchema::Unknown))),
+            expr: CoreExpr::Null,
+            line: 1,
+        });
+        Ok(slot)
+    }
+
+    fn recycle_loaded(&mut self, slot: LocalSlot) {
+        self.scratch.loaded_free.push(slot);
+    }
+
+    fn close_value_ir(&mut self, place: Place, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        let call = self.host_call(
+            value_carrier::CLOSE,
+            vec![var(place.slot)],
+            &[value_schema()],
+            line,
+        )?;
+        let nil = self.host_call(value_carrier::NIL, Vec::new(), &[], line)?;
+        Ok(vec![
+            assign(self.discard, call, line),
+            assign(place.slot, nil, line),
+        ])
+    }
+
+    fn park_closed_value(&mut self, place: Place) {
+        // close_value_ir replaces the closed handle with a live nil shell,
+        // so the slot stays in self.live for close_remaining and future reuse.
+        if self.scratch.values_out.remove(&place.slot) {
+            self.scratch.values_free.push(place);
+        }
+    }
+
+    fn park_closed_pack(&mut self, slot: LocalSlot) {
+        self.scratch.pack_live.remove(&slot);
+        self.forget_owned(OwnedTransport::Pack(slot));
+        self.scratch.pack_free.push(slot);
+    }
+
+    fn park_closed_env(&mut self, slot: LocalSlot) {
+        self.scratch.env_live.remove(&slot);
+        self.forget_owned(OwnedTransport::Env(slot));
+        self.scratch.env_free.push(slot);
+    }
+
+    fn park_closed_completion(&mut self, slot: LocalSlot) {
+        self.scratch.completion_live.remove(&slot);
+        self.forget_owned(OwnedTransport::Completion(slot));
+        self.scratch.completion_free.push(slot);
+    }
+
+    fn note_owned(&mut self, item: OwnedTransport) {
+        if !self.open_owned.contains(&item) {
+            self.open_owned.push(item);
+        }
+    }
+
+    fn forget_owned(&mut self, item: OwnedTransport) {
+        self.open_owned.retain(|owned| *owned != item);
+    }
+
+    fn close_expression_owned(
+        &mut self,
+        keep: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let owned = self.open_owned.clone();
+        let mut out = Vec::new();
+        for item in owned.into_iter().rev() {
+            match item {
+                OwnedTransport::Completion(slot) if slot == keep || !self.scratch.completion_live.contains(&slot) => {}
+                OwnedTransport::Completion(slot) => {
+                    out.extend(self.close_completion_stmt(self.discard, slot, line)?);
+                }
+                OwnedTransport::Pack(slot) if !self.scratch.pack_live.contains(&slot) => {}
+                OwnedTransport::Pack(slot) => {
+                    out.extend(self.close_pack(slot, line)?);
+                }
+                OwnedTransport::Env(slot) if !self.scratch.env_live.contains(&slot) => {}
+                OwnedTransport::Env(slot) => {
+                    out.extend(self.close_env_stmt(self.discard, slot, line)?);
+                }
+            }
+        }
+        // Close only checked-out temporaries that currently hold a live shell.
+        // Parked temporaries are already detached and not closed by close_remaining.
+        let live_temps: Vec<LocalSlot> = self
+            .scratch
+            .values_out
+            .iter()
+            .copied()
+            .filter(|slot| !self.scratch.lexical.contains(slot) && self.live.contains(slot))
+            .collect();
+        for slot in live_temps {
+            let close = self.host_call(
+                value_carrier::CLOSE,
+                vec![var(slot)],
+                &[value_schema()],
+                line,
+            )?;
+            out.push(assign(self.discard, close, line));
+        }
+        Ok(out)
+    }
+
+    fn prepare_cells(&mut self, chunk: &Chunk) -> Result<(), ParseError> {
+        self.func_span = chunk.span;
+        self.cell_map = span_cell_plan(self.resolution, chunk);
+        let owned = self.cells_for(chunk.span);
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let slot = self.alloc("$chunk_env")?;
+        let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], 1)?;
+        self.preamble.push(CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(call_runtime::env_type()),
+            expr: created,
+            line: 1,
+        });
+        for index in 0..owned.len() {
+            let add = self.host_call(
+                call_runtime::ENV_ADD,
+                vec![var(slot), int(index as i64)],
+                &[call_runtime::env_type(), TypeSchema::Int],
+                1,
+            )?;
+            self.preamble.push(assign(self.discard, add, 1));
+        }
+        self.chunk_env = Some(slot);
+        self.env_slot = Some(slot);
+        Ok(())
+    }
+
+    fn seal_env(
+        &mut self,
+        child_span: Span,
+        line: u32,
+    ) -> Result<(LocalSlot, Vec<CoreStmt>), ParseError> {
+        let slot = self.alloc("$child_env")?;
+        let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], line)?;
+        let mut out = vec![CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(call_runtime::env_type()),
+            expr: created,
+            line,
+        }];
+        let cells = self.cells_for(child_span);
+        for (child_index, binding) in cells.iter().copied().enumerate() {
+            if self.binding_owned_by(binding, child_span) {
+                continue;
+            }
+            if let Some(parent_env) = self.env_slot {
+                if let Some(parent_index) = self.cell_index(self.func_span, binding) {
+                    let link = self.host_call(
+                        call_runtime::ENV_LINK,
+                        vec![
+                            var(slot),
+                            var(parent_env),
+                            int(i64::from(parent_index)),
+                            int(child_index as i64),
+                        ],
+                        &[
+                            call_runtime::env_type(),
+                            call_runtime::env_type(),
+                            TypeSchema::Int,
+                            TypeSchema::Int,
+                        ],
+                        line,
+                    )?;
+                    out.push(assign(self.discard, link, line));
+                    continue;
+                }
+            }
+            let add = self.host_call(
+                call_runtime::ENV_ADD,
+                vec![var(slot), int(child_index as i64)],
+                &[call_runtime::env_type(), TypeSchema::Int],
+                line,
+            )?;
+            out.push(assign(self.discard, add, line));
+        }
+        let globals_index = i64::try_from(cells.len()).unwrap_or(i64::MAX);
+        let add_globals = self.host_call(
+            call_runtime::ENV_ADD,
+            vec![var(slot), int(globals_index)],
+            &[call_runtime::env_type(), TypeSchema::Int],
+            line,
+        )?;
+        out.push(assign(self.discard, add_globals, line));
+        let holder = self.fresh_place()?;
+        out.extend(self.read_globals(&holder, line)?);
+        out.extend(self.store_cell(slot, globals_index as u32, &holder, line)?);
+        out.extend(self.release(holder, line)?);
+        Ok((slot, out))
+    }
+
+    fn renew_cell(
+        &mut self,
+        env: LocalSlot,
+        cell: u32,
+        value: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let add = self.host_call(
+            call_runtime::ENV_ADD,
+            vec![var(env), int(i64::from(cell))],
+            &[call_runtime::env_type(), TypeSchema::Int],
+            line,
+        )?;
+        let mut out = vec![assign(self.discard, add, line)];
+        out.extend(self.store_cell(env, cell, value, line)?);
+        Ok(out)
+    }
+
+    fn self_binding(&self, func: &ast::FuncBody) -> Result<usize, ParseError> {
+        self.resolution
+            .bindings
+            .iter()
+            .position(|binding| {
+                binding.kind == resolve::BindingKind::SelfParam && binding.span == func.span
+            })
+            .ok_or_else(|| self.fail(func.span, "method self binding is missing"))
+    }
+
+    fn install_pack_param(
+        &mut self,
+        binding: usize,
+        pack: LocalSlot,
+        index: i64,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let raw = self.host_call(
+            call_runtime::PACK_GET,
+            vec![var(pack), int(index)],
+            &[call_runtime::pack_type(), TypeSchema::Int],
+            line,
+        )?;
+        if let Some((cell_env, cell)) = self.cell_access(binding) {
+            let temp = self.fresh_place()?;
+            let mut out = self.install(&temp, raw, line)?;
+            out.extend(self.store_cell(cell_env, cell, &temp, line)?);
+            out.extend(self.release(temp, line)?);
+            Ok(out)
+        } else {
+            let place = self.place_for(binding)?;
+            self.install(&place, raw, line)
+        }
+    }
+
+    fn store_cell(
+        &mut self,
+        env: LocalSlot,
+        cell: u32,
+        value: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let set = self.host_call(
+            call_runtime::ENV_SET,
+            vec![var(env), int(i64::from(cell)), var(value.slot)],
+            &[
+                call_runtime::env_type(),
+                TypeSchema::Int,
+                value_schema(),
+            ],
+            line,
+        )?;
+        Ok(vec![assign(self.discard, set, line)])
+    }
+
+    fn cell_access(&self, binding: usize) -> Option<(LocalSlot, u32)> {
+        let env = self.env_slot?;
+        let cell = self.cell_index(self.func_span, binding)?;
+        Some((env, cell))
+    }
+
+    fn cell_index(&self, span: Span, binding: usize) -> Option<u32> {
+        self.cells_for(span)
+            .iter()
+            .position(|item| *item == binding)
+            .map(|index| index as u32)
     }
 
     fn binding_of_decl(&self, span: Span) -> Result<usize, ParseError> {
@@ -1570,15 +3004,1265 @@ impl<'a> Lowerer<'a> {
     fn fail(&self, span: Span, message: impl Into<String>) -> ParseError {
         fail(self.source, span, message)
     }
+
+    fn reserve_code(&mut self, line: u32) -> Result<(u16, u32, LocalSlot, LocalSlot), ParseError> {
+        self.code_seq = self.code_seq.checked_add(1).ok_or_else(|| {
+            ParseError::at_line(line as usize, "too many lua function bodies")
+        })?;
+        let seq = self.code_seq;
+        let name = format!("$lua_code_{seq}");
+        self.builder
+            .declare_function(&name, Some(2))
+            .map_err(|error| ParseError::at_line(line as usize, error.message))?;
+        let index = self.builder.function_index(&name).ok_or_else(|| {
+            ParseError::at_line(line as usize, "lua function was not declared")
+        })?;
+        let env = self.alloc(&format!("$lua_code_{seq}_env"))?;
+        let pack = self.alloc(&format!("$lua_code_{seq}_pack"))?;
+        Ok((index, seq, env, pack))
+    }
+
+    fn attach_codes(
+        &self,
+        ir: &mut FrontendIr,
+        codes: Vec<ScriptCode>,
+    ) -> Result<(), ParseError> {
+        for code in codes {
+            let decl = ir
+                .functions
+                .iter_mut()
+                .find(|decl| decl.index == code.index)
+                .ok_or_else(|| {
+                    ParseError::at_line(
+                        code.line as usize,
+                        "lua function declaration was not retained",
+                    )
+                })?;
+            decl.arity = 2;
+            decl.args = vec!["env".to_string(), "pack".to_string()];
+            decl.arg_schemas = vec![
+                Some(call_runtime::env_type()),
+                Some(call_runtime::pack_type()),
+            ];
+            decl.return_schema = Some(call_runtime::completion_type());
+            decl.type_params.clear();
+            decl.exported = false;
+            decl.return_type = vm::ValueType::Unknown;
+            decl.symbol = None;
+            ir.function_impls.insert(
+                code.index,
+                vm::compiler::ir::FunctionImpl {
+                    param_slots: code.params,
+                    capture_copies: Vec::new(),
+                    body_stmts: code.stmts,
+                    body_expr: code.body_expr,
+                    body_expr_line: code.line,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn install_builtins(&mut self) -> Result<(), ParseError> {
+        let line = 1;
+        let globals = self.fresh_binding()?;
+        let created = self.host_call(table_runtime::NEW, Vec::new(), &[], line)?;
+        let installed = self.install(&globals, created, line)?;
+        self.preamble.extend(installed);
+        self.globals = Some(globals.slot);
+        let key = self.fresh_place()?;
+        let stored = self.store_bytes(&key, b"_ENV".to_vec(), line)?;
+        self.preamble.extend(stored);
+        let set = self.set_field(&globals, &key, &globals, line)?;
+        self.preamble.push(once(set, line));
+        let released = self.release(key, line)?;
+        self.preamble.extend(released);
+        Ok(())
+    }
+
+    fn define_builtin(
+        &mut self,
+        name: &str,
+        globals: &Place,
+        line: u32,
+    ) -> Result<(), ParseError> {
+        let closure = self.builtin_closure(name, line)?;
+        let env = self.alloc(&format!("$builtin_env_{name}"))?;
+        let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], line)?;
+        self.preamble.push(CoreStmt::Let {
+            index: env,
+            declared_schema: Some(call_runtime::env_type()),
+            expr: created,
+            line,
+        });
+        let published = self.host_call(
+            call_runtime::PUBLISH,
+            vec![closure, var(env)],
+            &[TypeSchema::Unknown, call_runtime::env_type()],
+            line,
+        )?;
+        let value = self.fresh_place()?;
+        let installed = self.install(&value, published, line)?;
+        self.preamble.extend(installed);
+        let key = self.fresh_place()?;
+        let stored = self.store_bytes(&key, name.as_bytes().to_vec(), line)?;
+        self.preamble.extend(stored);
+        let set = self.set_field(globals, &key, &value, line)?;
+        self.preamble.push(once(set, line));
+        let released_value = self.release(value, line)?;
+        self.preamble.extend(released_value);
+        let released_key = self.release(key, line)?;
+        self.preamble.extend(released_key);
+        let close = self.host_call(
+            call_runtime::ENV_CLOSE,
+            vec![var(env)],
+            &[call_runtime::env_type()],
+            line,
+        )?;
+        self.preamble.push(assign(self.discard, close, line));
+        Ok(())
+    }
+
+    fn builtin_closure(&mut self, kind: &str, line: u32) -> Result<CoreExpr, ParseError> {
+        let (index, seq, env, pack) = self.reserve_code(line)?;
+        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
+        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
+        let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
+        let pin_env = self.host_call(
+            call_runtime::ENV_PIN,
+            vec![var(env)],
+            &[call_runtime::env_type()],
+            line,
+        )?;
+        let pin_pack = self.host_call(
+            call_runtime::PACK_PIN,
+            vec![var(pack)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        let mut stmts = vec![
+            CoreStmt::Let {
+                index: discard,
+                declared_schema: Some(TypeSchema::Null),
+                expr: CoreExpr::Null,
+                line,
+            },
+            assign(discard, pin_env, line),
+            assign(discard, pin_pack, line),
+            CoreStmt::Let {
+                index: outcome,
+                declared_schema: Some(call_runtime::completion_type()),
+                expr: empty,
+                line,
+            },
+        ];
+        stmts.extend(match kind {
+            "error" => self.error_builtin_body(pack, discard, outcome, line)?,
+            "assert" => self.assert_builtin_body(pack, discard, outcome, line)?,
+            "select" => self.select_builtin_body(pack, discard, outcome, line)?,
+            "type" => self.type_builtin_body(pack, discard, outcome, line)?,
+            "setmetatable" => {
+                self.pack_completion_builtin(call_runtime::GUEST_SET_META, pack, discard, outcome, line)?
+            }
+            "getmetatable" => {
+                self.pack_completion_builtin(call_runtime::GUEST_GET_META, pack, discard, outcome, line)?
+            }
+            "collectgarbage" => {
+                self.pack_completion_builtin(call_runtime::GUEST_COLLECT, pack, discard, outcome, line)?
+            }
+            "pcall" => self.pcall_builtin_body(pack, discard, outcome, line)?,
+            "xpcall" => self.xpcall_builtin_body(pack, discard, outcome, line)?,
+            other => {
+                return Err(ParseError::at_line(
+                    line as usize,
+                    format!("unknown lua builtin {other}"),
+                ))
+            }
+        });
+        self.codes.push(ScriptCode {
+            index,
+            params: vec![env, pack],
+            stmts,
+            body_expr: var(outcome),
+            line,
+        });
+        Ok(CoreExpr::FunctionRef(index, Vec::new()))
+    }
+
+    fn error_builtin_body(
+        &mut self,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let value = self.alloc("$error_value")?;
+        let mut out = self.pack_get_value(pack, value, 0, line)?;
+        let failed = self.host_call(
+            call_runtime::FAIL_ONE,
+            vec![var(value)],
+            &[value_schema()],
+            line,
+        )?;
+        out.extend(self.swap_completion(discard, outcome, failed, line)?);
+        out.extend(self.close_value_stmt(discard, value, line)?);
+        Ok(out)
+    }
+
+    fn assert_builtin_body(
+        &mut self,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let value = self.alloc("$assert_value")?;
+        let message = self.alloc("$assert_message")?;
+        let mut out = self.pack_get_value(pack, value, 0, line)?;
+        let bytes = self.host_call(
+            value_carrier::BYTES,
+            vec![CoreExpr::Bytes(b"assertion failed!".to_vec())],
+            &[TypeSchema::Bytes],
+            line,
+        )?;
+        out.push(self.let_typed(message, value_schema(), bytes, line));
+        let cond = self.host_call(
+            value_carrier::TRUTHY,
+            vec![var(value)],
+            &[value_schema()],
+            line,
+        )?;
+        let ok = self.host_call(
+            call_runtime::OK_ONE,
+            vec![var(value)],
+            &[value_schema()],
+            line,
+        )?;
+        let failed = self.host_call(
+            call_runtime::FAIL_ONE,
+            vec![var(message)],
+            &[value_schema()],
+            line,
+        )?;
+        out.push(CoreStmt::IfElse {
+            condition: cond,
+            then_branch: self.swap_completion(discard, outcome, ok, line)?,
+            else_branch: self.swap_completion(discard, outcome, failed, line)?,
+            line,
+        });
+        out.extend(self.close_value_stmt(discard, value, line)?);
+        out.extend(self.close_value_stmt(discard, message, line)?);
+        Ok(out)
+    }
+
+    fn select_builtin_body(
+        &mut self,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let selected = self.host_call(
+            call_runtime::SELECT,
+            vec![var(pack)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        self.swap_completion(discard, outcome, selected, line)
+    }
+
+    fn type_builtin_body(
+        &mut self,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let arg = self.alloc("$type_arg")?;
+        let mut out = self.pack_get_value(pack, arg, 0, line)?;
+        let named = self.host_call(
+            call_runtime::TYPE_NAME,
+            vec![var(arg)],
+            &[value_schema()],
+            line,
+        )?;
+        let named_slot = self.alloc("$type_name")?;
+        out.push(self.let_typed(named_slot, value_schema(), named, line));
+        let ok = self.host_call(
+            call_runtime::OK_ONE,
+            vec![var(named_slot)],
+            &[value_schema()],
+            line,
+        )?;
+        out.extend(self.swap_completion(discard, outcome, ok, line)?);
+        out.extend(self.close_value_stmt(discard, arg, line)?);
+        out.extend(self.close_value_stmt(discard, named_slot, line)?);
+        Ok(out)
+    }
+
+    fn pack_completion_builtin(
+        &mut self,
+        host_name: &'static str,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let completion = self.host_call(
+            host_name,
+            vec![var(pack)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        self.swap_completion(discard, outcome, completion, line)
+    }
+
+    fn pcall_builtin_body(
+        &mut self,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let target = self.alloc("$pcall_target")?;
+        let label = self.alloc("$pcall_label")?;
+        let resolve_c = self.alloc("$pcall_resolve")?;
+        let resolved = self.alloc("$pcall_resolved")?;
+        let loaded = self.alloc("$pcall_loaded")?;
+        let call_env = self.alloc("$pcall_call_env")?;
+        let args = self.alloc("$pcall_args")?;
+        let call_c = self.alloc("$pcall_call")?;
+        let mut out = self.pack_get_value(pack, target, 0, line)?;
+        out.extend(self.store_nil_slot(label, line)?);
+        let resolved_raw = self.host_call(
+            call_runtime::RESOLVE_GUEST,
+            vec![var(target), var(label)],
+            &[value_schema(), value_schema()],
+            line,
+        )?;
+        out.push(self.let_typed(resolve_c, call_runtime::completion_type(), resolved_raw, line));
+        let ok = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(resolve_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let first = self.host_call(
+            call_runtime::FIRST,
+            vec![var(resolve_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut then_branch = vec![self.let_typed(resolved, value_schema(), first, line)];
+        then_branch.extend(self.close_completion_stmt(discard, resolve_c, line)?);
+        let loaded_expr = self.host_call(
+            call_runtime::LOAD,
+            vec![var(resolved)],
+            &[value_schema()],
+            line,
+        )?;
+        then_branch.push(self.let_typed(loaded, TypeSchema::Unknown, loaded_expr, line));
+        let env_expr = self.host_call(
+            call_runtime::ENV_OF,
+            vec![var(resolved)],
+            &[value_schema()],
+            line,
+        )?;
+        then_branch.push(self.let_typed(call_env, call_runtime::env_type(), env_expr, line));
+        let slice = self.host_call(
+            call_runtime::PACK_SLICE,
+            vec![var(pack), int(1)],
+            &[call_runtime::pack_type(), TypeSchema::Int],
+            line,
+        )?;
+        then_branch.push(self.let_typed(args, call_runtime::pack_type(), slice, line));
+        let pushed_self = self.host_call(
+            call_runtime::PUSH_RECEIVER,
+            vec![var(args), var(target)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        then_branch.push(assign(discard, pushed_self, line));
+        then_branch.push(CoreStmt::Let {
+            index: call_c,
+            declared_schema: Some(call_runtime::completion_type()),
+            expr: CoreExpr::LocalCall(loaded, Vec::new(), vec![var(call_env), var(args)], None),
+            line,
+        });
+        let wrapped = self.host_call(
+            call_runtime::PROTECT_WRAP,
+            vec![var(call_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        then_branch.extend(self.swap_completion(discard, outcome, wrapped, line)?);
+        then_branch.extend(self.close_completion_stmt(discard, call_c, line)?);
+        then_branch.extend(self.close_env_stmt(discard, call_env, line)?);
+        then_branch.extend(self.close_pack_stmt(discard, args, line)?);
+        then_branch.extend(self.close_value_stmt(discard, resolved, line)?);
+        then_branch.extend(self.close_value_stmt(discard, target, line)?);
+        then_branch.extend(self.close_value_stmt(discard, label, line)?);
+        let wrapped_err = self.host_call(
+            call_runtime::PROTECT_WRAP,
+            vec![var(resolve_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut else_branch = self.swap_completion(discard, outcome, wrapped_err, line)?;
+        else_branch.extend(self.close_completion_stmt(discard, resolve_c, line)?);
+        else_branch.extend(self.close_value_stmt(discard, target, line)?);
+        else_branch.extend(self.close_value_stmt(discard, label, line)?);
+        out.push(CoreStmt::IfElse {
+            condition: ok,
+            then_branch,
+            else_branch,
+            line,
+        });
+        Ok(out)
+    }
+
+    fn xpcall_builtin_body(
+        &mut self,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let target = self.alloc("$xpcall_target")?;
+        let handler = self.alloc("$xpcall_handler")?;
+        let label = self.alloc("$xpcall_label")?;
+        let resolve_c = self.alloc("$xpcall_resolve")?;
+        let resolved = self.alloc("$xpcall_resolved")?;
+        let loaded = self.alloc("$xpcall_loaded")?;
+        let call_env = self.alloc("$xpcall_call_env")?;
+        let args = self.alloc("$xpcall_args")?;
+        let call_c = self.alloc("$xpcall_call")?;
+        let error_value = self.alloc("$xpcall_error")?;
+        let handler_resolve = self.alloc("$xpcall_handler_resolve")?;
+        let handler_resolved = self.alloc("$xpcall_handler_resolved")?;
+        let handler_loaded = self.alloc("$xpcall_handler_loaded")?;
+        let handler_env = self.alloc("$xpcall_handler_env")?;
+        let handler_pack = self.alloc("$xpcall_handler_pack")?;
+        let handler_call = self.alloc("$xpcall_handler_call")?;
+        let mut out = self.pack_get_value(pack, target, 0, line)?;
+        out.extend(self.pack_get_value(pack, handler, 1, line)?);
+        out.extend(self.store_nil_slot(label, line)?);
+        let resolved_raw = self.host_call(
+            call_runtime::RESOLVE_GUEST,
+            vec![var(target), var(label)],
+            &[value_schema(), value_schema()],
+            line,
+        )?;
+        out.push(self.let_typed(resolve_c, call_runtime::completion_type(), resolved_raw, line));
+        let target_ok = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(resolve_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut call_ok_branch = self.protected_target_call(
+            pack,
+            discard,
+            outcome,
+            resolve_c,
+            resolved,
+            loaded,
+            call_env,
+            args,
+            call_c,
+            2,
+            line,
+        )?;
+        let call_failed = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(call_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let wrapped = self.host_call(
+            call_runtime::PROTECT_WRAP,
+            vec![var(call_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut success = self.swap_completion(discard, outcome, wrapped, line)?;
+        success.extend(self.close_completion_stmt(discard, call_c, line)?);
+        let object = self.host_call(
+            call_runtime::ERROR_OBJECT,
+            vec![var(call_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut failure = vec![self.let_typed(error_value, value_schema(), object, line)];
+        failure.extend(self.close_completion_stmt(discard, call_c, line)?);
+        failure.extend(self.invoke_handler(
+            discard,
+            outcome,
+            handler,
+            label,
+            error_value,
+            handler_resolve,
+            handler_resolved,
+            handler_loaded,
+            handler_env,
+            handler_pack,
+            handler_call,
+            line,
+        )?);
+        call_ok_branch.push(CoreStmt::IfElse {
+            condition: call_failed,
+            then_branch: success,
+            else_branch: failure,
+            line,
+        });
+        let resolve_object = self.host_call(
+            call_runtime::ERROR_OBJECT,
+            vec![var(resolve_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut unresolved = vec![self.let_typed(error_value, value_schema(), resolve_object, line)];
+        unresolved.extend(self.close_completion_stmt(discard, resolve_c, line)?);
+        unresolved.extend(self.invoke_handler(
+            discard,
+            outcome,
+            handler,
+            label,
+            error_value,
+            handler_resolve,
+            handler_resolved,
+            handler_loaded,
+            handler_env,
+            handler_pack,
+            handler_call,
+            line,
+        )?);
+        out.push(CoreStmt::IfElse {
+            condition: target_ok,
+            then_branch: call_ok_branch,
+            else_branch: unresolved,
+            line,
+        });
+        out.extend(self.close_value_stmt(discard, target, line)?);
+        out.extend(self.close_value_stmt(discard, handler, line)?);
+        out.extend(self.close_value_stmt(discard, label, line)?);
+        Ok(out)
+    }
+
+    fn protected_target_call(
+        &mut self,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        _outcome: LocalSlot,
+        resolve_c: LocalSlot,
+        resolved: LocalSlot,
+        loaded: LocalSlot,
+        call_env: LocalSlot,
+        args: LocalSlot,
+        call_c: LocalSlot,
+        slice_at: i64,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let first = self.host_call(
+            call_runtime::FIRST,
+            vec![var(resolve_c)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut out = vec![self.let_typed(resolved, value_schema(), first, line)];
+        out.extend(self.close_completion_stmt(discard, resolve_c, line)?);
+        let loaded_expr = self.host_call(
+            call_runtime::LOAD,
+            vec![var(resolved)],
+            &[value_schema()],
+            line,
+        )?;
+        out.push(self.let_typed(loaded, TypeSchema::Unknown, loaded_expr, line));
+        let env_expr = self.host_call(
+            call_runtime::ENV_OF,
+            vec![var(resolved)],
+            &[value_schema()],
+            line,
+        )?;
+        out.push(self.let_typed(call_env, call_runtime::env_type(), env_expr, line));
+        let slice = self.host_call(
+            call_runtime::PACK_SLICE,
+            vec![var(pack), int(slice_at)],
+            &[call_runtime::pack_type(), TypeSchema::Int],
+            line,
+        )?;
+        out.push(self.let_typed(args, call_runtime::pack_type(), slice, line));
+        let callee = self.alloc("$protected_callee")?;
+        out.extend(self.pack_get_value(pack, callee, 0, line)?);
+        let pushed_self = self.host_call(
+            call_runtime::PUSH_RECEIVER,
+            vec![var(args), var(callee)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        out.push(assign(discard, pushed_self, line));
+        out.extend(self.close_value_stmt(discard, callee, line)?);
+        out.push(CoreStmt::Let {
+            index: call_c,
+            declared_schema: Some(call_runtime::completion_type()),
+            expr: CoreExpr::LocalCall(loaded, Vec::new(), vec![var(call_env), var(args)], None),
+            line,
+        });
+        out.extend(self.close_env_stmt(discard, call_env, line)?);
+        out.extend(self.close_pack_stmt(discard, args, line)?);
+        out.extend(self.close_value_stmt(discard, resolved, line)?);
+        Ok(out)
+    }
+
+    fn invoke_handler(
+        &mut self,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        handler: LocalSlot,
+        label: LocalSlot,
+        error_value: LocalSlot,
+        handler_resolve: LocalSlot,
+        handler_resolved: LocalSlot,
+        handler_loaded: LocalSlot,
+        handler_env: LocalSlot,
+        handler_pack: LocalSlot,
+        handler_call: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let resolved_raw = self.host_call(
+            call_runtime::RESOLVE_GUEST,
+            vec![var(handler), var(label)],
+            &[value_schema(), value_schema()],
+            line,
+        )?;
+        let mut out = vec![self.let_typed(
+            handler_resolve,
+            call_runtime::completion_type(),
+            resolved_raw,
+            line,
+        )];
+        let handler_ok = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(handler_resolve)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let first = self.host_call(
+            call_runtime::FIRST,
+            vec![var(handler_resolve)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut then_branch = vec![self.let_typed(handler_resolved, value_schema(), first, line)];
+        then_branch.extend(self.close_completion_stmt(discard, handler_resolve, line)?);
+        let loaded_expr = self.host_call(
+            call_runtime::LOAD,
+            vec![var(handler_resolved)],
+            &[value_schema()],
+            line,
+        )?;
+        then_branch.push(self.let_typed(handler_loaded, TypeSchema::Unknown, loaded_expr, line));
+        let env_expr = self.host_call(
+            call_runtime::ENV_OF,
+            vec![var(handler_resolved)],
+            &[value_schema()],
+            line,
+        )?;
+        then_branch.push(self.let_typed(handler_env, call_runtime::env_type(), env_expr, line));
+        let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
+        then_branch.push(self.let_typed(handler_pack, call_runtime::pack_type(), new_pack, line));
+        let pushed = self.host_call(
+            call_runtime::PACK_PUSH,
+            vec![var(handler_pack), var(error_value)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        then_branch.push(assign(discard, pushed, line));
+        let pushed_self = self.host_call(
+            call_runtime::PUSH_RECEIVER,
+            vec![var(handler_pack), var(handler)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        then_branch.push(assign(discard, pushed_self, line));
+        then_branch.push(CoreStmt::Let {
+            index: handler_call,
+            declared_schema: Some(call_runtime::completion_type()),
+            expr: CoreExpr::LocalCall(
+                handler_loaded,
+                Vec::new(),
+                vec![var(handler_env), var(handler_pack)],
+                None,
+            ),
+            line,
+        });
+        let finished = self.host_call(
+            call_runtime::XP_FINISH,
+            vec![var(handler_call)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        then_branch.extend(self.swap_completion(discard, outcome, finished, line)?);
+        then_branch.extend(self.close_completion_stmt(discard, handler_call, line)?);
+        then_branch.extend(self.close_env_stmt(discard, handler_env, line)?);
+        then_branch.extend(self.close_pack_stmt(discard, handler_pack, line)?);
+        then_branch.extend(self.close_value_stmt(discard, handler_resolved, line)?);
+        let faulted = self.host_call(
+            call_runtime::XP_FINISH,
+            vec![var(handler_resolve)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut else_branch = self.swap_completion(discard, outcome, faulted, line)?;
+        else_branch.extend(self.close_completion_stmt(discard, handler_resolve, line)?);
+        out.push(CoreStmt::IfElse {
+            condition: handler_ok,
+            then_branch,
+            else_branch,
+            line,
+        });
+        out.extend(self.close_value_stmt(discard, error_value, line)?);
+        Ok(out)
+    }
+
+    fn ensure_value_builtin(&mut self, name: &ast::Name, _line: u32) -> Result<(), ParseError> {
+        if name.bytes.as_slice() == b"_ENV" {
+            for host in [
+                "pcall",
+                "xpcall",
+                "error",
+                "assert",
+                "setmetatable",
+                "getmetatable",
+                "collectgarbage",
+                "select",
+                "type",
+            ] {
+                if !self.emitted_host.contains(&host) {
+                    self.emitted_host.push(host);
+                }
+            }
+            return Ok(());
+        }
+        let host = match name.bytes.as_slice() {
+            b"pcall" => "pcall",
+            b"xpcall" => "xpcall",
+            b"error" => "error",
+            b"assert" => "assert",
+            b"setmetatable" => "setmetatable",
+            b"getmetatable" => "getmetatable",
+            b"collectgarbage" => "collectgarbage",
+            b"select" => "select",
+            b"type" => "type",
+            _ => return Ok(()),
+        };
+        if !self.emitted_host.contains(&host) {
+            self.emitted_host.push(host);
+        }
+        Ok(())
+    }
+
+    fn load_global(
+        &mut self,
+        name: &ast::Name,
+        dest: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let globals = self.fresh_place()?;
+        let mut out = self.read_globals(&globals, line)?;
+        self.ensure_value_builtin(name, line)?;
+        let key = self.fresh_place()?;
+        out.extend(self.store_bytes(&key, name.bytes.clone(), line)?);
+        out.extend(self.get_field(&globals, &key, dest, line)?);
+        out.extend(self.release(key, line)?);
+        out.extend(self.release(globals, line)?);
+        Ok(out)
+    }
+
+    fn read_globals(&mut self, dest: &Place, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        if self.function_id == 0 {
+            let globals = self.globals_place()?;
+            return self.copy(&globals, dest, line);
+        }
+        let env = self.env_slot.ok_or_else(|| {
+            ParseError::at_line(line as usize, "lua globals are not installed in this function")
+        })?;
+        let cell = i64::try_from(self.cells_for(self.func_span).len()).unwrap_or(i64::MAX);
+        let got = self.host_call(
+            call_runtime::ENV_GET,
+            vec![var(env), int(cell)],
+            &[call_runtime::env_type(), TypeSchema::Int],
+            line,
+        )?;
+        self.install(dest, got, line)
+    }
+
+    fn globals_place(&self) -> Result<Place, ParseError> {
+        self.globals
+            .map(|slot| Place { slot })
+            .ok_or_else(|| ParseError::at_line(1, "lua globals are not installed"))
+    }
+
+    fn binding_of_use_opt(&self, span: Span) -> Result<Option<usize>, ParseError> {
+        let use_ = self
+            .resolution
+            .uses
+            .iter()
+            .find(|item| item.span == span)
+            .ok_or_else(|| self.fail(span, "name was not resolved"))?;
+        Ok(use_.binding)
+    }
+
+    fn let_typed(&self, slot: LocalSlot, schema: TypeSchema, expr: CoreExpr, line: u32) -> CoreStmt {
+        CoreStmt::Let {
+            index: slot,
+            declared_schema: Some(schema),
+            expr,
+            line,
+        }
+    }
+
+    fn pack_get_value(
+        &mut self,
+        pack: LocalSlot,
+        dest: LocalSlot,
+        index: i64,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let got = self.host_call(
+            call_runtime::PACK_GET,
+            vec![var(pack), int(index)],
+            &[call_runtime::pack_type(), TypeSchema::Int],
+            line,
+        )?;
+        Ok(vec![self.let_typed(dest, value_schema(), got, line)])
+    }
+
+    fn store_nil_slot(&mut self, slot: LocalSlot, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        let nil = self.host_call(value_carrier::NIL, Vec::new(), &[], line)?;
+        Ok(vec![self.let_typed(slot, value_schema(), nil, line)])
+    }
+
+    fn swap_completion(
+        &mut self,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        expr: CoreExpr,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let close = self.host_call(
+            call_runtime::COMPLETION_CLOSE,
+            vec![var(outcome)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        Ok(vec![
+            assign(discard, close, line),
+            assign(outcome, expr, line),
+        ])
+    }
+
+    fn close_completion_stmt(
+        &mut self,
+        discard: LocalSlot,
+        slot: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let close = self.host_call(
+            call_runtime::COMPLETION_CLOSE,
+            vec![var(slot)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        Ok(vec![assign(discard, close, line)])
+    }
+
+    fn close_env_stmt(
+        &mut self,
+        discard: LocalSlot,
+        slot: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let close = self.host_call(
+            call_runtime::ENV_CLOSE,
+            vec![var(slot)],
+            &[call_runtime::env_type()],
+            line,
+        )?;
+        Ok(vec![assign(discard, close, line)])
+    }
+
+    fn close_pack_stmt(
+        &mut self,
+        discard: LocalSlot,
+        slot: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let close = self.host_call(
+            call_runtime::PACK_CLOSE,
+            vec![var(slot)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        Ok(vec![assign(discard, close, line)])
+    }
+
+    fn close_value_stmt(
+        &mut self,
+        discard: LocalSlot,
+        slot: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let close = self.host_call(
+            value_carrier::CLOSE,
+            vec![var(slot)],
+            &[value_schema()],
+            line,
+        )?;
+        Ok(vec![assign(discard, close, line)])
+    }
+
+fn close_pack(&mut self, slot: LocalSlot, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+    let close = self.host_call(
+        call_runtime::PACK_CLOSE,
+        vec![var(slot)],
+        &[call_runtime::pack_type()],
+        line,
+    )?;
+    Ok(vec![assign(self.discard, close, line)])
+}
+
+fn pack_push(
+    &mut self,
+    pack: LocalSlot,
+    value: &Place,
+    line: u32,
+) -> Result<Vec<CoreStmt>, ParseError> {
+    let push = self.host_call(
+        call_runtime::PACK_PUSH,
+        vec![var(pack), var(value.slot)],
+        &[call_runtime::pack_type(), value_schema()],
+        line,
+    )?;
+    Ok(vec![assign(self.discard, push, line)])
+}
+
+fn collect_list(
+    &mut self,
+    exprs: &[Expr],
+    pack: LocalSlot,
+    line: u32,
+) -> Result<Vec<CoreStmt>, ParseError> {
+    let mut out = Vec::new();
+    let last = exprs.len().saturating_sub(1);
+    for (index, expr) in exprs.iter().enumerate() {
+        if index == last && expr.is_multi() {
+            out.extend(self.append_multi(expr, pack)?);
+        } else {
+            let temp = self.fresh_place()?;
+            let expr_line = self.line(expr.span());
+            out.extend(self.eval(expr, &temp)?);
+            out.extend(self.pack_push(pack, &temp, expr_line)?);
+            out.extend(self.release(temp, expr_line)?);
+        }
+    }
+    let _ = line;
+    Ok(out)
+}
+
+fn append_multi(&mut self, expr: &Expr, pack: LocalSlot) -> Result<Vec<CoreStmt>, ParseError> {
+    match expr {
+        Expr::Vararg { span } => self.append_vararg(pack, *span),
+        Expr::SuffixChain { base, steps, span } => {
+            self.eval_suffix_pack(base, steps, pack, *span)
+        }
+        other => {
+            let temp = self.fresh_place()?;
+            let line = self.line(other.span());
+            let mut out = self.eval(other, &temp)?;
+            out.extend(self.pack_push(pack, &temp, line)?);
+            out.extend(self.release(temp, line)?);
+            Ok(out)
+        }
+    }
+}
+
+fn append_vararg(&mut self, pack: LocalSlot, span: Span) -> Result<Vec<CoreStmt>, ParseError> {
+    let Some(arg_pack) = self.arg_pack else {
+        return Err(self.fail(span, "vararg is outside a function"));
+    };
+    let line = self.line(span);
+    self.temp_seq += 1;
+    let slice = self.alloc(&format!("$varg{}", self.temp_seq))?;
+    let created = self.host_call(
+        call_runtime::PACK_SLICE,
+        vec![var(arg_pack), int(i64::from(self.param_count))],
+        &[call_runtime::pack_type(), TypeSchema::Int],
+        line,
+    )?;
+    let mut out = vec![CoreStmt::Let {
+        index: slice,
+        declared_schema: Some(call_runtime::pack_type()),
+        expr: created,
+        line,
+    }];
+    let concat = self.host_call(
+        call_runtime::PACK_CONCAT,
+        vec![var(pack), var(slice)],
+        &[call_runtime::pack_type(), call_runtime::pack_type()],
+        line,
+    )?;
+    out.push(assign(self.discard, concat, line));
+    out.extend(self.close_pack(slice, line)?);
+    Ok(out)
+}
+
+fn replace_outcome(&mut self, expr: CoreExpr, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+    let close = self.host_call(
+        call_runtime::COMPLETION_CLOSE,
+        vec![var(self.outcome)],
+        &[call_runtime::completion_type()],
+        line,
+    )?;
+    Ok(vec![
+        assign(self.discard, close, line),
+        assign(self.outcome, expr, line),
+    ])
+}
+
+fn propagate(&mut self, completion: LocalSlot, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+    let mut out = self.close_expression_owned(completion, line)?;
+    out.extend(self.replace_outcome(var(completion), line)?);
+    out.push(assign(self.exited, int(1), line));
+    if let Some(frame) = self.loops.last() {
+        out.push(assign(frame.break_flag, int(1), line));
+    }
+    out.push(CoreStmt::Break { line });
+    Ok(out)
+}
+
+fn finish_guest(
+    &mut self,
+    completion: LocalSlot,
+    dest: Option<&Place>,
+    line: u32,
+) -> Result<Vec<CoreStmt>, ParseError> {
+    let ok = self.host_call(
+        call_runtime::IS_OK,
+        vec![var(completion)],
+        &[call_runtime::completion_type()],
+        line,
+    )?;
+    let else_branch = self.propagate(completion, line)?;
+    let mut then_branch = Vec::new();
+    if let Some(dest) = dest {
+        let first = self.host_call(
+            call_runtime::FIRST,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        then_branch.extend(self.install(dest, first, line)?);
+    }
+    let close = self.host_call(
+        call_runtime::COMPLETION_CLOSE,
+        vec![var(completion)],
+        &[call_runtime::completion_type()],
+        line,
+    )?;
+    then_branch.push(assign(self.discard, close, line));
+    Ok(vec![CoreStmt::IfElse {
+        condition: ok,
+        then_branch,
+        else_branch,
+        line,
+    }])
+}
+
+fn cells_for(&self, span: Span) -> Vec<usize> {
+    self.cell_map
+        .iter()
+        .find(|(key, _)| *key == span)
+        .map(|(_, cells)| cells.clone())
+        .unwrap_or_default()
+    }
+
+    fn binding_owned_by(&self, binding: usize, span: Span) -> bool {
+        let Some(binding_span) = self.resolution.bindings.get(binding).map(|item| item.span) else {
+            return false;
+        };
+        innermost_span(&self.cell_map, binding_span) == Some(span)
+    }
+}
+
+fn span_cell_plan(resolution: &Resolution, chunk: &Chunk) -> Vec<(Span, Vec<usize>)> {
+    let mut spans = vec![chunk.span];
+    collect_func_spans_block(&chunk.body, &mut spans);
+    let mut cells: Vec<(Span, Vec<usize>)> = spans.into_iter().map(|span| (span, Vec::new())).collect();
+    for use_ in &resolution.uses {
+        let Some(binding) = use_.binding else {
+            continue;
+        };
+        let Some(binding_span) = resolution.bindings.get(binding).map(|item| item.span) else {
+            continue;
+        };
+        let Some(owner) = innermost_span(&cells, binding_span) else {
+            continue;
+        };
+        let Some(user) = innermost_span(&cells, use_.span) else {
+            continue;
+        };
+        if owner == user {
+            continue;
+        }
+        for (span, needed) in &mut cells {
+            if span_contains(*span, use_.span) && span_contains(owner, *span) && !needed.contains(&binding)
+            {
+                needed.push(binding);
+            }
+        }
+    }
+    for (_, needed) in &mut cells {
+        needed.sort_unstable();
+    }
+    cells
+}
+
+fn innermost_span(cells: &[(Span, Vec<usize>)], point: Span) -> Option<Span> {
+    cells
+        .iter()
+        .map(|(span, _)| *span)
+        .filter(|span| span_contains(*span, point))
+        .min_by_key(|span| span.end.saturating_sub(span.start))
+}
+
+fn span_contains(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn collect_func_spans_block(block: &Block, spans: &mut Vec<Span>) {
+    for stmt in &block.stmts {
+        collect_func_spans_stmt(stmt, spans);
+    }
+}
+
+fn collect_func_spans_stmt(stmt: &Stmt, spans: &mut Vec<Span>) {
+    match stmt {
+        Stmt::Do { body, .. } => collect_func_spans_block(body, spans),
+        Stmt::While { cond, body, .. } => {
+            collect_func_spans_expr(cond, spans);
+            collect_func_spans_block(body, spans);
+        }
+        Stmt::Repeat { body, until, .. } => {
+            collect_func_spans_block(body, spans);
+            collect_func_spans_expr(until, spans);
+        }
+        Stmt::If { arms, else_body, .. } => {
+            for arm in arms {
+                collect_func_spans_expr(&arm.cond, spans);
+                collect_func_spans_block(&arm.body, spans);
+            }
+            if let Some(body) = else_body {
+                collect_func_spans_block(body, spans);
+            }
+        }
+        Stmt::NumericFor { start, limit, step, body, .. } => {
+            collect_func_spans_expr(start, spans);
+            collect_func_spans_expr(limit, spans);
+            if let Some(step) = step {
+                collect_func_spans_expr(step, spans);
+            }
+            collect_func_spans_block(body, spans);
+        }
+        Stmt::GenericFor { iters, body, .. } => {
+            for expr in &iters.exprs {
+                collect_func_spans_expr(expr, spans);
+            }
+            collect_func_spans_block(body, spans);
+        }
+        Stmt::Local { values, .. } | Stmt::Assign { values, .. } | Stmt::Return { values, .. } => {
+            for expr in &values.exprs {
+                collect_func_spans_expr(expr, spans);
+            }
+        }
+        Stmt::LocalFunction { func, .. } | Stmt::Function { body: func, .. } => {
+            spans.push(func.span);
+            collect_func_spans_block(&func.body, spans);
+        }
+        Stmt::CompoundAssign { value, .. } => collect_func_spans_expr(value, spans),
+        Stmt::Call { call, .. } => collect_func_spans_expr(call, spans),
+        Stmt::Empty { .. } | Stmt::Label { .. } | Stmt::Goto { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+    }
+}
+
+fn collect_func_spans_expr(expr: &Expr, spans: &mut Vec<Span>) {
+    match expr {
+        Expr::Paren { inner, .. } | Expr::Unary { expr: inner, .. } => collect_func_spans_expr(inner, spans),
+        Expr::Binary { left, right, .. } => {
+            collect_func_spans_expr(left, spans);
+            collect_func_spans_expr(right, spans);
+        }
+        Expr::BinaryChain { base, steps, .. } => {
+            collect_func_spans_expr(base, spans);
+            for step in steps {
+                collect_func_spans_expr(&step.expr, spans);
+            }
+        }
+        Expr::Ternary { cond, then_expr, else_expr, .. } => {
+            collect_func_spans_expr(cond, spans);
+            collect_func_spans_expr(then_expr, spans);
+            collect_func_spans_expr(else_expr, spans);
+        }
+        Expr::SuffixChain { base, steps, .. } => {
+            collect_func_spans_expr(base, spans);
+            for step in steps {
+                if let ast::Suffix::Index { key, .. } = step {
+                    collect_func_spans_expr(key, spans);
+                }
+                if let ast::Suffix::Call { args, .. } | ast::Suffix::Method { args, .. } = step {
+                    if let ast::Args::List(list) = args {
+                        for expr in &list.exprs {
+                            collect_func_spans_expr(expr, spans);
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Function { body, .. } => {
+            spans.push(body.span);
+            collect_func_spans_block(&body.body, spans);
+        }
+        Expr::Table { fields, .. } => {
+            for field in fields {
+                match field {
+                    ast::Field::Item { value, .. } => collect_func_spans_expr(value, spans),
+                    ast::Field::Name { value, .. } => collect_func_spans_expr(value, spans),
+                    ast::Field::Index { key, value, .. } => {
+                        collect_func_spans_expr(key, spans);
+                        collect_func_spans_expr(value, spans);
+                    }
+                }
+            }
+        }
+        Expr::Nil { .. }
+        | Expr::Bool { .. }
+        | Expr::Number { .. }
+        | Expr::String { .. }
+        | Expr::Vararg { .. }
+        | Expr::Name { .. }
+        | Expr::ShortFunction { .. } => {}
+    }
 }
 
 enum Address {
     Name(Place),
+    Cell { env: LocalSlot, cell: u32 },
     Field {
         receiver: Place,
         key: Place,
         span: Span,
     },
+    Global { key: Place },
 }
 
 fn step_nav(step: &ast::Suffix) -> bool {
@@ -1594,11 +4278,18 @@ fn step_nav(step: &ast::Suffix) -> bool {
     }
 }
 
-fn is_collect_name(expr: &Expr) -> bool {
-    matches!(expr, Expr::Name { name, .. } if name.bytes.as_slice() == b"collectgarbage")
-}
-
 fn once(body: Vec<CoreStmt>, line: u32) -> CoreStmt {
+    if body.len() == 1
+        && matches!(
+            &body[0],
+            CoreStmt::While {
+                condition: CoreExpr::Bool(true),
+                ..
+            }
+        )
+    {
+        return body.into_iter().next().expect("checked len == 1");
+    }
     let mut once_body = body;
     once_body.push(CoreStmt::Break { line });
     CoreStmt::While {
@@ -1656,6 +4347,50 @@ fn or(left: CoreExpr, right: CoreExpr) -> CoreExpr {
 
 fn not(value: CoreExpr) -> CoreExpr {
     CoreExpr::Not(Box::new(value))
+}
+
+fn expr_uses_slot(expr: &CoreExpr, slot: LocalSlot) -> bool {
+    match expr {
+        CoreExpr::Var(other) => *other == slot,
+        CoreExpr::Null
+        | CoreExpr::Bool(_)
+        | CoreExpr::Int(_)
+        | CoreExpr::Float(_)
+        | CoreExpr::Bytes(_)
+        | CoreExpr::String(_) => false,
+        CoreExpr::FunctionRef(_, args) => !args.is_empty(),
+        CoreExpr::Call(_, _, args, _, _) => args.iter().any(|arg| expr_uses_slot(arg, slot)),
+        CoreExpr::LocalCall(callee, _, args, _) => {
+            *callee == slot || args.iter().any(|arg| expr_uses_slot(arg, slot))
+        }
+        CoreExpr::Eq(left, right) | CoreExpr::And(left, right) | CoreExpr::Or(left, right) => {
+            expr_uses_slot(left, slot) || expr_uses_slot(right, slot)
+        }
+        CoreExpr::Not(value) => expr_uses_slot(value, slot),
+        CoreExpr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            expr_uses_slot(condition, slot)
+                || expr_uses_slot(then_expr, slot)
+                || expr_uses_slot(else_expr, slot)
+        }
+        _ => true,
+    }
+}
+
+fn stmt_can_exit_without_break(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Do { .. }
+            | Stmt::While { .. }
+            | Stmt::Repeat { .. }
+            | Stmt::If { .. }
+            | Stmt::NumericFor { .. }
+            | Stmt::GenericFor { .. }
+            | Stmt::Goto { .. }
+    )
 }
 
 fn stmt_span(stmt: &Stmt) -> Span {

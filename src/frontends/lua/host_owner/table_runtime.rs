@@ -17,12 +17,22 @@ use super::value_carrier::{self, Payload};
 pub(crate) const NEW: &str = "lua_table::new";
 pub(crate) const GET: &str = "lua_table::get";
 pub(crate) const SET: &str = "lua_table::set";
+pub(crate) const SET_META: &str = "lua_table::setmeta";
+pub(crate) const GET_META: &str = "lua_table::getmeta";
 pub(crate) const COLLECT: &str = "lua_table::collect";
 
 const LEASE_BOUND: usize = 4096;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseKind {
+    Table,
+    Closure,
+    Upvalue,
+}
+
 #[derive(Clone, Copy)]
 struct Lease {
+    kind: LeaseKind,
     slot: u32,
     generation: u32,
     count: u32,
@@ -50,6 +60,12 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
                 vec![borrowed("table"), borrowed("key"), borrowed("value")],
                 HostTypeSchema::Null,
             ),
+            HostFunctionSchema::with_return(
+                SET_META,
+                vec![borrowed("table"), borrowed("meta")],
+                value.clone(),
+            ),
+            HostFunctionSchema::with_return(GET_META, vec![borrowed("value")], value.clone()),
             HostFunctionSchema::with_return(COLLECT, vec![borrowed("option")], value),
         ]
     })
@@ -64,6 +80,8 @@ pub(crate) fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Paylo
             set_field(call)?;
             Ok(Payload::Nil)
         }
+        SET_META => set_meta(call),
+        GET_META => get_meta(call),
         COLLECT => collect(call),
         _ => Err(fault(format!("unknown table host {name}"))),
     }
@@ -72,7 +90,43 @@ pub(crate) fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Paylo
 pub(crate) fn retain(vm: &mut Vm, table: TableRef) -> Result<(), VmError> {
     let mut host = vm.host_context();
     boot(&mut host)?;
-    retain_host(&mut host, table)
+    retain_host(&mut host, table, true)
+}
+
+pub(crate) fn retain_direct(vm: &mut Vm, table: TableRef) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    retain_host(&mut host, table, false)
+}
+
+pub(crate) fn retain_closure(vm: &mut Vm, closure: heap::ClosureRef) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    retain_object(&mut host, LeaseKind::Closure, closure.slot(), closure.generation(), |heap, anchor| {
+        heap.hold_closure(anchor, closure)
+    })
+}
+
+pub(crate) fn release_closure(vm: &mut Vm, closure: heap::ClosureRef) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    release_object(&mut host, LeaseKind::Closure, closure.slot(), closure.generation(), |heap, anchor| {
+        heap.release_hold_closure(anchor, closure)
+    })
+}
+
+pub(crate) fn retain_upvalue(vm: &mut Vm, cell: heap::UpvalueRef) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    retain_object(&mut host, LeaseKind::Upvalue, cell.slot(), cell.generation(), |heap, anchor| {
+        heap.hold_upvalue(anchor, cell)
+    })
+}
+
+pub(crate) fn release_upvalue(vm: &mut Vm, cell: heap::UpvalueRef) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    release_object(&mut host, LeaseKind::Upvalue, cell.slot(), cell.generation(), |heap, anchor| {
+        heap.release_hold_upvalue(anchor, cell)
+    })
 }
 
 pub(crate) fn release(vm: &mut Vm, table: TableRef) -> Result<(), VmError> {
@@ -106,26 +160,33 @@ fn boot(host: &mut HostContext) -> Result<(), VmError> {
     super::runtime_collection(host).map(|_| ())
 }
 
-fn new_table(vm: &mut Vm) -> Result<Payload, VmError> {
-    let mut host = vm.host_context();
-    let enabled = collection_enabled(&mut host)?;
-    ensure_anchor(&mut host)?;
-    if enabled && under_pressure(&mut host)? {
-        relieve_pressure(&mut host)?;
+pub(crate) fn alloc_with_gc_retry<T>(
+    host: &mut HostContext,
+    mut alloc: impl FnMut(&mut HostContext) -> Result<T, VmError>,
+) -> Result<T, VmError> {
+    let enabled = collection_enabled(host)?;
+    ensure_anchor(host)?;
+    if enabled && under_pressure(host)? {
+        relieve_pressure(host)?;
     }
-    match publish_retained(&mut host) {
-        Ok(payload) => Ok(payload),
+    match alloc(host) {
+        Ok(value) => Ok(value),
         Err(error) if enabled && is_capacity(&error) => {
-            collect_for_retry(&mut host)?;
-            publish_retained(&mut host)
+            collect_for_retry(host)?;
+            alloc(host)
         }
         Err(error) => Err(error),
     }
 }
 
+fn new_table(vm: &mut Vm) -> Result<Payload, VmError> {
+    let mut host = vm.host_context();
+    alloc_with_gc_retry(&mut host, publish_retained)
+}
+
 fn publish_retained(host: &mut HostContext) -> Result<Payload, VmError> {
     let (table, token) = heap::publish_table(host).map_err(fault)?;
-    if let Err(error) = retain_host(host, table) {
+    if let Err(error) = retain_host(host, table, true) {
         clear_pending(host);
         let _ = heap::abandon_published_table(host, table, token);
         return Err(error);
@@ -151,9 +212,53 @@ fn get_field(call: &mut OwnedHostCall<'_>) -> Result<Payload, VmError> {
         StoredField::Table(table) => {
             let raw = heap::with_heap(&mut host, |heap| heap.bound_token(table)).map_err(fault)?;
             let token = i64::try_from(raw).map_err(|_| fault("table token does not fit a product value"))?;
-            retain_host(&mut host, table)?;
+            retain_host(&mut host, table, true)?;
             Ok(Payload::Table { table, token })
         }
+        StoredField::Closure(closure) => {
+            retain_object(
+                &mut host,
+                LeaseKind::Closure,
+                closure.slot(),
+                closure.generation(),
+                |heap, anchor| heap.hold_closure(anchor, closure),
+            )?;
+            Ok(Payload::Closure { closure })
+        }
+    }
+}
+
+fn table_payload(host: &mut HostContext, table: TableRef, note: bool) -> Result<Payload, VmError> {
+    let raw = heap::with_heap(host, |heap| heap.bound_token(table)).map_err(fault)?;
+    let token = i64::try_from(raw).map_err(|_| fault("table token does not fit a product value"))?;
+    retain_host(host, table, note)?;
+    Ok(Payload::Table { table, token })
+}
+
+fn set_meta(call: &mut OwnedHostCall<'_>) -> Result<Payload, VmError> {
+    let owner = table_arg(call, 0)?;
+    let meta = value_carrier::borrow_payload(call, 1).map_err(fault)?;
+    let mut host = call.vm().host_context();
+    boot(&mut host)?;
+    match &meta {
+        Payload::Nil => {
+            heap::with_heap(&mut host, |heap| heap.set_metatable(owner, None)).map_err(fault)?;
+        }
+        Payload::Table { table, .. } => {
+            heap::with_heap(&mut host, |heap| heap.set_metatable(owner, Some(*table))).map_err(fault)?;
+        }
+        _ => return Err(guest("setmetatable meta is not a table")),
+    }
+    table_payload(&mut host, owner, true)
+}
+
+fn get_meta(call: &mut OwnedHostCall<'_>) -> Result<Payload, VmError> {
+    let owner = table_arg(call, 0)?;
+    let mut host = call.vm().host_context();
+    boot(&mut host)?;
+    match heap::with_heap(&mut host, |heap| heap.metatable(owner)).map_err(fault)? {
+        None => Ok(Payload::Nil),
+        Some(table) => table_payload(&mut host, table, true),
     }
 }
 
@@ -171,6 +276,10 @@ fn set_field(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
         }
         Payload::Table { table, .. } => {
             heap::with_heap(&mut host, |heap| heap.write_guest_table(receiver, &key, table))
+                .map_err(fault)?;
+        }
+        Payload::Closure { closure } => {
+            heap::with_heap(&mut host, |heap| heap.write_guest_closure(receiver, &key, closure))
                 .map_err(fault)?;
         }
         other => {
@@ -242,7 +351,7 @@ fn ensure_anchor(host: &mut HostContext) -> Result<TableRef, VmError> {
     Ok(anchor)
 }
 
-fn retain_host(host: &mut HostContext, table: TableRef) -> Result<(), VmError> {
+fn retain_host(host: &mut HostContext, table: TableRef, note: bool) -> Result<(), VmError> {
     let anchor = ensure_anchor(host)?;
     let count = lease_count(host, table);
     if count == 0 {
@@ -273,18 +382,108 @@ fn retain_host(host: &mut HostContext, table: TableRef) -> Result<(), VmError> {
     if let Some(lease) = ledger
         .leases
         .iter_mut()
-        .find(|lease| lease.slot == table.slot() && lease.generation == table.generation())
+        .find(|lease| {
+            lease.kind == LeaseKind::Table
+                && lease.slot == table.slot()
+                && lease.generation == table.generation()
+        })
     {
         lease.count = lease.count.saturating_add(1);
     } else {
         ledger.leases.push(Lease {
+            kind: LeaseKind::Table,
             slot: table.slot(),
             generation: table.generation(),
             count: 1,
         });
     }
-    note_alias(host, table);
+    if note {
+        note_alias(host, table);
+    }
     Ok(())
+}
+
+fn retain_object(
+    host: &mut HostContext,
+    kind: LeaseKind,
+    slot: u32,
+    generation: u32,
+    write: impl FnOnce(&mut heap::LuaHeap, TableRef) -> Result<(), heap::HeapError>,
+) -> Result<(), VmError> {
+    let anchor = ensure_anchor(host)?;
+    let count = object_count(host, kind, slot, generation);
+    if count == 0 {
+        let occupied = host
+            .scope_state::<TableLedger>()
+            .map(|ledger| ledger.leases.len())
+            .unwrap_or(0);
+        if occupied >= LEASE_BOUND {
+            return Err(fault("root lease bound exceeded"));
+        }
+        heap::with_heap(host, |heap| write(heap, anchor)).map_err(fault)?;
+    }
+    let ledger = host
+        .scope_state_or_insert_with(TableLedger::default)
+        .map_err(|error| fault(error.to_string()))?;
+    if let Some(lease) = ledger.leases.iter_mut().find(|lease| {
+        lease.kind == kind && lease.slot == slot && lease.generation == generation
+    }) {
+        lease.count = lease.count.saturating_add(1);
+    } else {
+        ledger.leases.push(Lease {
+            kind,
+            slot,
+            generation,
+            count: 1,
+        });
+    }
+    Ok(())
+}
+
+fn release_object(
+    host: &mut HostContext,
+    kind: LeaseKind,
+    slot: u32,
+    generation: u32,
+    clear: impl FnOnce(&mut heap::LuaHeap, TableRef) -> Result<(), heap::HeapError>,
+) -> Result<(), VmError> {
+    let count = object_count(host, kind, slot, generation);
+    if count == 0 {
+        return Ok(());
+    }
+    if count == 1 {
+        let anchor = host
+            .scope_state::<TableLedger>()
+            .and_then(|ledger| ledger.anchor)
+            .ok_or_else(|| fault("root anchor is missing"))?;
+        heap::with_heap(host, |heap| clear(heap, anchor)).map_err(fault)?;
+    }
+    if let Some(ledger) = host.scope_state_mut::<TableLedger>() {
+        if count == 1 {
+            ledger.leases.retain(|lease| {
+                lease.kind != kind || lease.slot != slot || lease.generation != generation
+            });
+        } else if let Some(lease) = ledger.leases.iter_mut().find(|lease| {
+            lease.kind == kind && lease.slot == slot && lease.generation == generation
+        }) {
+            lease.count -= 1;
+        }
+    }
+    Ok(())
+}
+
+fn object_count(host: &HostContext, kind: LeaseKind, slot: u32, generation: u32) -> u32 {
+    host.scope_state::<TableLedger>()
+        .and_then(|ledger| {
+            ledger
+                .leases
+                .iter()
+                .find(|lease| {
+                    lease.kind == kind && lease.slot == slot && lease.generation == generation
+                })
+                .map(|lease| lease.count)
+        })
+        .unwrap_or(0)
 }
 
 fn release_host(host: &mut HostContext, table: TableRef) -> Result<(), VmError> {
@@ -307,16 +506,38 @@ fn release_host(host: &mut HostContext, table: TableRef) -> Result<(), VmError> 
         if count == 1 {
             ledger
                 .leases
-                .retain(|lease| lease.slot != table.slot() || lease.generation != table.generation());
+                .retain(|lease| {
+                    lease.kind != LeaseKind::Table
+                        || lease.slot != table.slot()
+                        || lease.generation != table.generation()
+                });
         } else if let Some(lease) = ledger
             .leases
             .iter_mut()
-            .find(|lease| lease.slot == table.slot() && lease.generation == table.generation())
+            .find(|lease| {
+            lease.kind == LeaseKind::Table
+                && lease.slot == table.slot()
+                && lease.generation == table.generation()
+        })
         {
             lease.count -= 1;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn lease_total(vm: &mut Vm) -> u32 {
+    vm.host_context()
+        .scope_state::<TableLedger>()
+        .map(|ledger| ledger.leases.iter().map(|lease| lease.count).sum())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn table_lease_count(vm: &mut Vm, table: TableRef) -> u32 {
+    let mut host = vm.host_context();
+    lease_count(&mut host, table)
 }
 
 fn lease_count(host: &mut HostContext, table: TableRef) -> u32 {
@@ -325,7 +546,11 @@ fn lease_count(host: &mut HostContext, table: TableRef) -> u32 {
             ledger
                 .leases
                 .iter()
-                .find(|lease| lease.slot == table.slot() && lease.generation == table.generation())
+                .find(|lease| {
+            lease.kind == LeaseKind::Table
+                && lease.slot == table.slot()
+                && lease.generation == table.generation()
+        })
                 .map(|lease| lease.count)
         })
         .unwrap_or(0)
@@ -351,6 +576,7 @@ fn guest_key(payload: &Payload) -> Result<GuestKey, VmError> {
         }
         Payload::Bytes(bytes) => Ok(GuestKey::Bytes(bytes.clone())),
         Payload::Table { table, .. } => Ok(GuestKey::Object(*table)),
+        Payload::Closure { closure } => Ok(GuestKey::Closure(*closure)),
     }
 }
 
@@ -371,7 +597,9 @@ fn stored_scalar(payload: &Payload) -> Result<Value, VmError> {
         Payload::Bool(value) => Ok(Value::Bool(*value)),
         Payload::Number(bits) => Ok(Value::Float(f64::from_bits(*bits))),
         Payload::Bytes(bytes) => Ok(Value::bytes(bytes.clone())),
-        Payload::Nil | Payload::Table { .. } => Err(fault("internal scalar store saw a non-scalar")),
+        Payload::Nil | Payload::Table { .. } | Payload::Closure { .. } => {
+            Err(fault("internal scalar store saw a non-scalar"))
+        }
     }
 }
 
@@ -521,6 +749,194 @@ pub(crate) fn undo_pending(vm: &mut Vm) {
             let _ = heap::abandon_published_table(&mut vm.host_context(), table, token);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn has_pending_issue(vm: &mut Vm) -> bool {
+    vm.host_context()
+        .scope_state::<PendingIssue>()
+        .is_some_and(|pending| pending.hold.is_some())
+}
+
+pub(crate) enum SemanticAccess {
+    Value(Payload),
+    Guest(&'static str),
+}
+
+pub(crate) fn semantic_set_meta(
+    vm: &mut Vm,
+    owner: &Payload,
+    meta: &Payload,
+    has_meta_arg: bool,
+) -> Result<SemanticAccess, VmError> {
+    let Payload::Table { table: owner, .. } = owner else {
+        return Ok(SemanticAccess::Guest("bad argument #1 to 'setmetatable' (table expected)"));
+    };
+    if !has_meta_arg {
+        return Ok(SemanticAccess::Guest("bad argument #2 to 'setmetatable' (nil or table expected)"));
+    }
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    match meta {
+        Payload::Nil => {
+            heap::with_heap(&mut host, |heap| heap.set_metatable(*owner, None)).map_err(fault)?;
+        }
+        Payload::Table { table, .. } => {
+            heap::with_heap(&mut host, |heap| heap.set_metatable(*owner, Some(*table)))
+                .map_err(fault)?;
+        }
+        _ => {
+            return Ok(SemanticAccess::Guest("bad argument #2 to 'setmetatable' (nil or table expected)"));
+        }
+    }
+    Ok(SemanticAccess::Value(table_payload(&mut host, *owner, false)?))
+}
+
+pub(crate) fn semantic_get_meta(
+    vm: &mut Vm,
+    value: &Payload,
+) -> Result<SemanticAccess, VmError> {
+    let Payload::Table { table: owner, .. } = value else {
+        return Ok(SemanticAccess::Value(Payload::Nil));
+    };
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    match heap::with_heap(&mut host, |heap| heap.metatable(*owner)).map_err(fault)? {
+        None => Ok(SemanticAccess::Value(Payload::Nil)),
+        Some(table) => Ok(SemanticAccess::Value(table_payload(&mut host, table, false)?)),
+    }
+}
+
+pub(crate) fn semantic_collect(
+    vm: &mut Vm,
+    option: &Payload,
+) -> Result<SemanticAccess, VmError> {
+    match option {
+        Payload::Nil => Ok(SemanticAccess::Value(collect_now(vm)?)),
+        Payload::Bytes(bytes) => match bytes.as_slice() {
+            b"collect" => Ok(SemanticAccess::Value(collect_now(vm)?)),
+            b"count" => Ok(SemanticAccess::Value(count_now(vm)?)),
+            _ => Ok(SemanticAccess::Guest("attempt to call collectgarbage with an unsupported option")),
+        },
+        _ => Ok(SemanticAccess::Guest("attempt to call collectgarbage with a non-string option")),
+    }
+}
+
+pub(crate) fn semantic_get(
+    vm: &mut Vm,
+    receiver: &Payload,
+    key: &Payload,
+) -> Result<SemanticAccess, VmError> {
+    let Payload::Table { table, .. } = receiver else {
+        return Ok(SemanticAccess::Guest("attempt to index a non-table value"));
+    };
+    if matches!(key, Payload::Nil) {
+        return Ok(SemanticAccess::Guest("table index is nil"));
+    }
+    if matches!(key, Payload::Number(bits) if f64::from_bits(*bits).is_nan()) {
+        return Ok(SemanticAccess::Guest("table index is NaN"));
+    }
+    read_table(vm, *table, key)
+}
+
+pub(crate) fn semantic_set(
+    vm: &mut Vm,
+    receiver: &Payload,
+    key: &Payload,
+    value: &Payload,
+) -> Result<SemanticAccess, VmError> {
+    let Payload::Table { table, .. } = receiver else {
+        return Ok(SemanticAccess::Guest("attempt to index a non-table value"));
+    };
+    if matches!(key, Payload::Nil) {
+        return Ok(SemanticAccess::Guest("table index is nil"));
+    }
+    if matches!(key, Payload::Number(bits) if f64::from_bits(*bits).is_nan()) {
+        return Ok(SemanticAccess::Guest("table index is NaN"));
+    }
+    write_table(vm, *table, key, value)?;
+    Ok(SemanticAccess::Value(Payload::Nil))
+}
+
+pub(crate) fn spill_list(
+    vm: &mut Vm,
+    receiver: &Payload,
+    values: &[Payload],
+    start: i64,
+) -> Result<SemanticAccess, VmError> {
+    let Payload::Table { table, .. } = receiver else {
+        return Ok(SemanticAccess::Guest("attempt to index a non-table value"));
+    };
+    let mut index = start;
+    for value in values {
+        if index > 1_000_000 {
+            return Err(fault("table constructor expansion exceeded the bounded list"));
+        }
+        if !matches!(value, Payload::Nil) {
+            let key = Payload::Number((index as f64).to_bits());
+            write_table(vm, *table, &key, value)?;
+        }
+        index += 1;
+    }
+    Ok(SemanticAccess::Value(Payload::Number((index as f64).to_bits())))
+}
+
+fn read_table(vm: &mut Vm, table: TableRef, key_payload: &Payload) -> Result<SemanticAccess, VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    heap::with_heap(&mut host, |heap| heap.require_live(table)).map_err(fault)?;
+    if invalid_read_key(key_payload) {
+        return Ok(SemanticAccess::Value(Payload::Nil));
+    }
+    let key = guest_key(key_payload)?;
+    let stored = heap::with_heap(&mut host, |heap| heap.read_guest(table, &key)).map_err(fault)?;
+    let payload = match stored {
+        StoredField::Absent => Payload::Nil,
+        StoredField::Scalar(value) => scalar_payload(value)?,
+        StoredField::Table(found) => table_payload(&mut host, found, false)?,
+        StoredField::Closure(closure) => {
+            retain_object(
+                &mut host,
+                LeaseKind::Closure,
+                closure.slot(),
+                closure.generation(),
+                |heap, anchor| heap.hold_closure(anchor, closure),
+            )?;
+            Payload::Closure { closure }
+        }
+    };
+    Ok(SemanticAccess::Value(payload))
+}
+
+fn write_table(
+    vm: &mut Vm,
+    table: TableRef,
+    key_payload: &Payload,
+    value_payload: &Payload,
+) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    heap::with_heap(&mut host, |heap| heap.require_live(table)).map_err(fault)?;
+    let key = guest_key(key_payload)?;
+    match value_payload {
+        Payload::Nil => {
+            heap::with_heap(&mut host, |heap| heap.clear_guest(table, &key)).map_err(fault)?;
+        }
+        Payload::Table { table: stored, .. } => {
+            heap::with_heap(&mut host, |heap| heap.write_guest_table(table, &key, *stored))
+                .map_err(fault)?;
+        }
+        Payload::Closure { closure } => {
+            heap::with_heap(&mut host, |heap| heap.write_guest_closure(table, &key, *closure))
+                .map_err(fault)?;
+        }
+        other => {
+            let scalar = stored_scalar(other)?;
+            heap::with_heap(&mut host, |heap| heap.write_guest_scalar(table, &key, scalar))
+                .map_err(fault)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -781,7 +1197,11 @@ mod tests {
                 ledger
                     .leases
                     .iter()
-                    .find(|lease| lease.slot == table.slot() && lease.generation == table.generation())
+                    .find(|lease| {
+            lease.kind == LeaseKind::Table
+                && lease.slot == table.slot()
+                && lease.generation == table.generation()
+        })
                     .map(|lease| lease.count)
             })
             .unwrap_or(0)

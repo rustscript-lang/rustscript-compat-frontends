@@ -56,6 +56,9 @@ pub(crate) enum Payload {
         table: super::super::heap::TableRef,
         token: i64,
     },
+    Closure {
+        closure: super::super::heap::ClosureRef,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -266,8 +269,16 @@ fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Payload, String>
         let value = borrow_payload(call, 0)?;
         return match name {
             CLONE => {
-                if let Payload::Table { table, .. } = &value {
-                    super::table_runtime::retain(call.vm(), *table).map_err(|error| error.to_string())?;
+                match &value {
+                    Payload::Table { table, .. } => {
+                        super::table_runtime::retain(call.vm(), *table)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Payload::Closure { closure } => {
+                        super::table_runtime::retain_closure(call.vm(), *closure)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    _ => {}
                 }
                 Ok(value)
             }
@@ -397,7 +408,37 @@ fn compare(name: &str, left: &Payload, right: &Payload) -> Result<bool, String> 
         (Payload::Table { .. }, Payload::Table { .. }) => {
             Err("attempt to compare two table values".to_string())
         }
+        (Payload::Closure { .. }, Payload::Closure { .. }) => {
+            Err("attempt to compare two function values".to_string())
+        }
         _ => Err("attempt to compare incompatible values".to_string()),
+    }
+}
+
+pub(crate) fn eval_binary(name: &str, left: &Payload, right: &Payload) -> Result<Payload, String> {
+    binary(name, left, right)
+}
+
+pub(crate) fn eval_unary(name: &str, value: &Payload) -> Result<Payload, String> {
+    unary(name, value)
+}
+
+pub(crate) fn eval_compare(name: &str, left: &Payload, right: &Payload) -> Result<bool, String> {
+    compare(name, left, right)
+}
+
+pub(crate) fn is_guest_message(message: &str) -> bool {
+    message.starts_with("attempt to ")
+}
+
+pub(crate) fn type_label(payload: &Payload) -> &'static str {
+    match payload {
+        Payload::Nil => "nil",
+        Payload::Bool(_) => "boolean",
+        Payload::Number(_) => "number",
+        Payload::Bytes(_) => "string",
+        Payload::Table { .. } => "table",
+        Payload::Closure { .. } => "function",
     }
 }
 
@@ -410,6 +451,7 @@ fn eq_payload(left: &Payload, right: &Payload) -> bool {
         }
         (Payload::Bytes(left), Payload::Bytes(right)) => left == right,
         (Payload::Table { table: left, .. }, Payload::Table { table: right, .. }) => left == right,
+        (Payload::Closure { closure: left }, Payload::Closure { closure: right }) => left == right,
         _ => false,
     }
 }
@@ -553,6 +595,9 @@ pub(crate) fn project_payload(payload: &Payload) -> Value {
         Payload::Number(bits) => Value::Float(f64::from_bits(*bits)),
         Payload::Bytes(bytes) => Value::bytes(bytes.clone()),
         Payload::Table { token, .. } => Value::Int(*token),
+        // A function has no public product shape. Callers that need the value
+        // read the shell; projecting it as a number would invent a result.
+        Payload::Closure { .. } => Value::Null,
     }
 }
 
@@ -635,17 +680,25 @@ fn take_raw(call: &mut OwnedHostCall<'_>, raw: i64) -> Result<(), VmError> {
     Ok(())
 }
 
+enum ObjectHold {
+    Table(super::super::heap::TableRef),
+    Closure(super::super::heap::ClosureRef),
+}
+
 fn release_table_lease(vm: &mut Vm, handle: ResourceHandle) -> Result<(), VmError> {
-    let table = vm
+    let hold = vm
         .host_context()
         .borrow_resource_with_key::<LuaValueCarrier>(handle, &LuaValueCarrier::key())
         .ok()
         .and_then(|borrowed| match borrowed.get().payload {
-            Payload::Table { table, .. } => Some(table),
+            Payload::Table { table, .. } => Some(ObjectHold::Table(table)),
+            Payload::Closure { closure } => Some(ObjectHold::Closure(closure)),
             _ => None,
         });
-    if let Some(table) = table {
-        super::table_runtime::release(vm, table)?;
+    match hold {
+        Some(ObjectHold::Table(table)) => super::table_runtime::release(vm, table)?,
+        Some(ObjectHold::Closure(closure)) => super::table_runtime::release_closure(vm, closure)?,
+        None => {}
     }
     Ok(())
 }
@@ -675,5 +728,43 @@ pub(crate) fn fault_class(error: &VmError) -> &'static str {
         VmError::EpochDeadlineReached { .. } => "cancel",
         VmError::HostError(message) if message.starts_with("lua guest: ") => "guest",
         _ => "host",
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TableIdentity {
+    pub table: super::super::heap::TableRef,
+    pub token: i64,
+    pub generation: u32,
+}
+
+#[cfg(test)]
+pub(crate) fn table_identity(vm: &mut Vm, raw: i64) -> Option<TableIdentity> {
+    let handle = vm::ResourceHandle::from_raw(raw as u64).ok()?;
+    let host = vm.host_context();
+    let borrowed = host
+        .borrow_resource_with_key::<LuaValueCarrier>(handle, &LuaValueCarrier::key())
+        .ok()?;
+    match &borrowed.get().payload {
+        Payload::Table { table, token } => Some(TableIdentity {
+            table: *table,
+            token: *token,
+            generation: table.generation(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn closure_of(vm: &mut Vm, raw: i64) -> Option<super::super::heap::ClosureRef> {
+    let handle = vm::ResourceHandle::from_raw(raw as u64).ok()?;
+    let host = vm.host_context();
+    let borrowed = host
+        .borrow_resource_with_key::<LuaValueCarrier>(handle, &LuaValueCarrier::key())
+        .ok()?;
+    match &borrowed.get().payload {
+        Payload::Closure { closure } => Some(*closure),
+        _ => None,
     }
 }
