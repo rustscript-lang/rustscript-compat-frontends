@@ -1222,6 +1222,120 @@ pub(super) fn try_global_property_read(
     }
 }
 
+/// If `member` is a static read of an installed numeric global builtin
+/// (`parseInt`, `parseFloat`, `isNaN`, `isFinite`) on `globalThis` or
+/// script-level `this`, return the synthetic bare identifier so call lowering
+/// routes it through the exact bare-name `Ident` path (`receiver = undefined`).
+pub(super) fn try_global_numeric_callee(
+    lower: &Lowerer<'_>,
+    member: &ast::MemberExpr,
+) -> Option<ast::Ident> {
+    if !is_global_object_expr(lower, &member.obj) {
+        return None;
+    }
+    let key = static_member_key(member)?;
+    if matches!(resolve(lower, &key), NameHit::BuiltinNumeric(_)) {
+        Some(ast::Ident::new(
+            key.into(),
+            member.span,
+            swc_common::SyntaxContext::empty(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Record realm demand for non-optional-error builtins read statically through
+/// `globalThis.<name>` or top-level `this.<name>`. Optional error constructors
+/// and unrequested host intrinsics are intentionally excluded so an uninstalled
+/// builtin reads `undefined` unless the program otherwise requests it.
+fn note_global_property_read(lower: &Lowerer<'_>, member: &ast::MemberExpr) {
+    if !is_global_object_expr(lower, &member.obj) {
+        return;
+    }
+    let Some(key) = static_member_key(member) else {
+        return;
+    };
+    match resolve_from(lower, &key, lower.graph.script) {
+        NameHit::BuiltinNumeric(i) => {
+            lower.needs_ordinary_realm.set(true);
+            lower
+                .numeric_globals
+                .set(lower.numeric_globals.get() | (1 << i));
+        }
+        NameHit::BuiltinUri(i) => note_original(lower, i + 6),
+        NameHit::BuiltinNumberNamespace => {
+            lower.needs_ordinary_realm.set(true);
+            lower.number_namespace_used.set(true);
+        }
+        NameHit::BuiltinStringNamespace => {
+            lower.needs_ordinary_realm.set(true);
+            lower.string_namespace_used.set(true);
+        }
+        NameHit::BuiltinArrayBuffer => {
+            lower.needs_ordinary_realm.set(true);
+            lower.array_buffer_used.set(true);
+        }
+        NameHit::BuiltinTypedArray(element) => {
+            lower.needs_ordinary_realm.set(true);
+            lower
+                .typed_array_elements
+                .set(lower.typed_array_elements.get() | element.bit());
+        }
+        NameHit::BuiltinArrayNamespace => {
+            lower.needs_ordinary_realm.set(true);
+            lower.array_namespace_used.set(true);
+            lower.array_constructor_used.set(true);
+        }
+        NameHit::BuiltinBoolean => {
+            lower.needs_ordinary_realm.set(true);
+            lower.boolean_used.set(true);
+        }
+        NameHit::BuiltinRangeError => {
+            lower.needs_ordinary_realm.set(true);
+            lower.range_error_used.set(true);
+        }
+        NameHit::BuiltinMath => {
+            lower.needs_ordinary_realm.set(true);
+            lower.math_used.set(true);
+        }
+        NameHit::BuiltinJson => {
+            lower.needs_ordinary_realm.set(true);
+            lower.json_used.set(true);
+        }
+        NameHit::BuiltinPerformance => {
+            lower.needs_ordinary_realm.set(true);
+            lower.performance_used.set(true);
+        }
+        NameHit::BuiltinDate => {
+            lower.needs_ordinary_realm.set(true);
+        }
+        NameHit::BuiltinGc if super::global_binding::gc_requested(&lower.globals) => {
+            lower.needs_ordinary_realm.set(true);
+        }
+        NameHit::BuiltinPrint if super::global_binding::print_requested(&lower.globals) => {
+            lower.needs_ordinary_realm.set(true);
+        }
+        NameHit::BuiltinConsole if super::global_binding::console_requested(&lower.globals) => {
+            lower.needs_ordinary_realm.set(true);
+        }
+        NameHit::BuiltinObject | NameHit::BuiltinTypeError => {
+            lower.needs_ordinary_realm.set(true);
+        }
+        NameHit::BuiltinGlobalThis
+        | NameHit::BuiltinOptionalError(_)
+        | NameHit::BuiltinGc
+        | NameHit::BuiltinPrint
+        | NameHit::BuiltinConsole
+        | NameHit::Global(_)
+        | NameHit::Local(_)
+        | NameHit::Outer(_)
+        | NameHit::BuiltinUndefined
+        | NameHit::BuiltinNumber(_)
+        | NameHit::Missing => {}
+    }
+}
+
 pub(super) fn try_script_this(
     lower: &Lowerer<'_>,
     _span: swc_common::Span,
@@ -7597,6 +7711,7 @@ fn validate_expr(
                 return validate_arguments_read(lower, member, facts);
             }
             let base = validate_member_base(lower, member, facts)?;
+            note_global_property_read(lower, member);
             // A dense-Array element or `length` read stays inside the dense
             // slice. Every other name is an ordinary prototype-chain
             // Reference, so the realm helpers are required.
@@ -7729,6 +7844,7 @@ fn validate_expr(
                 }
                 ast::Expr::Member(member) => {
                     let base = validate_member_base(lower, member, facts)?;
+                    note_global_property_read(lower, member);
                     receiver_shape_stale = base.kind == Kind::Array;
                     if !named_primitive_read(lower, member, base.kind)? {
                         admit_object_receiver(lower, member.span, base.kind)?;

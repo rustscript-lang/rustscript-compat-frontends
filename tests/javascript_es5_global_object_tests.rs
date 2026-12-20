@@ -122,3 +122,90 @@ fn global_object_unmentioned_program_pays_nothing() {
     );
     assert_guest_bool("1===1", true);
 }
+
+#[test]
+fn global_object_standalone_optional_error_read_is_undefined() {
+    for name in [
+        "EvalError",
+        "ReferenceError",
+        "SyntaxError",
+        "URIError",
+        "InternalError",
+    ] {
+        assert_guest_bool(
+            &format!("typeof globalThis.{name}==='undefined' && globalThis.{name}===undefined"),
+            true,
+        );
+    }
+}
+
+#[test]
+fn global_object_installed_optional_error_and_type_error_identity() {
+    for name in [
+        "EvalError",
+        "ReferenceError",
+        "SyntaxError",
+        "URIError",
+        "InternalError",
+    ] {
+        assert_guest_bool(
+            &format!("typeof {name}==='function' && globalThis.{name}==={name}"),
+            true,
+        );
+    }
+    assert_guest_bool("globalThis.TypeError===TypeError", true);
+}
+
+#[test]
+fn global_object_callee_parse_int() {
+    assert_guest_bool("globalThis.parseInt('42') === 42", true);
+    assert_guest_bool("globalThis.parseInt('  7x', 10) === 7", true);
+    assert_guest_bool("globalThis.parseInt === parseInt", true);
+    assert_guest_bool("var f = globalThis.parseInt; f('42') === 42", true);
+    assert_guest_bool("typeof globalThis.parseInt === 'function'", true);
+}
+
+#[test]
+fn global_object_callee_parse_float() {
+    assert_guest_bool("globalThis.parseFloat('3.5x') === 3.5", true);
+    assert_guest_bool("globalThis.parseFloat === parseFloat", true);
+    assert_guest_bool("var f = globalThis.parseFloat; f('3.5x') === 3.5", true);
+    assert_guest_bool("typeof globalThis.parseFloat === 'function'", true);
+}
+
+#[test]
+fn global_object_callee_is_nan() {
+    assert_guest_bool(
+        "globalThis.isNaN(NaN) === true && globalThis.isNaN('x') === true && globalThis.isNaN(1) === false",
+        true,
+    );
+    assert_guest_bool("globalThis.isNaN === isNaN", true);
+    assert_guest_bool("var f = globalThis.isNaN; f(NaN) === true", true);
+    assert_guest_bool("typeof globalThis.isNaN === 'function'", true);
+}
+
+#[test]
+fn global_object_callee_is_finite() {
+    assert_guest_bool(
+        "globalThis.isFinite(42) === true && globalThis.isFinite(Infinity) === false",
+        true,
+    );
+    assert_guest_bool("globalThis.isFinite === isFinite", true);
+    assert_guest_bool("var f = globalThis.isFinite; f(42) === true", true);
+    assert_guest_bool("typeof globalThis.isFinite === 'function'", true);
+}
+
+#[test]
+fn global_object_callee_math_abs() {
+    assert_guest_bool("globalThis.Math.abs(-1) === 1", true);
+}
+
+#[test]
+fn global_object_callee_json_stringify() {
+    assert_guest_bool("globalThis.JSON.stringify({}) === '{}'", true);
+}
+
+#[test]
+fn global_object_callee_uri_function() {
+    assert_guest_bool("globalThis.encodeURIComponent('a b') === 'a%20b'", true);
+}
