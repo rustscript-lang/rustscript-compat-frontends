@@ -6350,6 +6350,22 @@ fn capability_expr(
     result.map(|_| ())
 }
 
+fn note_global_this_property_write_fact(
+    lower: &Lowerer<'_>,
+    member: &ast::MemberExpr,
+    receiver_kind: Kind,
+    facts: &mut ProfileFacts,
+) {
+    if let Some(target) = global_this_property_target(lower, member, receiver_kind) {
+        let binding = match target {
+            GlobalPropertyTarget::Definite(id) | GlobalPropertyTarget::Checked(id) => id,
+        };
+        if facts.contains_key(&binding) {
+            facts.insert(binding, ProfileFact::scalar(Kind::Dynamic));
+        }
+    }
+}
+
 fn validate_computed_key(
     lower: &Lowerer<'_>,
     key_expr: &ast::Expr,
@@ -6588,6 +6604,7 @@ fn validate_stmt(
                 } else {
                     admit_object_value(lower, assign.right.span(), rhs.kind)?;
                 }
+                note_global_this_property_write_fact(lower, member, base.kind, facts);
                 return Ok(StmtFlow::normal());
             }
             validate_expr(lower, &expr.expr, facts)?;
@@ -7705,15 +7722,7 @@ fn validate_expr(
                         retire_array_shapes(facts);
                     }
                     let rhs = validate_expr(lower, &assign.right, facts)?;
-                    if let Some(target) = global_this_property_target(lower, member, base.kind) {
-                        let binding = match target {
-                            GlobalPropertyTarget::Definite(id)
-                            | GlobalPropertyTarget::Checked(id) => id,
-                        };
-                        if facts.contains_key(&binding) {
-                            facts.insert(binding, ProfileFact::scalar(Kind::Dynamic));
-                        }
-                    }
+                    note_global_this_property_write_fact(lower, member, base.kind, facts);
                     return Ok(rhs);
                 }
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(binding)) => {

@@ -321,6 +321,10 @@ fn global_object_numeric_replacement_and_order() {
         "globalThis.parseInt = 7; var name = ''; try { globalThis.parseInt('3'); } catch (e) { name = e.name; } globalThis.parseInt === 7 && name === 'TypeError'",
         true,
     );
+}
+
+#[test]
+fn global_object_numeric_replacement_variants() {
     assert_guest_bool(
         "function setIt(fn) { g.parseInt = fn; } var g = globalThis; setIt(function(n) { return n + 1; }); globalThis.parseInt(41) === 42 && parseInt(41) === 42",
         true,
@@ -337,6 +341,23 @@ fn global_object_numeric_replacement_and_order() {
         "function replacement(n) { return n + 1; } if (true) { globalThis.parseInt = replacement; } globalThis.parseInt(41) === 42 && parseInt(41) === 42",
         true,
     );
+}
+
+#[test]
+fn global_object_numeric_replacement_admission_fast() {
+    for source in [
+        "function replacement(n) { return n + 1; } globalThis.parseInt = replacement;",
+        "function replacement(n) { return n + 1; } globalThis.parseInt = replacement; globalThis.parseInt(41);",
+        "function replacement(n) { return n + 1; } globalThis.parseInt = replacement; globalThis.parseInt(41) === 42 && parseInt(41) === 42",
+        "function replacement(n) { return n + 1; } delete globalThis.parseInt; globalThis.parseInt = replacement; globalThis.parseInt(41) === 42 && parseInt('41') === 41",
+        "function replacement(n) { return n + 1; } globalThis.parseInt = replacement; delete globalThis.parseInt; typeof globalThis.parseInt === 'undefined' && typeof parseInt === 'function' && parseInt(41) === 42",
+        "function setIt(fn) { g.parseInt = fn; } var g = globalThis; setIt(function(n) { return n + 1; }); globalThis.parseInt(41) === 42 && parseInt(41) === 42",
+        "function replacement(n) { return n + 1; } globalThis['parseFloat'] = replacement; globalThis.parseFloat(41) === 42 && parseFloat(41) === 42",
+        "function replacement(n) { return n + 1; } if (false) { globalThis.parseInt = replacement; } globalThis.parseInt('41') === 41 && parseInt('41') === 41",
+        "function replacement(n) { return n + 1; } if (true) { globalThis.parseInt = replacement; } globalThis.parseInt(41) === 42 && parseInt(41) === 42",
+    ] {
+        parse(source).unwrap_or_else(|error| panic!("must admit and lower: {source}\n{error:?}"));
+    }
 }
 
 #[test]
@@ -385,5 +406,29 @@ fn global_object_numeric_demand_preserved() {
             .iter()
             .any(|f| f.name == "__compat_es5_intrinsic_bootstrap"),
         "delete globalThis.parseInt must install the ordinary realm"
+    );
+    let reassigned_alias = parse(
+        "function drop(){ delete g.parseInt; } var g = globalThis; g = {}; drop();",
+    )
+    .expect("reassigned alias compiles");
+    assert!(
+        !reassigned_alias.functions.iter().any(|f| matches!(
+            f.name.as_str(),
+            "__compat_es5_global_env_get"
+                | "__compat_es5_global_env_set"
+                | "__compat_es5_numeric_call"
+        )),
+        "reassigned globalThis alias must not trigger shared global env or numeric builtin demand"
+    );
+    let active_alias = parse(
+        "function drop(){ delete g.parseInt; } var g = globalThis; drop(); g = {};",
+    )
+    .expect("active alias compiles");
+    assert!(
+        active_alias
+            .functions
+            .iter()
+            .any(|f| f.name == "__compat_es5_global_env_get"),
+        "active globalThis alias delete inside called function must install shared global env"
     );
 }
