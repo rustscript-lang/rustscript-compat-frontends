@@ -52,6 +52,10 @@ pub(crate) enum Payload {
     Bool(bool),
     Number(u64),
     Bytes(Vec<u8>),
+    Table {
+        table: super::super::heap::TableRef,
+        token: i64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -222,15 +226,8 @@ struct Adapter {
 impl HostOwnedFunction for Adapter {
     fn call(&mut self, call: &mut OwnedHostCall<'_>) -> Result<CallOutcome, VmError> {
         let payload = dispatch(self.name.as_str(), call).map_err(carrier_fault)?;
-        let created = call
-            .vm()
-            .host_context()
-            .push_resource(LuaValueCarrier { payload })
-            .map_err(|error| carrier_fault(error.to_string()))?;
-        let handle = created.handle();
-        let raw = handle.raw();
-        note_issued(call, handle)?;
-        Ok(CallOutcome::Return(CallReturn::one(Value::Int(raw as i64))))
+        let raw = issue_owned(call, payload)?;
+        Ok(CallOutcome::Return(CallReturn::one(Value::Int(raw))))
     }
 }
 
@@ -268,8 +265,20 @@ fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Payload, String>
     {
         let value = borrow_payload(call, 0)?;
         return match name {
-            CLONE => Ok(value),
+            CLONE => {
+                if let Payload::Table { table, .. } = &value {
+                    super::table_runtime::retain(call.vm(), *table).map_err(|error| error.to_string())?;
+                }
+                Ok(value)
+            }
             NOT => Ok(Payload::Bool(!truthy_payload(&value))),
+            LEN => {
+                if let Payload::Table { table, .. } = &value {
+                    return super::table_runtime::length(call.vm(), *table)
+                        .map_err(|error| error.to_string());
+                }
+                unary(name, &value)
+            }
             COERCE => {
                 let negated = unary(UNM, &value)?;
                 unary(UNM, &negated)
@@ -385,6 +394,9 @@ fn compare(name: &str, left: &Payload, right: &Payload) -> Result<bool, String> 
         } else {
             left_bytes < right_bytes
         }),
+        (Payload::Table { .. }, Payload::Table { .. }) => {
+            Err("attempt to compare two table values".to_string())
+        }
         _ => Err("attempt to compare incompatible values".to_string()),
     }
 }
@@ -397,6 +409,7 @@ fn eq_payload(left: &Payload, right: &Payload) -> bool {
             f64::from_bits(*left) == f64::from_bits(*right)
         }
         (Payload::Bytes(left), Payload::Bytes(right)) => left == right,
+        (Payload::Table { table: left, .. }, Payload::Table { table: right, .. }) => left == right,
         _ => false,
     }
 }
@@ -487,7 +500,7 @@ fn bytes_arg(call: &OwnedHostCall<'_>, index: usize) -> Result<Vec<u8>, String> 
     }
 }
 
-fn borrow_payload(call: &mut OwnedHostCall<'_>, index: usize) -> Result<Payload, String> {
+pub(crate) fn borrow_payload(call: &mut OwnedHostCall<'_>, index: usize) -> Result<Payload, String> {
     let raw = match call.args().get(index) {
         Some(Value::Int(raw)) => *raw as u64,
         _ => return Err(format!("value carrier argument {index} is not a handle")),
@@ -539,6 +552,7 @@ pub(crate) fn project_payload(payload: &Payload) -> Value {
         Payload::Bool(value) => Value::Bool(*value),
         Payload::Number(bits) => Value::Float(f64::from_bits(*bits)),
         Payload::Bytes(bytes) => Value::bytes(bytes.clone()),
+        Payload::Table { token, .. } => Value::Int(*token),
     }
 }
 
@@ -547,6 +561,44 @@ pub(crate) fn project_payload(payload: &Payload) -> Value {
 #[derive(Default)]
 struct CarrierLedger {
     live: Vec<ResourceHandle>,
+}
+
+pub(crate) fn issue_shell(call: &mut OwnedHostCall<'_>, payload: Payload) -> Result<i64, VmError> {
+    let created = call
+        .vm()
+        .host_context()
+        .push_resource(LuaValueCarrier { payload })
+        .map_err(|error| carrier_fault(error.to_string()))?;
+    let handle = created.handle();
+    let raw = handle.raw();
+    if let Err(error) = note_issued(call, handle) {
+        dispose_unnoted_shell(call, handle);
+        return Err(error);
+    }
+    Ok(raw as i64)
+}
+
+/// Issues the shell, then either transfers the pending table hold to that shell
+/// or undoes the hold once. The shell disposal on a ledger failure does not
+/// release the hold; this function does that exactly once.
+pub(crate) fn issue_owned(call: &mut OwnedHostCall<'_>, payload: Payload) -> Result<i64, VmError> {
+    match issue_shell(call, payload) {
+        Ok(raw) => {
+            super::table_runtime::commit_pending(call.vm());
+            Ok(raw)
+        }
+        Err(error) => {
+            super::table_runtime::undo_pending(call.vm());
+            Err(error)
+        }
+    }
+}
+
+fn dispose_unnoted_shell(call: &mut OwnedHostCall<'_>, handle: ResourceHandle) {
+    let _ = call
+        .vm()
+        .host_context()
+        .take_owned::<LuaValueCarrier>(handle);
 }
 
 fn note_issued(call: &mut OwnedHostCall<'_>, handle: ResourceHandle) -> Result<(), VmError> {
@@ -572,6 +624,7 @@ fn take_raw(call: &mut OwnedHostCall<'_>, raw: i64) -> Result<(), VmError> {
     }
     let handle =
         ResourceHandle::from_raw(raw as u64).map_err(|error| carrier_fault(error.to_string()))?;
+    release_table_lease(call.vm(), handle)?;
     let taken = call
         .vm()
         .host_context()
@@ -579,6 +632,21 @@ fn take_raw(call: &mut OwnedHostCall<'_>, raw: i64) -> Result<(), VmError> {
         .map_err(|error| carrier_fault(error.to_string()))?;
     drop(taken);
     note_closed(call.vm(), handle);
+    Ok(())
+}
+
+fn release_table_lease(vm: &mut Vm, handle: ResourceHandle) -> Result<(), VmError> {
+    let table = vm
+        .host_context()
+        .borrow_resource_with_key::<LuaValueCarrier>(handle, &LuaValueCarrier::key())
+        .ok()
+        .and_then(|borrowed| match borrowed.get().payload {
+            Payload::Table { table, .. } => Some(table),
+            _ => None,
+        });
+    if let Some(table) = table {
+        super::table_runtime::release(vm, table)?;
+    }
     Ok(())
 }
 
@@ -592,9 +660,11 @@ pub(crate) fn close_owned(vm: &mut Vm) {
         .map(|ledger| ledger.live.clone())
         .unwrap_or_default();
     for handle in handles {
+        let _ = release_table_lease(vm, handle);
         let _ = vm.host_context().take_owned::<LuaValueCarrier>(handle);
         note_closed(vm, handle);
     }
+    super::table_runtime::release_frame(vm);
 }
 
 pub(crate) fn fault_class(error: &VmError) -> &'static str {

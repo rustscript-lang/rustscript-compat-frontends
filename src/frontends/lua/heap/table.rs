@@ -762,7 +762,8 @@ type EdgeTarget = (u32, u32, HandleKind);
 fn key_payload(key: &EdgeKey) -> u64 {
     match key {
         EdgeKey::Utf8(text) => stored_len(text.len()),
-        EdgeKey::Field(_) | EdgeKey::Object { .. } | EdgeKey::Number(_) => 0,
+        EdgeKey::Bytes(bytes) => stored_len(bytes.len()),
+        EdgeKey::Bool(_) | EdgeKey::Field(_) | EdgeKey::Object { .. } | EdgeKey::Number(_) => 0,
     }
 }
 
@@ -905,6 +906,10 @@ enum EdgeKey {
     },
     /// Complete UTF-8 text, including interior NUL. Not a collectable table.
     Utf8(String),
+    /// Guest bytes that are not valid UTF-8. Valid UTF-8 stays `Utf8`.
+    Bytes(Vec<u8>),
+    /// Guest boolean key. It is not a number and not a string.
+    Bool(bool),
     /// Canonical binary64 bits. Positive and negative zero share the zero
     /// bits. A NaN is never stored. This is not a field id and not a node.
     Number(u64),
@@ -918,7 +923,7 @@ impl EdgeKey {
                 generation,
                 kind,
             } => Some((slot, generation, kind)),
-            Self::Field(_) | Self::Utf8(_) | Self::Number(_) => None,
+            Self::Field(_) | Self::Utf8(_) | Self::Bytes(_) | Self::Bool(_) | Self::Number(_) => None,
         }
     }
 
@@ -989,7 +994,7 @@ impl EdgeKey {
     fn is_guest_key(&self) -> bool {
         match self {
             Self::Field(field) => *field == LuaHeap::MODE_FIELD,
-            Self::Utf8(_) | Self::Number(_) => true,
+            Self::Utf8(_) | Self::Bytes(_) | Self::Bool(_) | Self::Number(_) => true,
             Self::Object {
                 kind: HandleKind::Table,
                 ..
@@ -4609,6 +4614,21 @@ impl LuaHeap {
         false
     }
 
+    /// Drops every valueless cursor the existing one-gap reclaim can see.
+    /// A saved mark or a published sweep tail owns the graph, so this refuses
+    /// rather than unlinking under that owner. It does not allocate a node and
+    /// does not close a token.
+    pub(crate) fn compact_cursor_gaps(&mut self) -> u32 {
+        if self.has_sweep_tail() || self.mark.is_some() {
+            return 0;
+        }
+        let mut freed = 0u32;
+        while self.reclaim_cursor_gap() {
+            freed = freed.saturating_add(1);
+        }
+        freed
+    }
+
     /// Reads the table target of a direct field through either alias of `from`.
     pub fn edge(&self, from: TableRef, key: u32) -> Result<Option<TableRef>, HeapError> {
         let key = EdgeKey::Field(key);
@@ -4770,6 +4790,8 @@ impl LuaHeap {
             EdgeKey::Field(field) if *field == Self::MODE_FIELD => Ok(Value::string("__mode")),
             EdgeKey::Field(_) => Err(HeapError::NextUnsupported),
             EdgeKey::Utf8(text) => Ok(Value::string(text)),
+            EdgeKey::Bytes(bytes) => Ok(Value::bytes(bytes.clone())),
+            EdgeKey::Bool(value) => Ok(Value::Bool(*value)),
             EdgeKey::Number(bits) => Ok(Value::Float(f64::from_bits(*bits))),
             EdgeKey::Object {
                 slot,
@@ -7267,7 +7289,11 @@ impl LuaHeap {
             return Err(HeapError::SweepPending);
         }
         match key {
-            EdgeKey::Utf8(_) | EdgeKey::Number(_) | EdgeKey::Field(Self::MODE_FIELD) => {}
+            EdgeKey::Utf8(_)
+            | EdgeKey::Bytes(_)
+            | EdgeKey::Bool(_)
+            | EdgeKey::Number(_)
+            | EdgeKey::Field(Self::MODE_FIELD) => {}
             EdgeKey::Object {
                 slot,
                 kind: HandleKind::Table,
@@ -7798,7 +7824,7 @@ impl LuaHeap {
         nodes + edges + self.payload_bytes
     }
 
-    fn require_live(&self, handle: TableRef) -> Result<(), HeapError> {
+    pub(crate) fn require_live(&self, handle: TableRef) -> Result<(), HeapError> {
         self.require_kind(
             handle.domain(),
             handle.slot(),
@@ -9265,5 +9291,122 @@ impl LuaHeap {
                 }
                 _ => false,
             })
+    }
+}
+
+/// Guest key for one production table read or write.
+///
+/// Nil is not a key. NaN is rejected by [`GuestKey::edge`]. Valid UTF-8 bytes
+/// use the same key as a named field, including the reserved `__mode` id.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GuestKey {
+    Bool(bool),
+    Number(f64),
+    Bytes(Vec<u8>),
+    Object(TableRef),
+}
+
+/// One stored field. Absence is nil, not a stored null shell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoredField {
+    Absent,
+    Scalar(Value),
+    Table(TableRef),
+}
+
+impl GuestKey {
+    fn edge(&self) -> Result<EdgeKey, HeapError> {
+        match self {
+            Self::Bool(value) => Ok(EdgeKey::Bool(*value)),
+            Self::Number(value) => {
+                if value.is_nan() {
+                    return Err(HeapError::NanIndex);
+                }
+                Ok(EdgeKey::number(*value))
+            }
+            Self::Bytes(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => Ok(EdgeKey::named(text)),
+                Err(_) => Ok(EdgeKey::Bytes(bytes.clone())),
+            },
+            Self::Object(table) => Ok(EdgeKey::object(*table)),
+        }
+    }
+}
+
+impl StoredField {
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
+impl LuaHeap {
+    /// Writes a scalar, or clears the field when `value` is null.
+    pub fn write_guest_scalar(
+        &mut self,
+        from: TableRef,
+        key: &GuestKey,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        self.require_live(from)?;
+        let edge = key.edge()?;
+        if matches!(value, Value::Null) {
+            return self.clear_edge(from, &edge);
+        }
+        self.write_edge(from, edge, EdgeValue::Scalar(value))
+    }
+
+    /// Stores a table edge. The key and the value are the same heap object
+    /// only when the caller passes the same [`TableRef`].
+    pub fn write_guest_table(
+        &mut self,
+        from: TableRef,
+        key: &GuestKey,
+        to: TableRef,
+    ) -> Result<(), HeapError> {
+        self.write_table_edge(from, key.edge()?, to)
+    }
+
+    pub fn clear_guest(&mut self, from: TableRef, key: &GuestKey) -> Result<(), HeapError> {
+        self.require_live(from)?;
+        self.clear_edge(from, &key.edge()?)
+    }
+
+    pub fn read_guest(&self, from: TableRef, key: &GuestKey) -> Result<StoredField, HeapError> {
+        self.require_live(from)?;
+        let edge = key.edge()?;
+        let stored = self.stored_from(from.slot(), &edge);
+        Ok(match stored {
+            None | Some(EdgeValue::Scalar(Value::Null)) => StoredField::Absent,
+            Some(EdgeValue::Scalar(value)) => StoredField::Scalar(value.clone()),
+            Some(EdgeValue::Table { slot, generation }) => {
+                StoredField::Table(TableRef::table(self.domain, *slot, *generation))
+            }
+            Some(_) => return Err(HeapError::WrongKind),
+        })
+    }
+
+    /// Original `lua.table` token bound at publication. Not a new object id.
+    pub fn bound_token(&self, table: TableRef) -> Result<u64, HeapError> {
+        self.require_live(table)?;
+        self.slots[table.slot() as usize]
+            .token
+            .ok_or_else(|| HeapError::Scope("table has no issued token".to_string()))
+    }
+
+    /// Raw sequence border. The first missing integer key at or after 1.
+    ///
+    /// This is not a metamethod. A table whose sequence exceeds the edge
+    /// budget stops at that budget instead of scanning forever.
+    pub fn raw_border(&self, from: TableRef) -> Result<f64, HeapError> {
+        self.require_live(from)?;
+        let mut index = 1.0f64;
+        let cap = self.limits.edges.max(1);
+        for _ in 0..cap {
+            if self.read_guest(from, &GuestKey::Number(index))?.is_absent() {
+                return Ok(index - 1.0);
+            }
+            index += 1.0;
+        }
+        Ok(index - 1.0)
     }
 }

@@ -27,6 +27,8 @@ pub(crate) mod table_field_callable;
 pub(crate) mod table_iteration;
 #[path = "host_owner/table_length.rs"]
 pub(crate) mod table_length;
+#[path = "host_owner/table_runtime.rs"]
+pub(crate) mod table_runtime;
 
 pub(crate) use gc_numeric_string::parse_gc_numeric_string;
 
@@ -523,7 +525,8 @@ pub use register as register_lua_hosts;
 /// Appends Lua's exact host adapters to Core's registry without binding a VM.
 pub fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
     register_adapters(registry, |op| Box::new(Adapter { op }))?;
-    register_values(registry)
+    register_values(registry)?;
+    register_tables(registry)
 }
 
 fn register_values(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
@@ -562,6 +565,43 @@ pub(crate) fn value_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
         .as_ref()
         .map(Arc::clone)
         .map_err(|message| fault(message.clone()))
+}
+
+pub(crate) fn table_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
+    static CATALOG: OnceLock<Result<Arc<HostApiCatalog>, String>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.resource(ResourceTypeSchema::new(
+                value_carrier::LuaValueCarrier::key(),
+                "Lua value",
+            ));
+            for function in table_runtime::specs() {
+                builder.function(function);
+            }
+            builder
+                .build()
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|message| fault(message.clone()))
+}
+
+fn register_tables(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
+    let catalog = table_catalog()?;
+    for function in table_runtime::specs() {
+        let name = function.name.clone();
+        let schema = HostImportSchema::from_function(&catalog, &function);
+        let arity = u8::try_from(schema.arity()).map_err(|_| fault("table host arity overflow"))?;
+        let owned_name = name.clone();
+        registry.register_exact_owned(&name, arity, schema, move |_| {
+            table_runtime::owned_adapter(&owned_name)
+        })?;
+        registry.authorize_registered_builtin_import(&name);
+    }
+    Ok(())
 }
 
 fn project_product_value(vm: &mut Vm, value: &Value) -> Result<Value, VmError> {

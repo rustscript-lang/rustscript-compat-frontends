@@ -3209,7 +3209,11 @@ fn follow_rescan_ends(heap: &mut LuaHeap, state: &mut MarkState, cursor: u32) {
                 generation,
                 kind,
             } => Some((*slot, *generation, *kind)),
-            EdgeKey::Field(_) | EdgeKey::Utf8(_) | EdgeKey::Number(_) => None,
+            EdgeKey::Field(_)
+            | EdgeKey::Utf8(_)
+            | EdgeKey::Bytes(_)
+            | EdgeKey::Bool(_)
+            | EdgeKey::Number(_) => None,
         };
         let value_target = match &edge.value {
             EdgeValue::Table { slot, generation } => Some((*slot, *generation, HandleKind::Table)),
@@ -3250,7 +3254,11 @@ fn follow_edge_ends(heap: &mut LuaHeap, state: &mut MarkState, cursor: u32) {
                 generation,
                 kind,
             } => Some((*slot, *generation, *kind)),
-            EdgeKey::Field(_) | EdgeKey::Utf8(_) | EdgeKey::Number(_) => None,
+            EdgeKey::Field(_)
+            | EdgeKey::Utf8(_)
+            | EdgeKey::Bytes(_)
+            | EdgeKey::Bool(_)
+            | EdgeKey::Number(_) => None,
         };
         let value_target = match &edge.value {
             EdgeValue::Table { slot, generation } => Some((*slot, *generation, HandleKind::Table)),

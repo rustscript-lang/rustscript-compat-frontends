@@ -132,9 +132,9 @@ pub(crate) use resource::{TableCloseEvent, TableCloseProbe};
 pub(crate) use table::SelectingPendingMark;
 pub(crate) use table::TailOrigin;
 pub use table::{
-    CellValue, CollectReport, GuestClass, HeapError, HeapLimits, HeapStats, LJ_MAX_MEM, LuaHeap,
-    ObserveFault, PublishedRead, RootFrameId, SAFEPOINT_GRAPH_EDGE_BOUND,
-    SAFEPOINT_GRAPH_SLOT_BOUND, ScanMeter, SchedulerState,
+    CellValue, CollectReport, GuestClass, GuestKey, HeapError, HeapLimits, HeapStats, LJ_MAX_MEM,
+    LuaHeap, ObserveFault, PublishedRead, RootFrameId, SAFEPOINT_GRAPH_EDGE_BOUND,
+    SAFEPOINT_GRAPH_SLOT_BOUND, ScanMeter, SchedulerState, StoredField,
 };
 #[cfg(test)]
 pub use table::{SavedTailPhase, SavedTailState};
@@ -1099,7 +1099,7 @@ fn pulse_allocation_mark(
     ) || (bounded && with_heap(host, |heap| Ok(heap.sweep_tail_origin().is_some()))?))
 }
 
-pub(super) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), HeapError> {
+pub(crate) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), HeapError> {
     let table = with_heap(host, LuaHeap::alloc)?;
     let resource = match host.push_resource(LuaTableResource::new(table)) {
         Ok(resource) => resource,
@@ -1131,6 +1131,26 @@ pub(super) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), H
         }
     };
     Ok((table, raw))
+}
+
+/// Retires a table published by [`publish_table`] when the caller cannot keep
+/// the new hold. Close is confirmed before the heap binding is cleared and
+/// before the node is released: closing the token does not itself unbind it,
+/// and rollback requires the node to still be live.
+pub(crate) fn abandon_published_table(
+    host: &mut HostContext,
+    table: TableRef,
+    token: i64,
+) -> Result<(), HeapError> {
+    let raw = u64::try_from(token).map_err(|_| HeapError::CarrierOutOfRange)?;
+    let bound = with_heap(host, |heap| heap.bound_token(table))?;
+    if bound != raw {
+        return Err(HeapError::TokenMismatch);
+    }
+    let handle = vm::ResourceHandle::from_raw(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
+    close_confirmed_token::<LuaTableResource>(host, handle)?;
+    with_heap(host, |heap| heap.unbind_token(table))?;
+    with_heap(host, |heap| heap.rollback(table))
 }
 
 /// Allocates one bare userdata and publishes its private typed resource token.

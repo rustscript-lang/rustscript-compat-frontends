@@ -791,7 +791,7 @@ impl<'a> SweepSession<'a> {
         // LuaJIT layout of an integer within the possible array range is
         // therefore not claimed.
         let hash_key = match &edge.key {
-            EdgeKey::Utf8(_) | EdgeKey::Object { .. } => true,
+            EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Object { .. } => true,
             EdgeKey::Field(field) => *field == LuaHeap::MODE_FIELD,
             EdgeKey::Number(bits) => {
                 let number = f64::from_bits(*bits);
@@ -836,7 +836,11 @@ impl<'a> SweepSession<'a> {
                 }
             };
         let key_ok = match &edge.key {
-            EdgeKey::Field(_) | EdgeKey::Utf8(_) | EdgeKey::Number(_) => true,
+            EdgeKey::Field(_)
+            | EdgeKey::Utf8(_)
+            | EdgeKey::Bytes(_)
+            | EdgeKey::Bool(_)
+            | EdgeKey::Number(_) => true,
             EdgeKey::Object {
                 slot,
                 generation,
@@ -1001,7 +1005,7 @@ impl<'a> SweepSession<'a> {
     /// continue past it. Every other internal field id is not a guest key.
     fn guest_cursor(&self, key: &EdgeKey) -> bool {
         match key {
-            EdgeKey::Utf8(_) | EdgeKey::Number(_) => true,
+            EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Number(_) => true,
             EdgeKey::Field(field) => *field == LuaHeap::MODE_FIELD,
             EdgeKey::Object {
                 slot,

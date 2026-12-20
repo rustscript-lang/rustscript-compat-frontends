@@ -6,7 +6,7 @@
 use super::analysis::{self, AnalysisError, AnalyzedLuaUnit};
 use super::ast::{self, AssignTarget, BinOp, Block, Chunk, Expr, Span, Stmt, UnOp};
 use super::resolve::{self, Resolution};
-use super::runtime::host_owner::{self, value_carrier};
+use super::runtime::host_owner::{self, table_runtime, value_carrier};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -50,7 +50,9 @@ pub(super) fn lower_production(source: &str) -> Result<FrontendIr, ParseError> {
     admit_unit(source, &unit)?;
     let catalog =
         host_owner::value_catalog().map_err(|error| ParseError::at_line(1, error.to_string()))?;
-    let mut lower = Lowerer::new(source, unit.resolution(), catalog)?;
+    let table_catalog =
+        host_owner::table_catalog().map_err(|error| ParseError::at_line(1, error.to_string()))?;
+    let mut lower = Lowerer::new(source, unit.resolution(), catalog, table_catalog)?;
     lower.finish(unit.chunk())
 }
 
@@ -59,6 +61,7 @@ struct Lowerer<'a> {
     resolution: &'a Resolution,
     builder: LocalIrBuilder,
     catalog: Arc<HostApiCatalog>,
+    table_catalog: Arc<HostApiCatalog>,
     preamble: Vec<CoreStmt>,
     bindings: Vec<Option<Place>>,
     transfer: LocalSlot,
@@ -92,6 +95,7 @@ impl<'a> Lowerer<'a> {
         source: &'a str,
         resolution: &'a Resolution,
         catalog: Arc<HostApiCatalog>,
+        table_catalog: Arc<HostApiCatalog>,
     ) -> Result<Self, ParseError> {
         let mut builder = LocalIrBuilder::new();
         let transfer = builder
@@ -111,6 +115,7 @@ impl<'a> Lowerer<'a> {
             resolution,
             builder,
             catalog,
+            table_catalog,
             preamble: Vec::new(),
             bindings: vec![None; resolution.bindings.len()],
             transfer,
@@ -349,12 +354,11 @@ impl<'a> Lowerer<'a> {
             Stmt::Break { span } => self.emit_break(*span),
             Stmt::Continue { span } => self.emit_continue(*span),
             Stmt::Return { values, span } => self.emit_return(values, *span),
-            Stmt::LocalFunction { span, .. } | Stmt::Function { span, .. } | Stmt::Call { span, .. } => {
-                Err(self.fail(
-                    *span,
-                    "uncomposed: call is not closed; the call work package is not composed into this lowering",
-                ))
-            }
+            Stmt::LocalFunction { span, .. } | Stmt::Function { span, .. } => Err(self.fail(
+                *span,
+                "uncomposed: call is not closed; the call work package is not composed into this lowering",
+            )),
+            Stmt::Call { call, span } => self.emit_call_stmt(call, *span),
         }
     }
 
@@ -528,31 +532,32 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let line = self.line(span);
-        let mut temps = Vec::new();
         let mut out = Vec::new();
+        let mut addresses = Vec::new();
+        for target in targets {
+            addresses.push(self.capture_address(target, &mut out)?);
+        }
+        let mut temps = Vec::new();
         for expr in &values.exprs {
             let temp = self.fresh_place()?;
             out.extend(self.eval(expr, &temp)?);
             temps.push(temp);
         }
-        for (index, target) in targets.iter().enumerate() {
-            let AssignTarget::Name(name) = target else {
-                return Err(self.fail(span, "uncomposed: index assignment is not closed; the table work package is not composed into this lowering"));
-            };
-            let binding = self.binding_of_use(name.span)?;
-            let place = self
-                .bindings
-                .get(binding)
-                .and_then(|place| *place)
-                .ok_or_else(|| self.fail(name.span, "local is not initialized"))?;
+        for (index, address) in addresses.iter().enumerate().rev() {
             if let Some(temp) = temps.get(index) {
-                out.extend(self.copy(temp, &place, line)?);
+                out.extend(self.store_address(address, temp, line)?);
             } else {
-                out.extend(self.store_nil(&place, line)?);
+                let nil = self.fresh_place()?;
+                out.extend(self.store_nil(&nil, line)?);
+                out.extend(self.store_address(address, &nil, line)?);
+                out.extend(self.release(nil, line)?);
             }
         }
         for temp in temps {
             out.extend(self.release(temp, line)?);
+        }
+        for address in addresses {
+            self.release_address(address, line, &mut out)?;
         }
         Ok(out)
     }
@@ -661,6 +666,8 @@ impl<'a> Lowerer<'a> {
                 self.store_number(dest, number, line)
             }
             Expr::String { bytes, .. } => self.store_bytes(dest, bytes.clone(), line),
+            Expr::Table { fields, span } => self.eval_table(fields, dest, *span),
+            Expr::SuffixChain { base, steps, span } => self.eval_suffix(base, steps, dest, *span),
             Expr::Name { name, .. } => {
                 let binding = self.binding_of_use(name.span)?;
                 let src = self
@@ -910,7 +917,7 @@ impl<'a> Lowerer<'a> {
         schemas: &[TypeSchema],
         line: u32,
     ) -> Result<CoreExpr, ParseError> {
-        let resolved = HostCallResolver::new(self.catalog.as_ref())
+        let resolved = HostCallResolver::new(self.catalog_for(name))
             .resolve(name, schemas)
             .map_err(|error| ParseError::at_line(line as usize, error.to_string()))?;
         self.builder
@@ -926,6 +933,14 @@ impl<'a> Lowerer<'a> {
             Some(Box::new(resolved)),
             None,
         ))
+    }
+
+    fn catalog_for(&self, name: &str) -> &HostApiCatalog {
+        if name.starts_with("lua_table::") {
+            self.table_catalog.as_ref()
+        } else {
+            self.catalog.as_ref()
+        }
     }
 
     fn with_loop<T>(
@@ -1156,6 +1171,278 @@ impl<'a> Lowerer<'a> {
         Ok(out)
     }
 
+    fn eval_table(
+        &mut self,
+        fields: &[ast::Field],
+        dest: &Place,
+        span: Span,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let line = self.line(span);
+        let call = self.host_call(table_runtime::NEW, Vec::new(), &[], line)?;
+        let mut out = self.install(dest, call, line)?;
+        let mut index = 1.0f64;
+        for field in fields {
+            match field {
+                ast::Field::Item { value, span } => {
+                    let stored = self.fresh_place()?;
+                    let key = self.fresh_place()?;
+                    out.extend(self.eval(value, &stored)?);
+                    out.extend(self.store_number(&key, index, self.line(*span))?);
+                    out.extend(self.set_field(dest, &key, &stored, self.line(*span))?);
+                    out.extend(self.release(stored, self.line(*span))?);
+                    out.extend(self.release(key, self.line(*span))?);
+                    index += 1.0;
+                }
+                ast::Field::Name { name, value, span } => {
+                    let stored = self.fresh_place()?;
+                    let key = self.fresh_place()?;
+                    out.extend(self.eval(value, &stored)?);
+                    out.extend(self.store_bytes(&key, name.bytes.clone(), self.line(*span))?);
+                    out.extend(self.set_field(dest, &key, &stored, self.line(*span))?);
+                    out.extend(self.release(stored, self.line(*span))?);
+                    out.extend(self.release(key, self.line(*span))?);
+                }
+                ast::Field::Index { key, value, span } => {
+                    let key_place = self.fresh_place()?;
+                    let value_place = self.fresh_place()?;
+                    out.extend(self.eval(key, &key_place)?);
+                    out.extend(self.eval(value, &value_place)?);
+                    out.extend(self.set_field(dest, &key_place, &value_place, self.line(*span))?);
+                    out.extend(self.release(key_place, self.line(*span))?);
+                    out.extend(self.release(value_place, self.line(*span))?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_suffix(
+        &mut self,
+        base: &Expr,
+        steps: &[ast::Suffix],
+        dest: &Place,
+        span: Span,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        if let Some(out) = self.try_collect(base, steps, dest)? {
+            return Ok(out);
+        }
+        let line = self.line(span);
+        let mut current = self.fresh_place()?;
+        let mut out = self.eval(base, &current)?;
+        for step in steps {
+            if step_nav(step) {
+                return Err(self.fail(
+                    step.span(),
+                    "uncomposed: safe navigation is not closed in the table lowering",
+                ));
+            }
+            let next = self.fresh_place()?;
+            match step {
+                ast::Suffix::Field { name, span, .. } => {
+                    let key = self.fresh_place()?;
+                    out.extend(self.store_bytes(&key, name.bytes.clone(), self.line(*span))?);
+                    out.extend(self.get_field(&current, &key, &next, self.line(*span))?);
+                    out.extend(self.release(key, self.line(*span))?);
+                }
+                ast::Suffix::Index { key, span, .. } => {
+                    let key_place = self.fresh_place()?;
+                    out.extend(self.eval(key, &key_place)?);
+                    out.extend(self.get_field(&current, &key_place, &next, self.line(*span))?);
+                    out.extend(self.release(key_place, self.line(*span))?);
+                }
+                ast::Suffix::Call { span, .. } | ast::Suffix::Method { span, .. } => {
+                    return Err(self.fail(
+                        *span,
+                        "uncomposed: call is not closed; the call work package is not composed into this lowering",
+                    ));
+                }
+            }
+            out.extend(self.release(current, line)?);
+            current = next;
+        }
+        out.extend(self.copy(&current, dest, line)?);
+        out.extend(self.release(current, line)?);
+        Ok(out)
+    }
+
+    fn try_collect(
+        &mut self,
+        base: &Expr,
+        steps: &[ast::Suffix],
+        dest: &Place,
+    ) -> Result<Option<Vec<CoreStmt>>, ParseError> {
+        let Expr::Name { name, .. } = base else {
+            return Ok(None);
+        };
+        if name.bytes.as_slice() != b"collectgarbage" || steps.len() != 1 {
+            return Ok(None);
+        }
+        let ast::Suffix::Call { args, span, nav } = &steps[0] else {
+            return Ok(None);
+        };
+        if *nav {
+            return Err(self.fail(*span, "uncomposed: safe navigation is not closed"));
+        }
+        let ast::Args::List(list) = args else {
+            return Err(self.fail(
+                *span,
+                "uncomposed: collectgarbage argument shape is not a list",
+            ));
+        };
+        if list.exprs.len() > 1 {
+            return Err(self.fail(
+                *span,
+                "collectgarbage in this lowering takes at most one option",
+            ));
+        }
+        let line = self.line(*span);
+        let option = self.fresh_place()?;
+        let mut out = if list.exprs.is_empty() {
+            let nil = self.host_call(value_carrier::NIL, Vec::new(), &[], line)?;
+            self.install(&option, nil, line)?
+        } else {
+            self.eval(&list.exprs[0], &option)?
+        };
+        let call = self.host_call(
+            table_runtime::COLLECT,
+            vec![var(option.slot)],
+            &[value_schema()],
+            line,
+        )?;
+        out.extend(self.install(dest, call, line)?);
+        out.extend(self.release(option, line)?);
+        Ok(Some(out))
+    }
+
+    fn emit_call_stmt(&mut self, call: &Expr, span: Span) -> Result<Vec<CoreStmt>, ParseError> {
+        let Expr::SuffixChain { base, steps, .. } = call else {
+            return Err(self.fail(
+                span,
+                "uncomposed: call is not closed; the call work package is not composed into this lowering",
+            ));
+        };
+        if !is_collect_name(base) {
+            return Err(self.fail(
+                span,
+                "uncomposed: call is not closed; the call work package is not composed into this lowering",
+            ));
+        }
+        let temp = self.fresh_place()?;
+        let mut out = self.eval_suffix(base, steps, &temp, span)?;
+        out.extend(self.release(temp, self.line(span))?);
+        Ok(out)
+    }
+
+    fn capture_address(
+        &mut self,
+        target: &AssignTarget,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<Address, ParseError> {
+        if target.has_nav() {
+            return Err(self.fail(
+                target.span(),
+                "uncomposed: safe navigation is not closed in the table lowering",
+            ));
+        }
+        match target {
+            AssignTarget::Name(name) => {
+                let binding = self.binding_of_use(name.span)?;
+                let place = self
+                    .bindings
+                    .get(binding)
+                    .and_then(|place| *place)
+                    .ok_or_else(|| self.fail(name.span, "local is not initialized"))?;
+                Ok(Address::Name(place))
+            }
+            AssignTarget::Index { table, key, span, .. } => {
+                let receiver = self.fresh_place()?;
+                let key_place = self.fresh_place()?;
+                out.extend(self.eval(table, &receiver)?);
+                out.extend(self.eval(key, &key_place)?);
+                Ok(Address::Field {
+                    receiver,
+                    key: key_place,
+                    span: *span,
+                })
+            }
+            AssignTarget::Field {
+                table,
+                name,
+                span,
+                ..
+            } => {
+                let receiver = self.fresh_place()?;
+                let key_place = self.fresh_place()?;
+                out.extend(self.eval(table, &receiver)?);
+                out.extend(self.store_bytes(&key_place, name.bytes.clone(), self.line(*span))?);
+                Ok(Address::Field {
+                    receiver,
+                    key: key_place,
+                    span: *span,
+                })
+            }
+        }
+    }
+
+    fn store_address(
+        &mut self,
+        address: &Address,
+        value: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        match address {
+            Address::Name(place) => self.copy(value, place, line),
+            Address::Field { receiver, key, span } => {
+                self.set_field(receiver, key, value, self.line(*span).max(line))
+            }
+        }
+    }
+
+    fn release_address(
+        &mut self,
+        address: Address,
+        line: u32,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), ParseError> {
+        if let Address::Field { receiver, key, .. } = address {
+            out.extend(self.release(receiver, line)?);
+            out.extend(self.release(key, line)?);
+        }
+        Ok(())
+    }
+
+    fn get_field(
+        &mut self,
+        receiver: &Place,
+        key: &Place,
+        dest: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let call = self.host_call(
+            table_runtime::GET,
+            vec![var(receiver.slot), var(key.slot)],
+            &[value_schema(), value_schema()],
+            line,
+        )?;
+        self.install(dest, call, line)
+    }
+
+    fn set_field(
+        &mut self,
+        receiver: &Place,
+        key: &Place,
+        value: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let call = self.host_call(
+            table_runtime::SET,
+            vec![var(receiver.slot), var(key.slot), var(value.slot)],
+            &[value_schema(), value_schema(), value_schema()],
+            line,
+        )?;
+        Ok(vec![assign(self.discard, call, line)])
+    }
+
     fn uncomposed_expr(&self, expr: &Expr) -> ParseError {
         let (span, message) = match expr {
             Expr::Table { span, .. } => (
@@ -1283,6 +1570,32 @@ impl<'a> Lowerer<'a> {
     fn fail(&self, span: Span, message: impl Into<String>) -> ParseError {
         fail(self.source, span, message)
     }
+}
+
+enum Address {
+    Name(Place),
+    Field {
+        receiver: Place,
+        key: Place,
+        span: Span,
+    },
+}
+
+fn step_nav(step: &ast::Suffix) -> bool {
+    match step {
+        ast::Suffix::Field { nav, .. }
+        | ast::Suffix::Index { nav, .. }
+        | ast::Suffix::Call { nav, .. } => *nav,
+        ast::Suffix::Method {
+            receiver_nav,
+            method_nav,
+            ..
+        } => *receiver_nav || *method_nav,
+    }
+}
+
+fn is_collect_name(expr: &Expr) -> bool {
+    matches!(expr, Expr::Name { name, .. } if name.bytes.as_slice() == b"collectgarbage")
 }
 
 fn once(body: Vec<CoreStmt>, line: u32) -> CoreStmt {
