@@ -416,16 +416,16 @@ fn micro_string_search_function_body_update_gate_installs_row() {
     assert_boolean(source, true);
 }
 
-/// Patterns other than the one admitted `/a/` literal stay outside the domain
-/// at the existing admission boundary: `/b/` is not a literal this frontend
+/// Patterns outside the admitted single-character literal domain stay refused
+/// at the existing admission boundary: `/ab/` is not a literal this frontend
 /// publishes at all, so it is refused before the realm is built. This is the
-/// same refusal every non-`a` regexp already takes, not a `search`-specific
+/// same refusal every multi-character regexp takes, not a `search`-specific
 /// branch.
 #[test]
 fn micro_string_search_other_patterns_stay_outside_the_domain() {
-    let source = "\"abc\".search(/b/);";
+    let source = "\"abc\".search(/ab/);";
     match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source) {
-        Ok(_) => panic!("only the admitted `/a/` literal may reach String.prototype.search"),
+        Ok(_) => panic!("only admitted single-character literals may reach String.prototype.search"),
         Err(error) => assert!(
             format!("{error:?}")
                 .contains("unsupported JavaScript ES5 P0 primitive expression"),

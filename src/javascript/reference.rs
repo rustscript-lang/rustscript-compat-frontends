@@ -1866,19 +1866,17 @@ impl SourceScan<'_> {
             ast::Expr::Ident(ident) => self.identifier(ident),
             ast::Expr::Lit(ast::Lit::Regex(literal)) => {
                 // Coarse: the feature validation decides admission. Any
-                // admitted `/a/` or `/a/g` literal forces the body to be
-                // walked, so the `lastIndex` setter reservation and the object
-                // runtime are registered before the realm is appended even
-                // when the literal lives only inside a function. The `/a/g`
-                // marker keeps its own bit because only that flag also needs
-                // the value helper.
-                if literal.exp.as_str() == "a"
-                    && matches!(literal.flags.as_str(), "" | "g" | "i" | "m")
-                {
+                // admitted single-character literal forces the body to be
+                // walked, so the `lastIndex` setter reservation, extra
+                // matchers, and the object runtime are registered before the
+                // realm is appended even when the literal lives only inside a
+                // function. The `/a/g` marker keeps its own bit because only
+                // that flag also needs the shared global value helper.
+                if let Some((_, flags)) = admitted_regexp_literal(literal) {
                     self.possible_regexp_lastindex = true;
-                }
-                if literal.flags.as_str() == "g" {
-                    self.possible_regexp_global = true;
+                    if flags == "g" {
+                        self.possible_regexp_global = true;
+                    }
                 }
             }
             ast::Expr::Lit(_) => {}
@@ -7833,26 +7831,68 @@ fn validate_update(
     Ok(mutation_fact(result))
 }
 
-/// The admitted regexp literals, `/a/g` and `/a/`.
+/// Admit any single plain printable ASCII character pattern (excluding regexp
+/// metacharacters) with a single ES5 flag in `"" | "g" | "i" | "m"`.
+///
+/// Every admitted pattern matches exactly one UTF-16 unit, is never zero-width,
+/// has no anchors, and has no captures beyond group 0. Multi-character
+/// patterns, metacharacters, and combined or post-ES5 flags stay refused.
+pub(super) fn admitted_regexp_literal(literal: &ast::Regex) -> Option<(char, &'static str)> {
+    let flags = match literal.flags.as_str() {
+        "" => "",
+        "g" => "g",
+        "i" => "i",
+        "m" => "m",
+        _ => return None,
+    };
+    let bytes = literal.exp.as_str().as_bytes();
+    if bytes.len() != 1 {
+        return None;
+    }
+    let ch = bytes[0];
+    if !(0x20..=0x7E).contains(&ch)
+        || matches!(
+            ch,
+            b'\\'
+                | b'^'
+                | b'$'
+                | b'.'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'|'
+                | b'/'
+        )
+    {
+        return None;
+    }
+    Some((ch as char, flags))
+}
+
+/// The admitted single-character regexp literals with flags in `"" | "g" | "i" | "m"`.
 ///
 /// Any other pattern, any other flag set, and the `RegExp` constructor keep
-/// the existing refusal. Both admitted literals are real private
-/// `KIND_REGEXP` values with zero own rows, an inherited `lastIndex` accessor
-/// pair and the inherited `test`, `source` and `flags` rows; `/a/g` additionally
-/// carries the global marker and the extra value helper. The shared setter
-/// adapter is charged for every admitted state literal, the global value helper
-/// only for the non-empty flag. Both admitted values are ordinary realm objects,
-/// so the object runtime is required exactly as for a plain object literal.
+/// the existing refusal. Admitted literals are real private `KIND_REGEXP`
+/// values with zero own rows, an inherited `lastIndex` accessor pair and the
+/// inherited `test`, `exec`, `source` and `flags` rows. The shared setter
+/// adapter is charged for every admitted literal. Patterns beyond `a` register
+/// an extra matcher kernel and value helper on demand.
 fn validate_regexp_literal(
     lower: &Lowerer<'_>,
     literal: &ast::Regex,
 ) -> Result<ProfileFact, ParseError> {
-    if literal.exp.as_str() != "a" || !matches!(literal.flags.as_str(), "" | "g" | "i" | "m") {
+    let Some((ch, flags)) = admitted_regexp_literal(literal) else {
         return Err(lower.error(
             literal.span,
             "unsupported JavaScript ES5 P0 primitive expression",
         ));
-    }
+    };
     // The admitted value is an ordinary realm object, so the object runtime
     // is required exactly as for a plain object literal.
     lower.needs_ordinary_realm.set(true);
@@ -7864,14 +7904,18 @@ fn validate_regexp_literal(
     // Function.prototype.toString method even when the source never spells
     // `.toString`; this lets inherited overrides remain observable.
     lower.function_to_string_used.set(true);
-    if literal.flags.as_str() == "g" {
-        lower.needs_regexp_global.set(true);
-    }
-    if literal.flags.as_str() == "i" {
-        lower.needs_regexp_ignore.set(true);
-    }
-    if literal.flags.as_str() == "m" {
-        lower.needs_regexp_multiline.set(true);
+    if ch == 'a' {
+        if flags == "g" {
+            lower.needs_regexp_global.set(true);
+        }
+        if flags == "i" {
+            lower.needs_regexp_ignore.set(true);
+        }
+        if flags == "m" {
+            lower.needs_regexp_multiline.set(true);
+        }
+    } else {
+        lower.register_extra_regexp(ch, flags);
     }
     Ok(ProfileFact::scalar(Kind::Object))
 }
@@ -8887,12 +8931,9 @@ fn validate_new_error(
     if argument.spread.is_some() {
         return Err(refused());
     }
-    let ast::Expr::Lit(ast::Lit::Str(literal)) = unwrap_parens(&argument.expr) else {
+    let ast::Expr::Lit(ast::Lit::Str(_)) = unwrap_parens(&argument.expr) else {
         return Err(refused());
     };
-    if literal.value != *"boom" {
-        return Err(refused());
-    }
     // The constructed value is an ordinary realm object, so the object runtime
     // is required exactly as for a plain object literal.
     lower.needs_ordinary_realm.set(true);

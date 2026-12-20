@@ -1238,6 +1238,11 @@ pub(crate) struct ObjectHelpers {
     pub regexp_ignore_value: u16,
     /// Value helper for `/a/m`. Zero unless that literal was admitted.
     pub regexp_multiline_value: u16,
+    /// First flat helper index for extra single-character regexp literals
+    /// beyond `/a/`. Entry `idx` uses `regexp_extra_base + 2 * idx` for its
+    /// matcher kernel and `regexp_extra_base + 2 * idx + 1` for its value
+    /// helper. Zero when no extra regexp literal was admitted.
+    pub regexp_extra_base: u16,
     /// The actual index `regexp_lowering::append_matcher` returned for the
     /// realm's one `/a/` kernel. `append_test_support` hands the recorded
     /// value back, so `String.prototype.search` calls that exact function
@@ -1341,6 +1346,7 @@ impl ObjectHelpers {
             regexp_ignore_matcher: 0,
             regexp_ignore_value: 0,
             regexp_multiline_value: 0,
+            regexp_extra_base: 0,
             // Provisional contiguous-window slot; `append` overwrites it with
             // the index `append_matcher` actually returned before the String
             // adapter that reads it is appended.
@@ -5590,6 +5596,13 @@ fn append_string_char_code_at(
     let match_proto = e.boxed()?;
     let match_units = e.lower.slot(span)?;
     let match_kernel = e.lower.slot(span)?;
+    let extra_regexp_literals: Vec<(char, &'static str)> =
+        e.lower.extra_regexp_literals.borrow().clone();
+    let rx_marker = if !extra_regexp_literals.is_empty() {
+        Some(e.temp(T::Float, E::Float(0.0))?)
+    } else {
+        None
+    };
     let match_chars = e.lower.slot(span)?;
     let match_element = e.boxed()?;
     let match_alloc = e.temp(
@@ -7243,14 +7256,13 @@ fn append_string_char_code_at(
                 S::Let {
                     index: replace_rx_kernel,
                     declared_schema: None,
-                    expr: call(
+                    expr: super::regexp::dispatch_regexp_matcher(
                         h.regexp_matcher,
-                        vec![
-                            var(src_units),
-                            var(replace_end),
-                            int(super::super::regexp_lowering::TRANSITION_LIMIT),
-                            int(super::super::regexp_lowering::SCRATCH_LIMIT),
-                        ],
+                        h.regexp_extra_base,
+                        &extra_regexp_literals,
+                        rx_marker,
+                        var(src_units),
+                        var(replace_end),
                     ),
                     line: l,
                 },
@@ -7680,43 +7692,31 @@ fn append_string_char_code_at(
                 assign(match_base, e.base(var(raw)), l),
                 branch(
                     eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
-                    vec![branch(
-                        or(
-                            eq(
-                                e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                                E::Float(0.0),
-                            ),
-                            eq(
-                                e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                                E::Float(1.0),
-                            ),
-                        ),
-                        vec![assign(
+                    {
+                        let marker_read =
+                            e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET)));
+                        let is_nong = super::regexp::marker_is_nonglobal(
+                            marker_read.clone(),
+                            &extra_regexp_literals,
+                        );
+                        let is_glob = super::regexp::marker_is_global(
+                            marker_read.clone(),
+                            &extra_regexp_literals,
+                        );
+                        let mut hit = vec![assign(
                             replace_rx_on,
                             choose(
                                 eq(var(code), int(super::intrinsics::STRING_REPLACE_CODE)),
-                                choose(
-                                    eq(
-                                        e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                                        E::Float(1.0),
-                                    ),
-                                    int(2),
-                                    int(1),
-                                ),
-                                choose(
-                                    eq(
-                                        e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                                        E::Float(1.0),
-                                    ),
-                                    int(2),
-                                    int(0),
-                                ),
+                                choose(is_glob.clone(), int(2), int(1)),
+                                choose(is_glob.clone(), int(2), int(0)),
                             ),
                             l,
-                        )],
-                        vec![],
-                        l,
-                    )],
+                        )];
+                        if let Some(rm) = rx_marker {
+                            hit.push(assign(rm, marker_read, l));
+                        }
+                        vec![branch(or(is_nong, is_glob), hit, vec![], l)]
+                    },
                     vec![],
                     l,
                 ),
@@ -7843,14 +7843,13 @@ fn append_string_char_code_at(
                 S::Let {
                     index: split_rx_kernel,
                     declared_schema: None,
-                    expr: call(
+                    expr: super::regexp::dispatch_regexp_matcher(
                         h.regexp_matcher,
-                        vec![
-                            var(src_units),
-                            var(split_scan),
-                            int(super::super::regexp_lowering::TRANSITION_LIMIT),
-                            int(super::super::regexp_lowering::SCRATCH_LIMIT),
-                        ],
+                        h.regexp_extra_base,
+                        &extra_regexp_literals,
+                        rx_marker,
+                        var(src_units),
+                        var(split_scan),
                     ),
                     line: l,
                 },
@@ -8082,21 +8081,23 @@ fn append_string_char_code_at(
                     assign(split_base, e.base(var(raw)), l),
                     branch(
                         eq(e.decoded(var(split_base)), int(layout::KIND_REGEXP)),
-                        vec![branch(
-                            or(
-                                eq(
-                                    e.read(add(var(split_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                                    E::Float(0.0),
-                                ),
-                                eq(
-                                    e.read(add(var(split_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                                    E::Float(1.0),
-                                ),
-                            ),
-                            vec![assign(split_rx_on, int(1), l)],
-                            vec![],
-                            l,
-                        )],
+                        {
+                            let marker_read =
+                                e.read(add(var(split_base), int(layout::REGEXP_GLOBAL_OFFSET)));
+                            let is_nong = super::regexp::marker_is_nonglobal(
+                                marker_read.clone(),
+                                &extra_regexp_literals,
+                            );
+                            let is_glob = super::regexp::marker_is_global(
+                                marker_read.clone(),
+                                &extra_regexp_literals,
+                            );
+                            let mut hit = vec![assign(split_rx_on, int(1), l)];
+                            if let Some(rm) = rx_marker {
+                                hit.push(assign(rm, marker_read, l));
+                            }
+                            vec![branch(or(is_nong, is_glob), hit, vec![], l)]
+                        },
                         vec![],
                         l,
                     ),
@@ -8177,37 +8178,26 @@ fn append_string_char_code_at(
             assign(search_base, e.base(var(search_raw)), l),
             branch(
                 eq(e.decoded(var(search_base)), int(layout::KIND_REGEXP)),
-                vec![branch(
-                    // The marker is read only inside the seven-cell RegExp
-                    // header the kind check just authenticated. Exactly the
-                    // allocator-written `0` or `1` admits; any other marker
-                    // value keeps the managed TypeError. Marker `1` is
-                    // captured as the scalar global flag; nothing is read
-                    // from public rows and the lastIndex cell is not read.
-                    or(
-                        eq(
-                            e.read(add(var(search_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                            E::Float(0.0),
-                        ),
-                        eq(
-                            e.read(add(var(search_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                            E::Float(1.0),
-                        ),
-                    ),
-                    vec![
+                {
+                    let marker_read =
+                        e.read(add(var(search_base), int(layout::REGEXP_GLOBAL_OFFSET)));
+                    let is_nong = super::regexp::marker_is_nonglobal(
+                        marker_read.clone(),
+                        &extra_regexp_literals,
+                    );
+                    let is_glob = super::regexp::marker_is_global(
+                        marker_read.clone(),
+                        &extra_regexp_literals,
+                    );
+                    let mut hit = vec![
                         assign(search_found, E::Bool(true), l),
-                        assign(
-                            search_global,
-                            eq(
-                                e.read(add(var(search_base), int(layout::REGEXP_GLOBAL_OFFSET))),
-                                E::Float(1.0),
-                            ),
-                            l,
-                        ),
-                    ],
-                    vec![],
-                    l,
-                )],
+                        assign(search_global, is_glob.clone(), l),
+                    ];
+                    if let Some(rm) = rx_marker {
+                        hit.push(assign(rm, marker_read, l));
+                    }
+                    vec![branch(or(is_nong, is_glob), hit, vec![], l)]
+                },
                 vec![],
                 l,
             ),
@@ -8263,14 +8253,13 @@ fn append_string_char_code_at(
                     S::Let {
                         index: search_kernel,
                         declared_schema: None,
-                        expr: call(
+                        expr: super::regexp::dispatch_regexp_matcher(
                             h.regexp_matcher,
-                            vec![
-                                var(search_units),
-                                int(0),
-                                int(super::super::regexp_lowering::TRANSITION_LIMIT),
-                                int(super::super::regexp_lowering::SCRATCH_LIMIT),
-                            ],
+                            h.regexp_extra_base,
+                            &extra_regexp_literals,
+                            rx_marker,
+                            var(search_units),
+                            int(0),
                         ),
                         line: l,
                     },
@@ -8367,42 +8356,27 @@ fn append_string_char_code_at(
         let brand = vec![
             assign(match_base, e.base(var(match_raw)), l),
             branch(
-                and(
-                    eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
-                    // Marker 0 stays on the single-match arm. Marker 1 is the
-                    // admitted `/a/g` and takes the global count/fill arm.
-                    // Any other marker value keeps the managed TypeError.
-                    or(
-                        eq(
-                            e.read(add(
-                                var(match_base),
-                                int(layout::REGEXP_GLOBAL_OFFSET),
-                            )),
-                            E::Float(0.0),
-                        ),
-                        eq(
-                            e.read(add(
-                                var(match_base),
-                                int(layout::REGEXP_GLOBAL_OFFSET),
-                            )),
-                            E::Float(1.0),
-                        ),
-                    ),
-                ),
-                vec![
-                    assign(match_found, E::Bool(true), l),
-                    assign(
-                        match_global,
-                        eq(
-                            e.read(add(
-                                var(match_base),
-                                int(layout::REGEXP_GLOBAL_OFFSET),
-                            )),
-                            E::Float(1.0),
-                        ),
-                        l,
-                    ),
-                ],
+                eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
+                {
+                    let marker_read =
+                        e.read(add(var(match_base), int(layout::REGEXP_GLOBAL_OFFSET)));
+                    let is_nong = super::regexp::marker_is_nonglobal(
+                        marker_read.clone(),
+                        &extra_regexp_literals,
+                    );
+                    let is_glob = super::regexp::marker_is_global(
+                        marker_read.clone(),
+                        &extra_regexp_literals,
+                    );
+                    let mut hit = vec![
+                        assign(match_found, E::Bool(true), l),
+                        assign(match_global, is_glob.clone(), l),
+                    ];
+                    if let Some(rm) = rx_marker {
+                        hit.push(assign(rm, marker_read, l));
+                    }
+                    vec![branch(or(is_nong, is_glob), hit, vec![], l)]
+                },
                 vec![],
                 l,
             ),
@@ -8633,14 +8607,13 @@ fn append_string_char_code_at(
         // The element String publish into root entry 4 is the only such site;
         // the result Array stays in entry 7 and the regex in entry 1.
         let kernel_at = |start: E| {
-            call(
+            super::regexp::dispatch_regexp_matcher(
                 h.regexp_matcher,
-                vec![
-                    var(match_units),
-                    start,
-                    int(super::super::regexp_lowering::TRANSITION_LIMIT),
-                    int(super::super::regexp_lowering::SCRATCH_LIMIT),
-                ],
+                h.regexp_extra_base,
+                &extra_regexp_literals,
+                rx_marker,
+                var(match_units),
+                start,
             )
         };
         let mut reset_lastindex = vec![assign(match_base, e.base(var(match_raw)), l)];
@@ -8988,14 +8961,13 @@ fn append_string_char_code_at(
                     S::Let {
                         index: match_kernel,
                         declared_schema: None,
-                        expr: call(
+                        expr: super::regexp::dispatch_regexp_matcher(
                             h.regexp_matcher,
-                            vec![
-                                var(match_units),
-                                int(0),
-                                int(super::super::regexp_lowering::TRANSITION_LIMIT),
-                                int(super::super::regexp_lowering::SCRATCH_LIMIT),
-                            ],
+                            h.regexp_extra_base,
+                            &extra_regexp_literals,
+                            rx_marker,
+                            var(match_units),
+                            int(0),
                         ),
                         line: l,
                     },
@@ -9131,12 +9103,12 @@ fn append_string_char_code_at(
                         branch(
                             and(
                                 eq(e.decoded(var(match_base)), int(layout::KIND_REGEXP)),
-                                eq(
+                                super::regexp::marker_is_global(
                                     e.read(add(
                                         var(match_base),
                                         int(layout::REGEXP_GLOBAL_OFFSET),
                                     )),
-                                    E::Float(1.0),
+                                    &extra_regexp_literals,
                                 ),
                             ),
                             vec![
@@ -18060,6 +18032,15 @@ pub(crate) fn append(
             .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_lastindex.get())))
             .ok_or_else(|| lower.error(span, "regexp ignore-case kernel index overflow"))?;
     }
+    if !lower.extra_regexp_literals.borrow().is_empty() {
+        h.regexp_extra_base = start
+            .checked_add(ObjectHelpers::COUNT)
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_global.get())))
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_lastindex.get())))
+            .and_then(|i| i.checked_add(2 * u16::from(lower.needs_regexp_ignore.get())))
+            .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_multiline.get())))
+            .ok_or_else(|| lower.error(span, "extra regexp helper index overflow"))?;
+    }
     h.regexp_matcher = super::regexp::append_test_support(
         lower,
         ir,
@@ -18187,6 +18168,59 @@ pub(crate) fn append(
             "m",
             0,
         )?;
+    }
+    let extra_literals: Vec<(char, &'static str)> = lower.extra_regexp_literals.borrow().clone();
+    if !extra_literals.is_empty() {
+        let fold = h.regexp_matcher.checked_sub(1).ok_or_else(|| {
+            lower.error(span, "extra regexp kernel requires the shared fold")
+        })?;
+        for (idx, (ch, flags)) in extra_literals.into_iter().enumerate() {
+            let expected_matcher = h
+                .regexp_extra_base
+                .checked_add((idx as u16) * 2)
+                .ok_or_else(|| lower.error(span, "extra regexp kernel index overflow"))?;
+            let expected_value = expected_matcher
+                .checked_add(1)
+                .ok_or_else(|| lower.error(span, "extra regexp value index overflow"))?;
+            lower.reserve_private_locals(ir, span)?;
+            let matcher_flags = if flags == "i" { "i" } else { "" };
+            let kernel = match super::super::regexp_lowering::append_matcher(
+                ir,
+                &[ch as u16],
+                matcher_flags,
+                Some(fold),
+            ) {
+                Ok(kernel) => kernel,
+                Err(error) => {
+                    return Err(lower.error(span, &format!("RegExp extra kernel: {error}")));
+                }
+            };
+            lower.reserve_private_locals(ir, span)?;
+            if kernel != expected_matcher {
+                return Err(lower.error(
+                    span,
+                    "extra regexp kernel index disagreed with the reservation",
+                ));
+            }
+            let marker = super::regexp::extra_regexp_marker(idx, flags);
+            let value_helper = super::regexp::append_extra_value(
+                lower,
+                ir,
+                carrier_schema,
+                span,
+                stmts,
+                idx,
+                ch,
+                flags,
+                marker,
+            )?;
+            if value_helper != expected_value {
+                return Err(lower.error(
+                    span,
+                    "extra regexp value helper index disagreed with the reservation",
+                ));
+            }
+        }
     }
     Ok(h)
 }

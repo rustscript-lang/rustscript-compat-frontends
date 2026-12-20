@@ -398,6 +398,11 @@ pub(super) struct Lowerer<'a> {
     /// Admitted `/a/m`. Pattern `a` has no anchors, so the existing matcher is
     /// already correct; only the value helper (flags string `"m"`) is extra.
     pub(super) needs_regexp_multiline: std::cell::Cell<bool>,
+    /// Extra admitted single-character regexp literals beyond `/a/` (each entry
+    /// is `(pattern_char, canonical_flag)` with `pattern_char != 'a'`,
+    /// deduplicated in encounter order). Each distinct entry appends one
+    /// matcher kernel and one value helper right after `regexp_multiline_value`.
+    pub(super) extra_regexp_literals: std::cell::RefCell<Vec<(char, &'static str)>>,
     /// Set only while lowering a function that can publish a pending throw.
     /// Call sites consume callee `Err` into these slots; the single epilogue
     /// turns that completion into `Result::Err`.
@@ -5976,135 +5981,67 @@ impl Lowerer<'_> {
     /// runtime's shared value helper. The guest matcher is shared; no permanent
     /// intrinsic object and no second matcher is installed, and nothing is
     /// rooted through the carrier's empty Core array.
-    fn lower_regexp_literal(&mut self, literal: &ast::Regex) -> Result<Lowered, ParseError> {
-        if literal.exp.as_str() == "a" && matches!(literal.flags.as_str(), "" | "i" | "m") {
-            let objects = self.objects.ok_or_else(|| {
-                self.error(
-                    literal.span,
-                    "the admitted regexp test literal requires the object runtime",
-                )
-            })?;
-            let flags_text = literal.flags.as_str();
-            let helper = match flags_text {
-                "" => objects.regexp_value,
-                "i" => objects.regexp_ignore_value,
-                "m" => objects.regexp_multiline_value,
-                _ => unreachable!("validated flag set"),
-            };
-            let carrier = self.active_carrier(literal.span)?;
-            let line = self.line(literal.span);
-            // Charge the complete private metadata prototype and its managed
-            // environment once per literal, including every key and value.
-            // The instance keeps no own row while the private prototype takes
-            // the inherited `test` row as its fourth row, so the row charge
-            // moves between those two nodes and the literal total is unchanged.
-            // The method's own `length` row reuses its already charged
-            // one-row function capacity and the bootstrap `length` key String;
-            // both `lastIndex` accessor functions publish no `length` row.
-            // The extra `lastIndex` String, the `exec` String/method row and the
-            // two accessor functions are the only new nodes: sixteen nodes and
-            // 191 payload cells per literal, with the fifth prototype row
-            // moving the row charge inside the same prototype node.
-            for text in ["test", "a", flags_text, "source", "flags", "lastIndex", "exec"] {
-                self.charge_node_request(
-                    layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
-                    literal.span,
-                )?;
-            }
-            for capacity in [1, 0, 0, 0, 0, 1] {
-                self.charge_node_request(
-                    layout::FUNCTION_CELLS + capacity * layout::OBJECT_CELLS_PER_PROPERTY,
-                    literal.span,
-                )?;
-            }
-            self.charge_node_request(
-                layout::OBJECT_HEADER_CELLS + 5 * layout::OBJECT_CELLS_PER_PROPERTY,
-                literal.span,
-            )?;
-            // The instance header grew by the two private RegExp scalars, so
-            // its charge must match the real seven-cell allocation exactly.
-            self.charge_node_request(layout::REGEXP_HEADER_CELLS, literal.span)?;
-            self.charge_node_request(
-                layout::ENV_HEADER_CELLS + 3 * layout::ENV_CELLS_PER_ENTRY,
-                literal.span,
-            )?;
-            // The literal is a latent allocation: after an abrupt completion
-            // the whole helper call, its bind and both root writes are
-            // suppressed, so the escaping destination keeps a real typed
-            // Undefined placeholder instead of committing an object. The
-            // destination root entry is written once outside the conditional
-            // region, so the skipped arm only ever publishes that same static
-            // Undefined and never reads an uninitialized local.
-            let dest = self.slot(literal.span)?;
-            let mut outer: Vec<Stmt> = vec![Stmt::Let {
-                index: dest,
-                declared_schema: Some(value::schema()),
-                expr: value::undefined(),
-                line,
-            }];
-            // The destination is a fresh slot with no root entry yet, so the
-            // initial publication must not pass through the `has_root` guard:
-            // it reserves the entry and publishes the canonical empty cells
-            // through the same three-slot clear the retirement uses.
-            self.write_root_clear(dest, literal.span, &mut outer)?;
-            let mut taken: Vec<Stmt> = Vec::new();
-            let (slot, mut bind) = self.bind_temp(
-                Self::guest_call(helper, vec![Expr::Var(carrier)]),
-                literal.span,
-            )?;
-            taken.append(&mut bind);
-            taken.push(Stmt::Assign {
-                kind: vm::AssignmentKind::Set,
-                index: dest,
-                expr: Expr::Var(slot),
-                line,
-            });
-            self.refresh_root(dest, literal.span, &mut taken)?;
-            if let Some(normal) = self.pending_normal {
-                outer.push(Stmt::IfElse {
-                    condition: Expr::Var(normal),
-                    then_branch: taken,
-                    else_branch: Vec::new(),
-                    line,
-                });
-            } else {
-                outer.extend(taken);
-            }
-            return Ok(Lowered {
-                expr: Expr::Block {
-                    stmts: outer,
-                    expr: Box::new(Expr::Var(dest)),
-                },
-                kind: Kind::Object,
-                array_length: None,
-                owned_roots: vec![dest],
-            });
+    pub(super) fn register_extra_regexp(&self, ch: char, flags: &'static str) -> usize {
+        let mut list = self.extra_regexp_literals.borrow_mut();
+        if let Some(idx) = list.iter().position(|&(c, f)| c == ch && f == flags) {
+            idx
+        } else {
+            let idx = list.len();
+            list.push((ch, flags));
+            idx
         }
-        if literal.exp.as_str() != "a" || literal.flags.as_str() != "g" {
+    }
+
+    pub(super) fn extra_regexp_index(&self, ch: char, flags: &'static str) -> Option<usize> {
+        self.extra_regexp_literals
+            .borrow()
+            .iter()
+            .position(|&(c, f)| c == ch && f == flags)
+    }
+
+    fn lower_regexp_literal(&mut self, literal: &ast::Regex) -> Result<Lowered, ParseError> {
+        let Some((ch, flags_text)) = reference::admitted_regexp_literal(literal) else {
             return Err(self.error(
                 literal.span,
                 "unsupported JavaScript ES5 P0 primitive expression",
             ));
-        }
-        // The admitted `/a/g` literal is a real private KIND_REGEXP value whose
-        // inherited prototype and private environment are built by one guest
-        // value helper, exactly like the non-global literal. Charge every node
-        // that helper really allocates: seven Strings, six zero/one-row
-        // functions, the five-row private prototype, the seven-cell instance
-        // and the four-entry environment (16 nodes / 197 cells per literal).
-        let helper = self
-            .objects
-            .ok_or_else(|| {
-                self.error(
-                    literal.span,
-                    "the admitted regexp global literal requires the object runtime",
-                )
-            })?
-            .regexp_global_value;
-        debug_assert_ne!(helper, 0, "global literal helper must be appended");
+        };
+        let objects = self.objects.ok_or_else(|| {
+            self.error(
+                literal.span,
+                "the admitted regexp literal requires the object runtime",
+            )
+        })?;
+        let is_global = flags_text == "g";
+        let helper = if ch == 'a' {
+            match flags_text {
+                "" => objects.regexp_value,
+                "g" => {
+                    debug_assert_ne!(objects.regexp_global_value, 0, "global literal helper must be appended");
+                    objects.regexp_global_value
+                }
+                "i" => objects.regexp_ignore_value,
+                "m" => objects.regexp_multiline_value,
+                _ => unreachable!("validated flag set"),
+            }
+        } else {
+            let idx = self.extra_regexp_index(ch, flags_text).ok_or_else(|| {
+                self.error(literal.span, "missing extra regexp literal value helper")
+            })?;
+            debug_assert_ne!(objects.regexp_extra_base, 0, "extra regexp helpers must be appended");
+            objects
+                .regexp_extra_base
+                .checked_add((idx as u16) * 2 + 1)
+                .ok_or_else(|| self.error(literal.span, "extra regexp value helper index overflow"))?
+        };
         let carrier = self.active_carrier(literal.span)?;
         let line = self.line(literal.span);
-        for text in ["test", "a", "g", "source", "flags", "lastIndex", "exec"] {
+        let source_text = literal.exp.as_str();
+        // Charge the complete private metadata prototype and its managed
+        // environment once per literal, including every key and value:
+        // seven Strings, six zero/one-row functions, the five-row private
+        // prototype, the seven-cell instance and the 3- or 4-entry environment.
+        for text in ["test", source_text, flags_text, "source", "flags", "lastIndex", "exec"] {
             self.charge_node_request(
                 layout::STRING_HEADER_CELLS + text.encode_utf16().count() as i64,
                 literal.span,
@@ -6121,8 +6058,9 @@ impl Lowerer<'_> {
             literal.span,
         )?;
         self.charge_node_request(layout::REGEXP_HEADER_CELLS, literal.span)?;
+        let env_entries = if is_global { 4 } else { 3 };
         self.charge_node_request(
-            layout::ENV_HEADER_CELLS + 4 * layout::ENV_CELLS_PER_ENTRY,
+            layout::ENV_HEADER_CELLS + env_entries * layout::ENV_CELLS_PER_ENTRY,
             literal.span,
         )?;
         // The literal is a latent allocation: after an abrupt completion the
@@ -6476,9 +6414,6 @@ impl Lowerer<'_> {
             return Err(refused());
         };
         let units = self.decode_string_token(literal.span)?;
-        if units != [98, 111, 111, 109] {
-            return Err(refused());
-        }
         let intrinsics = self.intrinsics.ok_or_else(|| {
             self.error(
                 span,
@@ -7708,6 +7643,7 @@ helper_construct: None,
         needs_regexp_lastindex: std::cell::Cell::new(false),
         needs_regexp_ignore: std::cell::Cell::new(false),
         needs_regexp_multiline: std::cell::Cell::new(false),
+        extra_regexp_literals: std::cell::RefCell::new(Vec::new()),
         pending_normal: None,
         pending_completion: None,
         pending_payload: None,
@@ -8250,6 +8186,7 @@ helper_construct: None,
         needs_regexp_lastindex: std::cell::Cell::new(false),
         needs_regexp_ignore: std::cell::Cell::new(false),
         needs_regexp_multiline: std::cell::Cell::new(false),
+        extra_regexp_literals: std::cell::RefCell::new(Vec::new()),
         pending_normal: None,
         pending_completion: None,
         pending_payload: None,
@@ -8749,6 +8686,10 @@ helper_construct: None,
             .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_ignore.get())))
             .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_ignore.get())))
             .and_then(|i| i.checked_add(u16::from(lower.needs_regexp_multiline.get())))
+            .and_then(|i| {
+                let extra = u16::try_from(lower.extra_regexp_literals.borrow().len()).ok()?;
+                i.checked_add(extra.checked_mul(2)?)
+            })
             .ok_or_else(|| lower.error(probe_span, "object runtime index space exhausted"))?;
         lower.helper_dispatch = Some(reserved_dispatch);
         let objects = super::prelude::object::append(

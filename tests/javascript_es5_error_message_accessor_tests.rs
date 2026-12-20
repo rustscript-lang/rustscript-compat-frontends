@@ -199,3 +199,20 @@ if (!o.hasOwnProperty('message')) hits = hits + 64;
 hits;
 "#), 127);
 }
+
+#[test]
+fn error_new_expression_as_member_base_and_argument() {
+    let actual = run_mask(r#"
+function readName(err) { return err.name; }
+var hits = 0;
+if ((new Error('x')).name === 'Error') { hits = hits + 1; }
+if ((new TypeError('y')).message === 'y') { hits = hits + 2; }
+var e = new Error('z');
+if (e.name === 'Error') { hits = hits + 4; }
+if (e.message === 'z') { hits = hits + 32; }
+if (((new Error('w')).stack === undefined) === false) { hits = hits + 8; }
+if (readName(new Error('x')) === 'Error') { hits = hits + 16; }
+hits;
+"#);
+    assert_eq!(actual, 63);
+}
