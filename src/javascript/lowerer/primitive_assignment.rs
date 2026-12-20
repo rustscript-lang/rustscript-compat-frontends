@@ -815,6 +815,12 @@ impl Lowerer<'_> {
                 Ok(slot)
             }
             super::reference::NameHit::Local(id) => {
+                if self.globals.source_entry(id).is_some() || self.closures.is_captured(id) {
+                    let expr = super::reference::load_captured_binding_expr(self, id, span)?;
+                    let (slot, saved) = self.bind_evaluation(expr, kind, span)?;
+                    stmts.extend(saved);
+                    return Ok(slot);
+                }
                 let binding = *self.binding_slots.get(&id).ok_or_else(|| {
                     self.error(span, "P3 binding was collected but not instantiated")
                 })?;
@@ -822,10 +828,12 @@ impl Lowerer<'_> {
                 stmts.extend(saved);
                 Ok(slot)
             }
-            super::reference::NameHit::Outer(_) => Err(self.error(
-                span,
-                &format!("P4 free-variable capture of '{name}' is outside this closed subset"),
-            )),
+            super::reference::NameHit::Outer(id) => {
+                let expr = super::reference::load_captured_binding_expr(self, id, span)?;
+                let (slot, saved) = self.bind_evaluation(expr, kind, span)?;
+                stmts.extend(saved);
+                Ok(slot)
+            }
             _ => Err(self.error(span, &format!("unknown local '{name}'"))),
         }
     }

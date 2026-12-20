@@ -501,7 +501,7 @@ pub(crate) fn append_dispatch(
         ),
     ];
     let checked = e.integer()?;
-    if e.lower.globals.shared {
+    if e.lower.globals.shared || e.lower.closures.active() {
         callable.push(assert_stmt(
             and(not(lt(var(env), int(0))), lt(var(env), int(4096))),
             line,
@@ -533,7 +533,9 @@ pub(crate) fn append_dispatch(
                     *function,
                     vec![
                         var(carrier),
-                        if let Some(global) = e.lower.global_helpers {
+                        if let Some(closure) = e.lower.closure_helpers {
+                            call(closure.pack, vec![var(carrier), var(env), var(generation)])
+                        } else if let Some(global) = e.lower.global_helpers {
                             call(global.pack, vec![var(carrier), var(env), var(generation)])
                         } else {
                             var(env)

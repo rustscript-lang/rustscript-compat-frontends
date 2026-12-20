@@ -168,6 +168,9 @@ pub(super) struct Lowerer<'a> {
     pub(super) globals: super::global_binding::Plan,
     pub(super) global_helpers: Option<super::prelude::global_binding::Helpers>,
     pub(super) global_env: Option<u16>,
+    pub(super) closures: super::closure::Plan,
+    pub(super) closure_helpers: Option<super::prelude::closure_env::Helpers>,
+    pub(super) current_env: Option<u16>,
     pub(super) source: &'a str,
     pub(super) source_id: u32,
     pub(super) base: u32,
@@ -7285,6 +7288,100 @@ impl Lowerer<'_> {
         Ok(())
     }
 
+    pub(super) fn initialize_scope_environment(
+        &mut self,
+        scope: scope::ScopeId,
+        span: swc_common::Span,
+        out: &mut Vec<Stmt>,
+    ) -> Result<u16, ParseError> {
+        let carrier = self.active_carrier(span)?;
+        let frame = self.active_frame(span)?;
+        let helpers = self.heap_ref(span)?.helpers;
+        let closure = self
+            .closure_helpers
+            .ok_or_else(|| self.error(span, "closure environment helpers unavailable"))?;
+        let env = self.slot(span)?;
+        let entry = self.entry_for(env, span)?;
+        let line = self.line(span);
+        let n = self.closures.scope_entry_count(scope);
+        let born = self.begin_node(
+            carrier,
+            layout::ENV_HEADER_CELLS + layout::ENV_CELLS_PER_ENTRY * n,
+            layout::KIND_ENVIRONMENT,
+            span,
+            line,
+            out,
+        )?;
+        let (parent_slot, parent_gen) = if let Some(parent) = self.current_env {
+            (
+                Self::guest_call(closure.slot, vec![Expr::Var(parent)]),
+                Self::guest_call(closure.generation, vec![Expr::Var(parent)]),
+            )
+        } else {
+            (Expr::Int(0), Expr::Int(0))
+        };
+        for (offset, payload) in [(2, Expr::Int(n)), (3, parent_slot), (4, parent_gen)] {
+            self.emit_cell_write(
+                carrier,
+                Expr::Add(Box::new(Expr::Var(born.base)), Box::new(Expr::Int(offset))),
+                Self::as_number(payload),
+                span,
+                line,
+                out,
+            )?;
+        }
+        // Raw extents may be reused: every counted entry starts as Undefined
+        // (tag 0, number 0.0, flag 0, ref_slot 0, generation 0) before publish.
+        for position in 0..n {
+            for offset in 0..5 {
+                self.emit_cell_write(
+                    carrier,
+                    Expr::Add(
+                        Box::new(Expr::Var(born.base)),
+                        Box::new(Expr::Int(layout::ENV_HEADER_CELLS + position * 5 + offset)),
+                    ),
+                    Expr::Float(0.0),
+                    span,
+                    line,
+                    out,
+                )?;
+            }
+        }
+        let ack = self.slot(span)?;
+        out.push(Stmt::Let {
+            index: ack,
+            declared_schema: Some(TypeSchema::Int),
+            expr: Self::guest_call(
+                helpers.node_publish_edge,
+                vec![
+                    Expr::Var(carrier),
+                    Expr::Var(born.slot),
+                    Expr::Var(born.generation),
+                    Expr::Var(born.base),
+                    Expr::Var(frame),
+                    Expr::Int(i64::from(entry)),
+                    Expr::Int(layout::ROOT_INTERNAL),
+                ],
+            ),
+            line,
+        });
+        out.push(Stmt::Let {
+            index: env,
+            declared_schema: Some(TypeSchema::Int),
+            expr: Self::guest_call(
+                closure.pack,
+                vec![
+                    Expr::Var(carrier),
+                    Expr::Var(born.slot),
+                    Expr::Var(born.generation),
+                ],
+            ),
+            line,
+        });
+        self.current_env = Some(env);
+        Ok(env)
+    }
+
     fn lower_array_expr(&mut self, literal: &ast::ArrayLit) -> Result<Lowered, ParseError> {
         let mut stmts = Vec::new();
         let published = lower_array_binding(self, "", literal, literal.span, &mut stmts, true)?;
@@ -7389,7 +7486,21 @@ impl Lowerer<'_> {
                     Box::new(Expr::Var(newborn.base)),
                     Box::new(Expr::Int(offset)),
                 ),
-                Self::as_number(if self.globals.shared && (offset == 6 || offset == 7) {
+                Self::as_number(if self.closures.active() && (offset == 6 || offset == 7) {
+                    if let Some(env) = self.current_env {
+                        let helpers = self.closure_helpers.expect("closure helpers");
+                        Self::guest_call(
+                            if offset == 6 {
+                                helpers.slot
+                            } else {
+                                helpers.generation
+                            },
+                            vec![Expr::Var(env)],
+                        )
+                    } else {
+                        Expr::Int(0)
+                    }
+                } else if self.globals.shared && (offset == 6 || offset == 7) {
                     let helpers = self.global_helpers.expect("shared helpers");
                     Self::guest_call(
                         if offset == 6 {
@@ -7607,6 +7718,9 @@ fn lower_primitive(
         globals: super::global_binding::Plan::default(),
         global_helpers: None,
         global_env: None,
+        closures: super::closure::Plan::default(),
+        closure_helpers: None,
+        current_env: None,
         source,
         source_id,
         base,
@@ -7718,6 +7832,7 @@ helper_construct: None,
         utf16_inits: utf16_init::Utf16InitPool::default(),
     };
     lower.globals = super::global_binding::prepare(&mut lower.graph, script);
+    lower.closures = super::closure::plan(&lower.graph, &lower.globals, script);
     lower.active_scope = lower.graph.script;
     // Resolve names through the ordinary binding graph before choosing the
     // heap-free route. Bare intrinsic values are real objects; a shadowed
@@ -8144,6 +8259,9 @@ fn lower_with_realm(
         globals: super::global_binding::Plan::default(),
         global_helpers: None,
         global_env: None,
+        closures: super::closure::Plan::default(),
+        closure_helpers: None,
+        current_env: None,
         source,
         source_id,
         base,
@@ -8260,6 +8378,7 @@ helper_construct: None,
         utf16_inits: utf16_init::Utf16InitPool::default(),
     };
     lower.globals = super::global_binding::prepare(&mut lower.graph, script);
+    lower.closures = super::closure::plan(&lower.graph, &lower.globals, script);
     lower.active_scope = lower.graph.script;
     let script_strict = lower.script_strict(script);
     lower.enclosing_strict = script_strict;
@@ -8643,6 +8762,15 @@ helper_construct: None,
                 &mut statements,
             )?);
         }
+        if lower.closures.active() {
+            lower.closure_helpers = Some(super::prelude::closure_env::append(
+                &mut lower,
+                &mut base_ir,
+                &carrier_schema,
+                probe_span,
+                &mut statements,
+            )?);
+        }
         if lower.helper_string_concat.is_some() || lower.helper_string_compare.is_some() {
             // Reused bridge entries skip their own append-time slot sync. The
             // intervening concat/intrinsic declarations must dominate both
@@ -8946,6 +9074,9 @@ helper_construct: None,
     let mut body = Vec::new();
     if lower.globals.shared {
         lower.initialize_global_environment(probe_span, &mut body)?;
+        if lower.closures.active() {
+            lower.current_env = lower.global_env;
+        }
     }
     reference::lower_script_statements(&mut lower, &script.body, &mut body)?;
     // Prefix the script frame entry with the full capacity now known, then
@@ -9243,7 +9374,45 @@ fn append_source_function(
     lower.pending_completion = None;
     lower.pending_payload = None;
     let saved_global_env = lower.global_env;
-    if lower.globals.shared {
+    let saved_current_env = lower.current_env;
+    if lower.closures.active() {
+        let has_enclosing =
+            lower
+                .closures
+                .has_enclosing_env(&lower.graph, fn_scope, lower.globals.shared);
+        lower.current_env = has_enclosing.then_some(param_env);
+        if lower.globals.shared {
+            let hops = lower
+                .closures
+                .hops_to_global_from_param_env(&lower.graph, fn_scope);
+            let closure = lower.closure_helpers.expect("closure helpers");
+            let mut cursor = param_env;
+            for _ in 0..hops {
+                let next = lower.slot(collected.span)?;
+                body_stmts.push(Stmt::Let {
+                    index: next,
+                    declared_schema: Some(TypeSchema::Int),
+                    expr: Lowerer::guest_call(
+                        closure.parent,
+                        vec![Expr::Var(param_carrier), Expr::Var(cursor)],
+                    ),
+                    line,
+                });
+                cursor = next;
+            }
+            lower.global_env = Some(cursor);
+            let checked = lower.slot(collected.span)?;
+            body_stmts.push(Stmt::Let {
+                index: checked,
+                declared_schema: Some(TypeSchema::Int),
+                expr: Lowerer::guest_call(
+                    lower.global_helpers.expect("shared helpers").checked,
+                    vec![Expr::Var(param_carrier), Expr::Var(cursor)],
+                ),
+                line,
+            });
+        }
+    } else if lower.globals.shared {
         lower.global_env = Some(param_env);
         let checked = lower.slot(collected.span)?;
         body_stmts.push(Stmt::Let {
@@ -9260,6 +9429,7 @@ fn append_source_function(
     #[cfg(test)]
     type_error_kind_tests::observe(lower);
     lower.global_env = saved_global_env;
+    lower.current_env = saved_current_env;
     lower.pending_normal = saved_pending.0;
     lower.pending_completion = saved_pending.1;
     lower.pending_payload = saved_pending.2;
@@ -9657,6 +9827,13 @@ pub(super) fn lower_array_binding(
         reference::release_consumed_roots(lower, &owned_elements, slot, span, statements)?;
         if lower.globals.source_entry(id).is_some() {
             reference::store_shared_source_binding(lower, id, Expr::Var(slot), span, statements)?;
+            lower.bindings.insert(name.to_owned(), (slot, Kind::Dynamic));
+            lower.binding_kinds.insert(id, Kind::Dynamic);
+            lower.array_names.remove(name);
+            lower.array_lengths.remove(name);
+            lower.array_length_ids.remove(&id);
+        } else if lower.closures.is_captured(id) {
+            reference::store_captured_binding(lower, id, Expr::Var(slot), span, statements)?;
             lower.bindings.insert(name.to_owned(), (slot, Kind::Dynamic));
             lower.binding_kinds.insert(id, Kind::Dynamic);
             lower.array_names.remove(name);

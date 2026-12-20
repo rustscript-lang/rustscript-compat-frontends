@@ -11,6 +11,7 @@ pub(crate) mod arguments_object;
 pub(crate) mod array_buffer;
 pub(crate) mod typed_array;
 pub(crate) mod array_constructor;
+pub(super) mod closure_env;
 pub(crate) mod construct;
 pub(super) mod date;
 pub(super) mod date_exact;
