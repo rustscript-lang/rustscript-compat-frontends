@@ -826,9 +826,10 @@ pub(crate) fn append(
         ),
     ];
     // Borrowed `o.f("1")` passes a foreign object. `Number.parseInt(...)` passes
-    // the Number carrier; bare and extracted calls pass undefined. Reject only
-    // the foreign object through the existing guest TypeError and skip the slow
-    // frame so that error remains the return value.
+    // the Number carrier and `globalThis.parseInt(...)` on a mutable global
+    // property passes the globalThis object; bare and extracted calls pass
+    // undefined. Reject only the foreign object through the existing guest
+    // TypeError and skip the slow frame so that error remains the return value.
     let type_error = e.lower.intrinsics.expect("intrinsics").type_error;
     let reject = vec![
         assign(
@@ -839,25 +840,45 @@ pub(crate) fn append(
         assign(active, E::Bool(false), l),
         assign(skip_slow, E::Bool(true), l),
     ];
-    if e.lower.number_namespace_used.get() {
-        let number_obj = e.boxed()?;
+    let allow_number = e.lower.number_namespace_used.get();
+    let allow_global = e.lower.global_this_used.get();
+    if allow_number || allow_global {
         let root_fn = e.lower.intrinsics.expect("intrinsics").root;
-        let number_root = super::intrinsics::number_namespace_root(e.lower);
+        let mut check = Vec::new();
+        let mut foreign = None;
+        if allow_number {
+            let number_obj = e.boxed()?;
+            let number_root = super::intrinsics::number_namespace_root(e.lower);
+            check.push(assign(
+                number_obj,
+                call(root_fn, vec![var(c), int(number_root)]),
+                l,
+            ));
+            foreign = Some(not(value::strict_equal_flag(receiver, number_obj, None)));
+        }
+        if allow_global {
+            let global_obj = e.boxed()?;
+            let global_root = super::intrinsics::global_this_root(e.lower);
+            check.push(assign(
+                global_obj,
+                call(root_fn, vec![var(c), int(global_root)]),
+                l,
+            ));
+            let not_global = not(value::strict_equal_flag(receiver, global_obj, None));
+            foreign = Some(match foreign {
+                Some(prev) => and(prev, not_global),
+                None => not_global,
+            });
+        }
+        check.push(branch(
+            foreign.expect("allowed receiver"),
+            reject,
+            vec![],
+            l,
+        ));
         body.push(branch(
             and(var(first_string), tag_is(var(receiver), value::OBJECT)),
-            vec![
-                assign(
-                    number_obj,
-                    call(root_fn, vec![var(c), int(number_root)]),
-                    l,
-                ),
-                branch(
-                    not(value::strict_equal_flag(receiver, number_obj, None)),
-                    reject,
-                    vec![],
-                    l,
-                ),
-            ],
+            check,
             vec![],
             l,
         ));

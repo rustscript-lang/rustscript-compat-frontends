@@ -2,6 +2,22 @@
 use pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source;
 use vm::{Value, Vm, VmStatus};
 
+fn parse(source: &str) -> Result<vm::FrontendIr, vm::ParseError> {
+    let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    let context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: None,
+        phase: vm::compiler::ParsePhase::Standalone,
+        host_api_catalog: Some(&catalog),
+        imports: &[],
+    };
+    vm::SourcePlugin::parse_source(
+        &pd_vm_compat_frontends::JAVASCRIPT_ES5_PLUGIN,
+        source,
+        &context,
+    )
+}
+
 fn execute(source: &str) -> Value {
     let mut machine: Vm = compile_javascript_es5_source(source)
         .unwrap_or_else(|error| panic!("source must compile: {source}\n{error:?}"));
@@ -208,4 +224,137 @@ fn global_object_callee_json_stringify() {
 #[test]
 fn global_object_callee_uri_function() {
     assert_guest_bool("globalThis.encodeURIComponent('a b') === 'a%20b'", true);
+}
+
+#[test]
+fn global_object_for_in_does_not_demand_realm() {
+    let ir = parse("var names=''; for(var k in globalThis) names=names+k+','; names;")
+        .expect("static globalThis for-in compiles");
+    assert!(
+        !ir.functions.iter().any(|f| {
+            f.name == "__compat_es5_intrinsic_bootstrap" || f.name == "__compat_es5_intrinsic_root"
+        }),
+        "static for-in over globalThis must not demand the ordinary realm or globalThis object"
+    );
+    let mentioned = parse("globalThis;").expect("globalThis compiles");
+    assert!(
+        mentioned
+            .functions
+            .iter()
+            .any(|f| f.name == "__compat_es5_intrinsic_bootstrap"),
+        "control: direct globalThis mention must install the ordinary realm"
+    );
+}
+
+#[test]
+fn global_object_numeric_delete_read_and_call() {
+    // Pinned mquickjs 6d4d7eb6: deleting the globalThis property removes the member
+    // while bare identifier lookup continues to resolve the builtin function.
+    assert_guest_bool(
+        "var d = delete globalThis.parseInt; d === true && typeof globalThis.parseInt === 'undefined' && globalThis.parseInt === undefined",
+        true,
+    );
+    assert_guest_bool(
+        "var d = delete globalThis.parseInt; d === true && typeof globalThis.parseInt === 'undefined' && typeof parseInt === 'function'",
+        true,
+    );
+    assert_guest_bool(
+        "var before = parseInt('3'); var d = delete globalThis.parseInt; before === 3 && d === true && typeof globalThis.parseInt === 'undefined' && typeof parseInt === 'function' && parseInt('3') === 3",
+        true,
+    );
+    assert_guest_bool(
+        "delete globalThis.parseInt; var name = ''; try { globalThis.parseInt('3'); } catch (e) { name = e.name; } name === 'TypeError'",
+        true,
+    );
+    assert_guest_bool(
+        "var d = delete globalThis.parseFloat; var name = ''; try { globalThis.parseFloat('3.5'); } catch (e) { name = e.name; } d === true && typeof globalThis.parseFloat === 'undefined' && typeof parseFloat === 'function' && name === 'TypeError'",
+        true,
+    );
+    assert_guest_bool(
+        "var d = delete globalThis.isNaN; var name = ''; try { globalThis.isNaN(NaN); } catch (e) { name = e.name; } d === true && typeof globalThis.isNaN === 'undefined' && typeof isNaN === 'function' && name === 'TypeError'",
+        true,
+    );
+    assert_guest_bool(
+        "var d = delete globalThis.isFinite; var name = ''; try { globalThis.isFinite(1); } catch (e) { name = e.name; } d === true && typeof globalThis.isFinite === 'undefined' && typeof isFinite === 'function' && name === 'TypeError'",
+        true,
+    );
+    assert_guest_bool(
+        "var d = delete globalThis['parseInt']; d === true && typeof globalThis.parseInt === 'undefined'",
+        true,
+    );
+    assert_guest_bool(
+        "var g = globalThis; var d = delete g.parseInt; d === true && typeof globalThis.parseInt === 'undefined'",
+        true,
+    );
+}
+
+#[test]
+fn global_object_numeric_replacement_and_order() {
+    assert_guest_bool(
+        "function replacement(n) { return n + 1; } globalThis.parseInt = replacement; globalThis.parseInt(41) === 42 && parseInt(41) === 42",
+        true,
+    );
+    // Pinned mquickjs 6d4d7eb6: delete then overwrite updates the member without re-binding bare parseInt.
+    assert_guest_bool(
+        "function replacement(n) { return n + 1; } delete globalThis.parseInt; globalThis.parseInt = replacement; globalThis.parseInt(41) === 42 && parseInt('41') === 41",
+        true,
+    );
+    // Pinned mquickjs 6d4d7eb6: overwrite then delete leaves the member undefined and bare parseInt bound to replacement.
+    assert_guest_bool(
+        "function replacement(n) { return n + 1; } globalThis.parseInt = replacement; delete globalThis.parseInt; typeof globalThis.parseInt === 'undefined' && typeof parseInt === 'function' && parseInt(41) === 42",
+        true,
+    );
+    assert_guest_bool(
+        "globalThis.parseInt = 7; var name = ''; try { globalThis.parseInt('3'); } catch (e) { name = e.name; } globalThis.parseInt === 7 && name === 'TypeError'",
+        true,
+    );
+}
+
+#[test]
+fn global_object_numeric_temporal_paths() {
+    assert_guest_bool(
+        "var before = globalThis.parseInt('3'); var d = delete globalThis.parseInt; var name = ''; try { globalThis.parseInt('3'); } catch (e) { name = e.name; } before === 3 && d === true && typeof globalThis.parseInt === 'undefined' && name === 'TypeError'",
+        true,
+    );
+    assert_guest_bool(
+        "if (false) delete globalThis.parseInt; globalThis.parseInt('3') === 3",
+        true,
+    );
+    assert_guest_bool(
+        "if (false) delete globalThis.parseFloat; globalThis.parseFloat('3.5') === 3.5",
+        true,
+    );
+    assert_guest_bool(
+        "var f = globalThis.parseInt; var d = delete globalThis.parseInt; d === true && typeof globalThis.parseInt === 'undefined' && f('3') === 3",
+        true,
+    );
+    assert_guest_bool(
+        "function replacement(n) { return n + 1; } var f = globalThis.parseInt; globalThis.parseInt = replacement; f('3') === 3 && globalThis.parseInt(41) === 42",
+        true,
+    );
+    // Existing Compat contract: borrowed foreign object receiver still throws TypeError.
+    assert_guest_bool(
+        "globalThis; var o = { f: parseInt }; var name = ''; try { o.f('3'); } catch (e) { name = e.name; } name === 'TypeError'",
+        true,
+    );
+}
+
+#[test]
+fn global_object_numeric_demand_preserved() {
+    let quiet = parse("1;").expect("1; compiles");
+    assert!(
+        !quiet
+            .functions
+            .iter()
+            .any(|f| f.name == "__compat_es5_intrinsic_bootstrap"),
+        "plain script must not install the ordinary realm"
+    );
+    let deleted = parse("delete globalThis.parseInt;").expect("delete compiles");
+    assert!(
+        deleted
+            .functions
+            .iter()
+            .any(|f| f.name == "__compat_es5_intrinsic_bootstrap"),
+        "delete globalThis.parseInt must install the ordinary realm"
+    );
 }

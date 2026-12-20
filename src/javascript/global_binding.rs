@@ -159,6 +159,32 @@ impl Scan<'_> {
             }
         }
     }
+
+    fn global_numeric_member(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        write: bool,
+        span: Span,
+        proof: bool,
+    ) {
+        let Some(i) = index(name).filter(|i| (2..6).contains(i)) else {
+            return;
+        };
+        let bit = 1 << i;
+        if scope != self.g.script {
+            self.deferred_access |= bit;
+        }
+        if write {
+            self.plan.mutated |= bit;
+            self.first[i as usize].get_or_insert(span);
+            if proof && scope == self.g.script {
+                self.defined |= bit;
+            }
+        } else if scope != self.g.script || self.defined & bit == 0 {
+            self.plan.initial |= bit;
+        }
+    }
     fn function(&mut self, f: &a::Function) {
         if let Some(&s) = self.g.function_scopes.get(&(f.span.lo.0, f.span.hi.0))
             && let Some(b) = &f.body
@@ -303,11 +329,12 @@ impl Scan<'_> {
                         self.source_property_writes.insert(id);
                     }
                     self.member(m, s, proof);
-                    if global_this_value
-                        && let Some(prop_name) = Self::member_static_prop(m)
-                        && canonical(self.g, s, &prop_name).is_some()
-                    {
-                        self.access(s, &prop_name, true, x.span, proof);
+                    if global_this_value && let Some(prop_name) = Self::member_static_prop(m) {
+                        if canonical(self.g, s, &prop_name).is_some() {
+                            self.access(s, &prop_name, true, x.span, proof);
+                        } else {
+                            self.global_numeric_member(s, &prop_name, true, x.span, proof);
+                        }
                     }
                 }
                 self.expr(&x.right, s, proof);
@@ -320,7 +347,13 @@ impl Scan<'_> {
                 }
             }
             a::Expr::Fn(f) => self.function(&f.function),
-            a::Expr::Member(m) => self.member(m, s, proof),
+            a::Expr::Member(m) => {
+                let global_this_value = self.is_global_this_value(&m.obj, s);
+                self.member(m, s, proof);
+                if global_this_value && let Some(prop_name) = Self::member_static_prop(m) {
+                    self.global_numeric_member(s, &prop_name, false, m.span, proof);
+                }
+            }
             a::Expr::Call(c) => {
                 if let a::Callee::Expr(e) = &c.callee {
                     self.expr(e, s, proof);
@@ -329,7 +362,24 @@ impl Scan<'_> {
                     self.expr(&arg.expr, s, proof);
                 }
             }
-            a::Expr::Unary(u) => self.expr(&u.arg, s, proof),
+            a::Expr::Unary(u) => {
+                if u.op == a::UnaryOp::Delete {
+                    let mut target = u.arg.as_ref();
+                    while let a::Expr::Paren(p) = target {
+                        target = p.expr.as_ref();
+                    }
+                    if let a::Expr::Member(m) = target {
+                        let global_this_value = self.is_global_this_value(&m.obj, s);
+                        self.member(m, s, proof);
+                        if global_this_value && let Some(prop_name) = Self::member_static_prop(m) {
+                            self.global_numeric_member(s, &prop_name, false, m.span, false);
+                            self.global_numeric_member(s, &prop_name, true, u.span, false);
+                        }
+                        return;
+                    }
+                }
+                self.expr(&u.arg, s, proof);
+            }
             a::Expr::Update(u) => {
                 if let a::Expr::Ident(ident) = u.arg.as_ref()
                     && let Some(id) = self.binding(s, ident.sym.as_str())
@@ -533,6 +583,50 @@ mod tests {
             assert_eq!(plan.count(), entry);
             eprintln!(
                 "URI123_OWNER source={source:?} mutated={mutated} initial={initial} shared={shared} count={entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn global_this_numeric_delete_and_member_read_masks() {
+        for (source, mutated, initial, shared) in [
+            ("globalThis.parseInt('42');", 0u16, 0u16, false),
+            ("delete globalThis.parseInt;", 1 << 2, 1 << 2, false),
+            (
+                "if(false) delete globalThis.parseInt; globalThis.parseInt('3');",
+                1 << 2,
+                1 << 2,
+                false,
+            ),
+            (
+                "var f=globalThis.parseInt; globalThis.parseInt=1;",
+                1 << 2,
+                1 << 2,
+                false,
+            ),
+            (
+                "globalThis.parseInt=1; delete globalThis.parseInt;",
+                1 << 2,
+                0,
+                false,
+            ),
+            (
+                "function f(){return globalThis.parseInt('3');} delete globalThis.parseInt;",
+                1 << 2,
+                1 << 2,
+                true,
+            ),
+            ("delete globalThis.parseFloat;", 1 << 3, 1 << 3, false),
+            ("delete globalThis.isNaN;", 1 << 4, 1 << 4, false),
+            ("delete globalThis.isFinite;", 1 << 5, 1 << 5, false),
+        ] {
+            let (script, base) = crate::javascript::parser::parse_script(source, 0).unwrap();
+            let mut graph = crate::javascript::scope::build(&script, source, 0, base).unwrap();
+            let plan = prepare(&mut graph, &script);
+            assert_eq!(
+                (plan.mutated, plan.initial & plan.mutated, plan.shared),
+                (mutated, initial, shared),
+                "{source}"
             );
         }
     }
