@@ -1,6 +1,6 @@
 //! Canonical owners and bounded initializedness for writable global names.
-use super::scope::{Binding, BindingId, ScopeGraph, ScopeId};
-use std::collections::HashSet;
+use super::scope::{Binding, BindingId, ScopeGraph, ScopeId, ScopeKind};
+use std::collections::{HashMap, HashSet, VecDeque};
 use swc_common::Span;
 use swc_ecma_ast as a;
 
@@ -92,9 +92,16 @@ struct Scan<'a> {
     first: [Option<Span>; NAMES.len()],
     defined: u16,
     global_this_aliases: HashSet<BindingId>,
-    deferred_aliases: HashSet<BindingId>,
     used_aliases: HashSet<BindingId>,
     deferred_functions: Vec<&'a a::Function>,
+    fn_indices: HashMap<usize, usize>,
+    fn_decls: HashMap<BindingId, Vec<usize>>,
+    reassigned_fn_bindings: HashSet<BindingId>,
+    any_script_fn_reassigned: bool,
+    called_functions: HashSet<usize>,
+    queued_calls: HashSet<(usize, Vec<BindingId>)>,
+    call_worklist: VecDeque<(usize, Vec<BindingId>)>,
+    fn_created_outer_aliases: HashSet<BindingId>,
     source_property_writes: HashSet<BindingId>,
 }
 impl<'a> Scan<'a> {
@@ -218,32 +225,372 @@ impl<'a> Scan<'a> {
             self.plan.initial |= bit;
         }
     }
-    fn function(&mut self, f: &'a a::Function) {
-        if !self.deferred_functions.iter().any(|existing| std::ptr::eq(*existing, f)) {
-            self.deferred_functions.push(f);
-        }
-    }
-    fn scan_deferred_functions(&mut self) {
-        self.deferred_aliases
-            .extend(self.global_this_aliases.iter().copied());
+    fn variable_owner(&self, mut scope: ScopeId) -> ScopeId {
         loop {
-            let before_aliases = self.deferred_aliases.len();
-            let before_fns = self.deferred_functions.len();
-            for idx in 0..before_fns {
-                let f = self.deferred_functions[idx];
-                if let Some(&s) = self.g.function_scopes.get(&(f.span.lo.0, f.span.hi.0))
-                    && let Some(b) = &f.body
-                {
-                    self.global_this_aliases = self.deferred_aliases.clone();
-                    self.list(&b.stmts, s, false);
-                    self.deferred_aliases
-                        .extend(self.global_this_aliases.iter().copied());
+            match self.g.scope(scope).kind {
+                ScopeKind::Script | ScopeKind::Function => return scope,
+                ScopeKind::Catch => {
+                    scope = self.g.scope(scope).parent.expect("catch scope has parent");
                 }
             }
-            if self.deferred_aliases.len() == before_aliases
-                && self.deferred_functions.len() == before_fns
+        }
+    }
+
+    fn is_ancestor_scope(&self, ancestor: ScopeId, mut scope: ScopeId) -> bool {
+        while let Some(parent) = self.g.scope(scope).parent {
+            if parent == ancestor {
+                return true;
+            }
+            scope = parent;
+        }
+        false
+    }
+
+    fn is_pure_fn_binding(&self, id: BindingId) -> bool {
+        self.fn_decls.contains_key(&id)
+            && !self.reassigned_fn_bindings.contains(&id)
+            && !(self.any_script_fn_reassigned && self.g.binding(id).scope == self.g.script)
+    }
+
+    fn register_function(&mut self, f: &'a a::Function) -> usize {
+        let ptr = f as *const a::Function as usize;
+        if let Some(&idx) = self.fn_indices.get(&ptr) {
+            return idx;
+        }
+        let idx = self.deferred_functions.len();
+        self.deferred_functions.push(f);
+        self.fn_indices.insert(ptr, idx);
+        idx
+    }
+
+    fn collect_stmts(&mut self, ss: &'a [a::Stmt], s: ScopeId) {
+        for st in ss {
+            self.collect_stmt(st, s);
+        }
+    }
+
+    fn collect_function_body(&mut self, f: &'a a::Function) {
+        if let Some(&fs) = self.g.function_scopes.get(&(f.span.lo.0, f.span.hi.0))
+            && let Some(b) = &f.body
+        {
+            self.collect_stmts(&b.stmts, fs);
+        }
+    }
+
+    fn collect_var(&mut self, d: &'a a::VarDecl, s: ScopeId) {
+        for v in &d.decls {
+            if let Some(e) = &v.init {
+                if let a::Pat::Ident(n) = &v.name
+                    && let Some(id) = self.binding(s, n.id.sym.as_str())
+                {
+                    self.reassigned_fn_bindings.insert(id);
+                }
+                self.collect_expr(e, s);
+            }
+        }
+    }
+
+    fn collect_stmt(&mut self, st: &'a a::Stmt, s: ScopeId) {
+        match st {
+            a::Stmt::Decl(a::Decl::Var(d)) => self.collect_var(d, s),
+            a::Stmt::Decl(a::Decl::Fn(d)) => {
+                let idx = self.register_function(&d.function);
+                let owner = self.variable_owner(s);
+                if let Some(&id) = self.g.scope(owner).by_name.get(d.ident.sym.as_str()) {
+                    let targets = self.fn_decls.entry(id).or_default();
+                    if !targets.contains(&idx) {
+                        targets.push(idx);
+                    }
+                }
+                self.collect_function_body(&d.function);
+            }
+            a::Stmt::Expr(e) => self.collect_expr(&e.expr, s),
+            a::Stmt::Block(b) => self.collect_stmts(&b.stmts, s),
+            a::Stmt::Return(r) => {
+                if let Some(e) = &r.arg {
+                    self.collect_expr(e, s);
+                }
+            }
+            a::Stmt::Throw(t) => self.collect_expr(&t.arg, s),
+            a::Stmt::If(b) => {
+                self.collect_expr(&b.test, s);
+                self.collect_stmt(&b.cons, s);
+                if let Some(e) = &b.alt {
+                    self.collect_stmt(e, s);
+                }
+            }
+            a::Stmt::While(l) => {
+                self.collect_expr(&l.test, s);
+                self.collect_stmt(&l.body, s);
+            }
+            a::Stmt::DoWhile(l) => {
+                self.collect_stmt(&l.body, s);
+                self.collect_expr(&l.test, s);
+            }
+            a::Stmt::For(l) => {
+                if let Some(i) = &l.init {
+                    match i {
+                        a::VarDeclOrExpr::VarDecl(d) => self.collect_var(d, s),
+                        a::VarDeclOrExpr::Expr(e) => self.collect_expr(e, s),
+                    }
+                }
+                if let Some(e) = &l.test {
+                    self.collect_expr(e, s);
+                }
+                if let Some(e) = &l.update {
+                    self.collect_expr(e, s);
+                }
+                self.collect_stmt(&l.body, s);
+            }
+            a::Stmt::ForOf(l) => {
+                match &l.left {
+                    a::ForHead::VarDecl(d) => {
+                        for v in &d.decls {
+                            if let a::Pat::Ident(n) = &v.name
+                                && let Some(id) = self.binding(s, n.id.sym.as_str())
+                            {
+                                self.reassigned_fn_bindings.insert(id);
+                            }
+                        }
+                    }
+                    a::ForHead::Pat(p) => match p.as_ref() {
+                        a::Pat::Ident(n) => {
+                            if let Some(id) = self.binding(s, n.id.sym.as_str()) {
+                                self.reassigned_fn_bindings.insert(id);
+                            }
+                        }
+                        a::Pat::Expr(e) => self.collect_expr(e, s),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                self.collect_expr(&l.right, s);
+                self.collect_stmt(&l.body, s);
+            }
+            a::Stmt::Labeled(l) => self.collect_stmt(&l.body, s),
+            a::Stmt::Switch(v) => {
+                self.collect_expr(&v.discriminant, s);
+                for c in &v.cases {
+                    if let Some(e) = &c.test {
+                        self.collect_expr(e, s);
+                    }
+                    self.collect_stmts(&c.cons, s);
+                }
+            }
+            a::Stmt::Try(t) => {
+                self.collect_stmts(&t.block.stmts, s);
+                if let Some(h) = &t.handler {
+                    let hs = self
+                        .g
+                        .catch_scopes
+                        .get(&(h.span.lo.0, h.span.hi.0))
+                        .copied()
+                        .unwrap_or(s);
+                    self.collect_stmts(&h.body.stmts, hs);
+                }
+                if let Some(f) = &t.finalizer {
+                    self.collect_stmts(&f.stmts, s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_expr(&mut self, e: &'a a::Expr, s: ScopeId) {
+        match e {
+            a::Expr::Paren(p) => self.collect_expr(&p.expr, s),
+            a::Expr::Assign(x) => {
+                match &x.left {
+                    a::AssignTarget::Simple(a::SimpleAssignTarget::Ident(n)) => {
+                        if let Some(id) = self.binding(s, n.id.sym.as_str()) {
+                            self.reassigned_fn_bindings.insert(id);
+                        }
+                    }
+                    a::AssignTarget::Simple(a::SimpleAssignTarget::Member(m)) => {
+                        self.collect_expr(&m.obj, s);
+                        if let a::MemberProp::Computed(k) = &m.prop {
+                            self.collect_expr(&k.expr, s);
+                        }
+                    }
+                    _ => {}
+                }
+                self.collect_expr(&x.right, s);
+            }
+            a::Expr::Fn(f) => {
+                self.register_function(&f.function);
+                self.collect_function_body(&f.function);
+            }
+            a::Expr::Member(m) => {
+                self.collect_expr(&m.obj, s);
+                if let a::MemberProp::Computed(k) = &m.prop {
+                    self.collect_expr(&k.expr, s);
+                }
+            }
+            a::Expr::Call(c) => {
+                if let a::Callee::Expr(e) = &c.callee {
+                    self.collect_expr(e, s);
+                }
+                for arg in &c.args {
+                    self.collect_expr(&arg.expr, s);
+                }
+            }
+            a::Expr::New(n) => {
+                self.collect_expr(&n.callee, s);
+                if let Some(args) = &n.args {
+                    for arg in args {
+                        self.collect_expr(&arg.expr, s);
+                    }
+                }
+            }
+            a::Expr::Unary(u) => self.collect_expr(&u.arg, s),
+            a::Expr::Update(u) => {
+                if let a::Expr::Ident(ident) = u.arg.as_ref()
+                    && let Some(id) = self.binding(s, ident.sym.as_str())
+                {
+                    self.reassigned_fn_bindings.insert(id);
+                }
+                self.collect_expr(&u.arg, s);
+            }
+            a::Expr::Bin(b) => {
+                self.collect_expr(&b.left, s);
+                self.collect_expr(&b.right, s);
+            }
+            a::Expr::Seq(v) => {
+                for e in &v.exprs {
+                    self.collect_expr(e, s);
+                }
+            }
+            a::Expr::Cond(c) => {
+                self.collect_expr(&c.test, s);
+                self.collect_expr(&c.cons, s);
+                self.collect_expr(&c.alt, s);
+            }
+            a::Expr::Array(v) => {
+                for e in v.elems.iter().flatten() {
+                    self.collect_expr(&e.expr, s);
+                }
+            }
+            a::Expr::Object(v) => {
+                for p in &v.props {
+                    if let a::PropOrSpread::Prop(p) = p {
+                        match p.as_ref() {
+                            a::Prop::KeyValue(p) => {
+                                if let a::PropName::Computed(k) = &p.key {
+                                    self.collect_expr(&k.expr, s);
+                                }
+                                self.collect_expr(&p.value, s);
+                            }
+                            a::Prop::Getter(p) => {
+                                self.register_function(&p.function);
+                                self.collect_function_body(&p.function);
+                            }
+                            a::Prop::Setter(p) => {
+                                self.register_function(&p.function);
+                                self.collect_function_body(&p.function);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn alias_snapshot(&self) -> Vec<BindingId> {
+        let mut ids: Vec<BindingId> = self.global_this_aliases.iter().copied().collect();
+        for &id in &self.fn_created_outer_aliases {
+            if !self.global_this_aliases.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
+    }
+
+    fn enqueue_fn(&mut self, fn_idx: usize, aliases: Vec<BindingId>) {
+        self.called_functions.insert(fn_idx);
+        if self.queued_calls.insert((fn_idx, aliases.clone())) {
+            self.call_worklist.push_back((fn_idx, aliases));
+        }
+    }
+
+    fn record_call(&mut self, callee: Option<&a::Expr>, s: ScopeId) {
+        let aliases = self.alias_snapshot();
+        if let Some(mut expr) = callee {
+            while let a::Expr::Paren(p) = expr {
+                expr = &p.expr;
+            }
+            match expr {
+                a::Expr::Fn(f) => {
+                    if let Some(&idx) = self
+                        .fn_indices
+                        .get(&(&*f.function as *const a::Function as usize))
+                    {
+                        self.enqueue_fn(idx, aliases);
+                        return;
+                    }
+                }
+                a::Expr::Ident(ident) => {
+                    if let Some(id) = self.binding(s, ident.sym.as_str())
+                        && self.is_pure_fn_binding(id)
+                        && let Some(targets) = self.fn_decls.get(&id).cloned()
+                    {
+                        for idx in targets {
+                            self.enqueue_fn(idx, aliases.clone());
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for idx in 0..self.deferred_functions.len() {
+            self.enqueue_fn(idx, aliases.clone());
+        }
+    }
+
+    fn scan_deferred_functions(&mut self) {
+        let script_exit_aliases = self.alias_snapshot();
+        for idx in 0..self.deferred_functions.len() {
+            if !self.called_functions.contains(&idx)
+                && self.queued_calls.insert((idx, script_exit_aliases.clone()))
             {
-                break;
+                self.call_worklist
+                    .push_back((idx, script_exit_aliases.clone()));
+            }
+        }
+        while let Some((idx, aliases)) = self.call_worklist.pop_front() {
+            let f = self.deferred_functions[idx];
+            if let Some(&s) = self.g.function_scopes.get(&(f.span.lo.0, f.span.hi.0))
+                && let Some(b) = &f.body
+            {
+                self.global_this_aliases = aliases.iter().copied().collect();
+                self.list(&b.stmts, s, false);
+                let mut added_outer = false;
+                for &id in &self.global_this_aliases {
+                    if !aliases.contains(&id)
+                        && self.is_ancestor_scope(self.g.binding(id).scope, s)
+                        && self.fn_created_outer_aliases.insert(id)
+                    {
+                        added_outer = true;
+                    }
+                }
+                if added_outer {
+                    let existing: Vec<(usize, Vec<BindingId>)> =
+                        self.queued_calls.iter().cloned().collect();
+                    for (prev_idx, mut prev_aliases) in existing {
+                        for &id in &self.fn_created_outer_aliases {
+                            if !prev_aliases.contains(&id) {
+                                prev_aliases.push(id);
+                            }
+                        }
+                        prev_aliases.sort_unstable_by_key(|id| id.0);
+                        if self.queued_calls.insert((prev_idx, prev_aliases.clone())) {
+                            self.call_worklist.push_back((prev_idx, prev_aliases));
+                        }
+                    }
+                }
             }
         }
     }
@@ -273,7 +620,7 @@ impl<'a> Scan<'a> {
     fn stmt(&mut self, st: &'a a::Stmt, s: ScopeId, proof: bool) {
         match st {
             a::Stmt::Decl(a::Decl::Var(d)) => self.var(d, s, proof),
-            a::Stmt::Decl(a::Decl::Fn(d)) => self.function(&d.function),
+            a::Stmt::Decl(a::Decl::Fn(_)) => {}
             a::Stmt::Expr(e) => self.expr(&e.expr, s, proof),
             a::Stmt::Block(b) => self.list(&b.stmts, s, proof),
             a::Stmt::Return(r) => {
@@ -297,12 +644,34 @@ impl<'a> Scan<'a> {
                 self.defined = before;
             }
             a::Stmt::While(l) => {
-                self.expr(&l.test, s, false);
-                self.stmt(&l.body, s, false);
+                let aliases_before = self.global_this_aliases.clone();
+                loop {
+                    let iter_start = self.global_this_aliases.clone();
+                    self.expr(&l.test, s, false);
+                    self.stmt(&l.body, s, false);
+                    let mut next = iter_start.clone();
+                    next.extend(self.global_this_aliases.iter().copied());
+                    if next.len() == iter_start.len() {
+                        self.global_this_aliases = next;
+                        break;
+                    }
+                    self.global_this_aliases = next;
+                }
+                self.global_this_aliases.extend(aliases_before);
             }
             a::Stmt::DoWhile(l) => {
-                self.stmt(&l.body, s, false);
-                self.expr(&l.test, s, false);
+                loop {
+                    let iter_start = self.global_this_aliases.clone();
+                    self.stmt(&l.body, s, false);
+                    self.expr(&l.test, s, false);
+                    let mut next = iter_start.clone();
+                    next.extend(self.global_this_aliases.iter().copied());
+                    if next.len() == iter_start.len() {
+                        self.global_this_aliases = next;
+                        break;
+                    }
+                    self.global_this_aliases = next;
+                }
             }
             a::Stmt::For(l) => {
                 if let Some(i) = &l.init {
@@ -311,40 +680,70 @@ impl<'a> Scan<'a> {
                         a::VarDeclOrExpr::Expr(e) => self.expr(e, s, false),
                     }
                 }
-                if let Some(e) = &l.test {
-                    self.expr(e, s, false);
+                let aliases_before = self.global_this_aliases.clone();
+                loop {
+                    let iter_start = self.global_this_aliases.clone();
+                    if let Some(e) = &l.test {
+                        self.expr(e, s, false);
+                    }
+                    self.stmt(&l.body, s, false);
+                    if let Some(e) = &l.update {
+                        self.expr(e, s, false);
+                    }
+                    let mut next = iter_start.clone();
+                    next.extend(self.global_this_aliases.iter().copied());
+                    if next.len() == iter_start.len() {
+                        self.global_this_aliases = next;
+                        break;
+                    }
+                    self.global_this_aliases = next;
                 }
-                if let Some(e) = &l.update {
-                    self.expr(e, s, false);
-                }
-                self.stmt(&l.body, s, false);
+                self.global_this_aliases.extend(aliases_before);
             }
             a::Stmt::ForOf(l) => {
-                match &l.left {
-                    a::ForHead::VarDecl(d) => {
-                        for v in &d.decls {
-                            if let a::Pat::Ident(n) = &v.name {
-                                self.access(s, n.id.sym.as_str(), true, n.span, false);
-                            }
-                        }
-                    }
-                    a::ForHead::Pat(p) => match p.as_ref() {
-                        a::Pat::Ident(n) => {
-                            self.access(s, n.id.sym.as_str(), true, n.span, false);
-                        }
-                        a::Pat::Expr(e) => {
-                            if let a::Expr::Member(m) = e.as_ref() {
-                                self.member(m, s, false);
-                            } else {
-                                self.expr(e, s, false);
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
                 self.expr(&l.right, s, false);
-                self.stmt(&l.body, s, false);
+                let aliases_before = self.global_this_aliases.clone();
+                loop {
+                    let iter_start = self.global_this_aliases.clone();
+                    match &l.left {
+                        a::ForHead::VarDecl(d) => {
+                            for v in &d.decls {
+                                if let a::Pat::Ident(n) = &v.name {
+                                    self.access(s, n.id.sym.as_str(), true, n.span, false);
+                                    if let Some(id) = self.binding(s, n.id.sym.as_str()) {
+                                        self.global_this_aliases.remove(&id);
+                                    }
+                                }
+                            }
+                        }
+                        a::ForHead::Pat(p) => match p.as_ref() {
+                            a::Pat::Ident(n) => {
+                                self.access(s, n.id.sym.as_str(), true, n.span, false);
+                                if let Some(id) = self.binding(s, n.id.sym.as_str()) {
+                                    self.global_this_aliases.remove(&id);
+                                }
+                            }
+                            a::Pat::Expr(e) => {
+                                if let a::Expr::Member(m) = e.as_ref() {
+                                    self.member(m, s, false);
+                                } else {
+                                    self.expr(e, s, false);
+                                }
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    self.stmt(&l.body, s, false);
+                    let mut next = iter_start.clone();
+                    next.extend(self.global_this_aliases.iter().copied());
+                    if next.len() == iter_start.len() {
+                        self.global_this_aliases = next;
+                        break;
+                    }
+                    self.global_this_aliases = next;
+                }
+                self.global_this_aliases.extend(aliases_before);
             }
             a::Stmt::Labeled(l) => self.stmt(&l.body, s, false),
             a::Stmt::Switch(v) => {
@@ -391,11 +790,15 @@ impl<'a> Scan<'a> {
             a::Expr::Assign(x) => {
                 if let a::AssignTarget::Simple(a::SimpleAssignTarget::Member(m)) = &x.left {
                     let global_this_value = self.record_global_this_receiver(&m.obj, s);
-                    if global_this_value
-                        && s != self.g.script
-                        && let Some(id) = self.script_property_binding(m)
-                    {
-                        self.source_property_writes.insert(id);
+                    if global_this_value {
+                        if let Some(id) = self.script_property_binding(m) {
+                            if s != self.g.script {
+                                self.source_property_writes.insert(id);
+                            }
+                            self.reassigned_fn_bindings.insert(id);
+                        } else if Self::member_static_prop(m).is_none() {
+                            self.any_script_fn_reassigned = true;
+                        }
                     }
                     self.member(m, s, proof);
                     if global_this_value && let Some(prop_name) = Self::member_static_prop(m) {
@@ -421,7 +824,7 @@ impl<'a> Scan<'a> {
                     self.access(s, name, true, n.span, proof);
                 }
             }
-            a::Expr::Fn(f) => self.function(&f.function),
+            a::Expr::Fn(_) => {}
             a::Expr::Member(m) => {
                 let global_this_value = self.record_global_this_receiver(&m.obj, s);
                 self.member(m, s, proof);
@@ -430,14 +833,17 @@ impl<'a> Scan<'a> {
                 }
             }
             a::Expr::Call(c) => {
-                if let a::Callee::Expr(e) = &c.callee {
-                    self.expr(e, s, proof);
-                }
+                let callee_expr = match &c.callee {
+                    a::Callee::Expr(e) => {
+                        self.expr(e, s, proof);
+                        Some(e.as_ref())
+                    }
+                    _ => None,
+                };
                 for arg in &c.args {
                     self.expr(&arg.expr, s, proof);
                 }
-                self.deferred_aliases
-                    .extend(self.global_this_aliases.iter().copied());
+                self.record_call(callee_expr, s);
             }
             a::Expr::New(n) => {
                 self.expr(&n.callee, s, proof);
@@ -446,8 +852,7 @@ impl<'a> Scan<'a> {
                         self.expr(&arg.expr, s, proof);
                     }
                 }
-                self.deferred_aliases
-                    .extend(self.global_this_aliases.iter().copied());
+                self.record_call(Some(n.callee.as_ref()), s);
             }
             a::Expr::Unary(u) => {
                 if u.op == a::UnaryOp::Delete {
@@ -515,8 +920,7 @@ impl<'a> Scan<'a> {
                                 }
                                 self.expr(&p.value, s, proof);
                             }
-                            a::Prop::Getter(p) => self.function(&p.function),
-                            a::Prop::Setter(p) => self.function(&p.function),
+                            a::Prop::Getter(_) | a::Prop::Setter(_) => {}
                             _ => {}
                         }
                     }
@@ -542,11 +946,19 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
         first: [None; NAMES.len()],
         defined: 0,
         global_this_aliases: HashSet::new(),
-        deferred_aliases: HashSet::new(),
         used_aliases: HashSet::new(),
         deferred_functions: Vec::new(),
+        fn_indices: HashMap::new(),
+        fn_decls: HashMap::new(),
+        reassigned_fn_bindings: HashSet::new(),
+        any_script_fn_reassigned: false,
+        called_functions: HashSet::new(),
+        queued_calls: HashSet::new(),
+        call_worklist: VecDeque::new(),
+        fn_created_outer_aliases: HashSet::new(),
         source_property_writes: HashSet::new(),
     };
+    scan.collect_stmts(&script.body, g.script);
     for id in &g.scope(g.script).order {
         let b = g.binding(*id);
         if !b.fn_sites.is_empty() && index(&b.name).is_some() {
@@ -559,7 +971,6 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
     let Scan {
         mut plan,
         first,
-        mut deferred_aliases,
         used_aliases,
         source_property_writes,
         ..
@@ -568,8 +979,7 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
     source_bindings.sort_unstable_by_key(|id| id.0);
     plan.shared |= !source_bindings.is_empty();
     plan.source_bindings = source_bindings;
-    deferred_aliases.extend(used_aliases);
-    plan.global_this_aliases = deferred_aliases;
+    plan.global_this_aliases = used_aliases;
     for (i, span) in first.into_iter().enumerate() {
         if let Some(span) = span {
             let name = NAMES[i];
@@ -782,6 +1192,100 @@ mod tests {
                     "reassigned alias before call must not stay in global_this_aliases: {source}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn per_call_site_global_this_alias_liveness() {
+        let counterexample = "\
+function drop(){ delete g.parseInt; }
+function noop(){}
+var g = globalThis;
+noop();
+g = {};
+drop();";
+        let (script, base) = crate::javascript::parser::parse_script(counterexample, 0).unwrap();
+        let mut graph = crate::javascript::scope::build(&script, counterexample, 0, base).unwrap();
+        let plan = prepare(&mut graph, &script);
+        assert_eq!(
+            (plan.mutated, plan.initial & plan.mutated, plan.shared),
+            (0, 0, false),
+            "unrelated call with live alias must not taint later call after reassignment"
+        );
+        assert_eq!(
+            plan.initial & (0b1111 << 2),
+            0,
+            "counterexample must not mark any numeric builtin initial bit"
+        );
+        assert!(
+            plan.global_this_aliases.is_empty(),
+            "dead alias at drop() must not stay in plan.global_this_aliases"
+        );
+
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::compiler::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let ir = vm::SourcePlugin::parse_source(
+            &crate::JAVASCRIPT_ES5_PLUGIN,
+            counterexample,
+            &context,
+        )
+        .expect("counterexample compiles");
+        assert!(
+            !ir.functions.iter().any(|f| matches!(
+                f.name.as_str(),
+                "__compat_es5_global_env_get"
+                    | "__compat_es5_global_env_set"
+                    | "__compat_es5_numeric_call"
+            )),
+            "counterexample must not add shared global env or numeric intrinsic demand"
+        );
+
+        for (source, mutated, initial, shared) in [
+            (
+                "function drop(){ delete g.parseInt; } var g = {}; drop(); g = globalThis; drop();",
+                1u16 << 2,
+                1u16 << 2,
+                true,
+            ),
+            (
+                "function drop(){ delete g.parseInt; } var g = globalThis; drop(); g = {}; drop();",
+                1 << 2,
+                1 << 2,
+                true,
+            ),
+            (
+                "function drop(){ delete g.parseInt; } function wrap(){ drop(); } var g = globalThis; wrap(); g = {};",
+                1 << 2,
+                1 << 2,
+                true,
+            ),
+            (
+                "function setG(){ g = globalThis; } function drop(){ delete g.parseInt; } var g = {}; setG(); drop();",
+                1 << 2,
+                1 << 2,
+                true,
+            ),
+            (
+                "var g = globalThis; (function(){})(); g = {}; (function(){ delete g.parseInt; })();",
+                0,
+                0,
+                false,
+            ),
+        ] {
+            let (script, base) = crate::javascript::parser::parse_script(source, 0).unwrap();
+            let mut graph = crate::javascript::scope::build(&script, source, 0, base).unwrap();
+            let plan = prepare(&mut graph, &script);
+            assert_eq!(
+                (plan.mutated, plan.initial & plan.mutated, plan.shared),
+                (mutated, initial, shared),
+                "{source}"
+            );
         }
     }
 }
