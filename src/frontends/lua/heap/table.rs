@@ -675,6 +675,10 @@ struct Slot {
     mode_checked_generation: u32,
     mode_checked_round: u64,
     mode_checked_epoch: u32,
+    /// Cycle-committed metatable saved on the first `set_metatable_production`
+    /// while `ClosePublish` is parked for `close_publish_mt_round`.
+    close_publish_mt_round: u64,
+    close_publish_mt: Option<(u32, u32)>,
     /// This table is linked in the saved mark's late-mode parse queue. The
     /// links live on the slot, so a setter append and a release unlink are
     /// constant work and allocate nothing.
@@ -699,6 +703,7 @@ struct Slot {
     discover_generation: u32,
     discover_batch: u32,
     discover_round: u64,
+    discover_old_mode: WeakMode,
     /// Mark epoch in which this owner's ordinary scan opened a weak side.
     /// Zero means no current-cycle weak start; an older epoch is inert. Set on
     /// the target slot only, so a grown slot needs no vector entry.
@@ -885,6 +890,8 @@ pub enum CellValue {
     Table(TableRef),
     /// The cell currently holds a closure.
     Closure(ClosureRef),
+    /// The cell currently holds a managed userdata.
+    Userdata(UserdataRef),
     /// The cell currently holds a boolean, binary64, string, or bytes. Not a
     /// table key.
     Scalar(Value),
@@ -1335,6 +1342,7 @@ pub(super) struct DoomedToken {
 /// snapshot record for sweep. A close error before sweep drops it with the
 /// mark result, so the next collect parses again. It is not stored on the
 /// heap.
+#[derive(Debug)]
 pub(super) struct MarkSnapshot {
     modes: Option<Vec<WeakMode>>,
     /// Mark round that owns the parsed modes. A slot record carries the round
@@ -1349,7 +1357,7 @@ pub(super) struct DoomedMark {
     pub(super) modes: MarkSnapshot,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct WeakMode {
     keys: bool,
     values: bool,
@@ -1393,6 +1401,27 @@ struct ModuleCache {
 }
 
 /// One scope's table nodes, edges, roots, and scan state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingFinalizerSource {
+    PublishedQueue(PendingFinalizer),
+    LiveChain,
+}
+
+/// Reversible reservation ticket for a pending/close finalizer candidate.
+/// Holds the exact userdata identity and queue provenance until callback setup
+/// commits one-shot invocation ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingFinalizerTicket {
+    userdata: UserdataRef,
+    source: PendingFinalizerSource,
+}
+
+impl PendingFinalizerTicket {
+    pub(crate) fn userdata(self) -> UserdataRef {
+        self.userdata
+    }
+}
+
 pub struct LuaHeap {
     #[cfg(not(test))]
     _authorization: super::construction::Authorization,
@@ -1444,6 +1473,10 @@ pub struct LuaHeap {
     /// Source of the per-mark rescan epoch stored on slot records. It never
     /// returns to zero, so an old tag cannot match a new mark after reuse.
     rescan_epoch: u64,
+    /// Bounded incremental close/publish continuation between a drained
+    /// ordinary mark and `sweep_tail`. Used by production `step` and allocation
+    /// safepoints when `scheduler_close_bound()` exceeds the per-call budget.
+    close_publish: Option<sweep::ClosePublish>,
     /// Release/root continuation after a published sweep. Absent unless publish
     /// stopped with a dead slot. Done is not stored.
     sweep_tail: Option<sweep::SweepTail>,
@@ -1458,6 +1491,8 @@ pub struct LuaHeap {
     /// True from the cycle's atomic phase until completion. Outside a cycle,
     /// ordinary rollbacks release bytes that no completion rule may consume.
     scheduler_cycle_open: bool,
+    /// Cumulative scheduler work units actually charged across incremental slices.
+    scheduler_charged_work: u64,
     /// String and byte lengths stored in edge records. Not Vec capacity, not
     /// Core locals, and not a second scan of `edges`.
     payload_bytes: u64,
@@ -2267,11 +2302,13 @@ impl LuaHeap {
             mark_cleanup: None,
             module_cache: None,
             rescan_epoch: 0,
+            close_publish: None,
             sweep_tail: None,
             scheduler: SchedulerState::fresh(),
             scheduler_finalizer_saved: None,
             scheduler_released_bytes: 0,
             scheduler_cycle_open: false,
+            scheduler_charged_work: 0,
             payload_bytes: 0,
             pending_userdata: None,
             pending_finalizers: PendingQueue::default(),
@@ -2330,10 +2367,22 @@ impl LuaHeap {
         Ok(TableRef::table(self.domain, index, generation))
     }
 
+    pub(crate) fn alloc_table_production(&mut self) -> Result<TableRef, HeapError> {
+        let (index, generation) = self.alloc_slot_production(HandleKind::Table)?;
+        Ok(TableRef::table(self.domain, index, generation))
+    }
+
     /// Reserves a live, unrooted closure. It uses the same node cap as a table.
     /// It has no guest carrier and no resource token.
     pub fn alloc_closure(&mut self) -> Result<ClosureRef, HeapError> {
         let (index, generation) = self.alloc_slot(HandleKind::Closure)?;
+        Ok(ClosureRef::closure(self.domain, index, generation))
+    }
+
+    /// Reserves a live, unrooted closure, also admitting late unmarked
+    /// allocation over an ordinary parked sweep tail.
+    pub(crate) fn alloc_closure_production(&mut self) -> Result<ClosureRef, HeapError> {
+        let (index, generation) = self.alloc_slot_production(HandleKind::Closure)?;
         Ok(ClosureRef::closure(self.domain, index, generation))
     }
 
@@ -2342,6 +2391,55 @@ impl LuaHeap {
     pub fn alloc_upvalue(&mut self) -> Result<UpvalueRef, HeapError> {
         let (index, generation) = self.alloc_slot(HandleKind::Upvalue)?;
         Ok(UpvalueRef::upvalue(self.domain, index, generation))
+    }
+
+    /// Reserves a live, unrooted cell, also admitting late unmarked
+    /// allocation over an ordinary parked sweep tail.
+    pub(crate) fn alloc_upvalue_production(&mut self) -> Result<UpvalueRef, HeapError> {
+        let (index, generation) = self.alloc_slot_production(HandleKind::Upvalue)?;
+        Ok(UpvalueRef::upvalue(self.domain, index, generation))
+    }
+
+    fn alloc_slot_production(&mut self, kind: HandleKind) -> Result<(u32, u32), HeapError> {
+        if self.close_publish.is_some() {
+            let placed = if !self.free_list.is_empty() {
+                self.take_free_slot(kind)?
+            } else {
+                if self.slots.len() >= self.limits.nodes as usize {
+                    return Err(HeapError::NodeCapacity);
+                }
+                if self.limits.max_generation == 0 {
+                    return Err(HeapError::GenerationExhausted);
+                }
+                self.grow_slot(kind)?
+            };
+            self.slots[placed.0 as usize].state = SlotState::Live { marked: true };
+            if let Some(cp) = self.close_publish.as_mut() {
+                cp.note_late_alloc(placed.0, kind, placed.1);
+            }
+            return Ok(placed);
+        }
+        if self.sweep_tail_origin() == Some(TailOrigin::Ordinary) {
+            let placed = if !self.free_list.is_empty() {
+                self.ensure_published_tail()?;
+                self.take_free_slot(kind)?
+            } else {
+                if self.slots.len() >= self.limits.nodes as usize {
+                    return Err(HeapError::NodeCapacity);
+                }
+                if self.limits.max_generation == 0 {
+                    return Err(HeapError::GenerationExhausted);
+                }
+                self.ensure_published_tail()?;
+                self.grow_slot(kind)?
+            };
+            self.sweep_tail
+                .as_mut()
+                .expect("published tail accepted late slot")
+                .note_late();
+            return Ok(placed);
+        }
+        self.alloc_slot(kind)
     }
 
     /// Rebuilds a cell handle for this heap. A stale generation is not a cell.
@@ -2949,6 +3047,12 @@ impl LuaHeap {
         Ok(UserdataRef::userdata(self.domain, index, generation))
     }
 
+    pub(crate) fn alloc_userdata_production(&mut self) -> Result<UserdataRef, HeapError> {
+        let (index, generation) = self.alloc_slot_production(HandleKind::Userdata)?;
+        self.link_live_userdata_head(index, generation);
+        Ok(UserdataRef::userdata(self.domain, index, generation))
+    }
+
     fn alloc_slot(&mut self, kind: HandleKind) -> Result<(u32, u32), HeapError> {
         if !self.free_list.is_empty() {
             self.ensure_sweep_open()?;
@@ -2997,6 +3101,8 @@ impl LuaHeap {
         slot.mode_checked_generation = 0;
         slot.mode_checked_round = 0;
         slot.mode_checked_epoch = 0;
+        slot.close_publish_mt_round = 0;
+        slot.close_publish_mt = None;
         slot.late_mode_epoch = 0;
         slot.late_mode_prev = None;
         slot.late_mode_next = None;
@@ -3009,6 +3115,7 @@ impl LuaHeap {
         slot.discover_generation = 0;
         slot.discover_batch = 0;
         slot.discover_round = 0;
+        slot.discover_old_mode = WeakMode::default();
         slot.rescan_epoch = 0;
         slot.rescan_queued = false;
         slot.rescan_prev = None;
@@ -3060,6 +3167,8 @@ impl LuaHeap {
             mode_checked_generation: 0,
             mode_checked_round: 0,
             mode_checked_epoch: 0,
+            close_publish_mt_round: 0,
+            close_publish_mt: None,
             late_mode_epoch: 0,
             late_mode_prev: None,
             late_mode_next: None,
@@ -3072,6 +3181,7 @@ impl LuaHeap {
             discover_generation: 0,
             discover_batch: 0,
             discover_round: 0,
+            discover_old_mode: WeakMode::default(),
             rescan_epoch: 0,
             rescan_queued: false,
             rescan_prev: None,
@@ -3157,9 +3267,18 @@ impl LuaHeap {
     ///
     /// Used when publish fails before the shell is issued. A rooted or edged
     /// closure is not a candidate; callers release the hold first.
+    pub(crate) fn rollback_table_production(&mut self, handle: TableRef) -> Result<(), HeapError> {
+        self.require_live(handle)?;
+        self.ensure_production_sweep_open()?;
+        self.clear_rooted_to(Rooted::Table(handle));
+        self.remove_edges_touching(handle.slot());
+        self.release_slot(handle.slot());
+        Ok(())
+    }
+
     pub(crate) fn rollback_closure(&mut self, closure: ClosureRef) -> Result<(), HeapError> {
         self.require_closure(closure)?;
-        self.ensure_sweep_open()?;
+        self.ensure_production_sweep_open()?;
         self.remove_edges_touching(closure.slot());
         self.slots[closure.slot() as usize].carrier = None;
         self.release_slot(closure.slot());
@@ -3471,7 +3590,10 @@ impl LuaHeap {
         callable: Arc<CallableValue>,
     ) -> Result<(), HeapError> {
         self.require_closure(closure)?;
-        self.deny_unbarriered()?;
+        self.ensure_production_sweep_open()?;
+        if !self.slot_not_condemned_for_production(closure.slot()) {
+            return Err(HeapError::SweepPending);
+        }
         if callable.kind != CallableKind::FunctionItem {
             return Err(HeapError::WrongKind);
         }
@@ -3635,6 +3757,31 @@ impl LuaHeap {
             closure.slot(),
             closure.generation(),
             mark::ClosedCellTarget::Closure,
+        );
+        Ok(())
+    }
+
+    pub fn write_userdata_upvalue(
+        &mut self,
+        cell: UpvalueRef,
+        userdata: UserdataRef,
+    ) -> Result<(), HeapError> {
+        self.require_upvalue(cell)?;
+        self.require_userdata(userdata)?;
+        self.write_from(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Userdata {
+                slot: userdata.slot(),
+                generation: userdata.generation(),
+            },
+        )?;
+        self.barrier_strong_closed_cell(
+            cell.slot(),
+            cell.generation(),
+            userdata.slot(),
+            userdata.generation(),
+            mark::ClosedCellTarget::Userdata,
         );
         Ok(())
     }
@@ -3823,7 +3970,7 @@ impl LuaHeap {
         self.require_live(env)?;
         self.require_upvalue(cell)?;
         let field = Self::env_cell_field(index)?;
-        self.write_from(
+        self.write_slot_edge_production(
             env.slot(),
             EdgeKey::Field(field),
             EdgeValue::Upvalue {
@@ -3831,6 +3978,12 @@ impl LuaHeap {
                 generation: cell.generation(),
             },
         )
+    }
+
+    pub(crate) fn unlink_env_cell(&mut self, env: TableRef, index: u32) -> Result<(), HeapError> {
+        self.require_live(env)?;
+        let field = Self::env_cell_field(index)?;
+        self.clear_slot_edge_production(env.slot(), &EdgeKey::Field(field))
     }
 
     /// The cell stored at one environment field. The handle is rebuilt from
@@ -3860,7 +4013,7 @@ impl LuaHeap {
     ) -> Result<(), HeapError> {
         self.require_closure(closure)?;
         self.require_live(env)?;
-        self.write_from(
+        self.write_slot_edge_production(
             closure.slot(),
             EdgeKey::Field(CLOSURE_ENV_EDGE),
             EdgeValue::Table {
@@ -3889,7 +4042,7 @@ impl LuaHeap {
     /// Drops one unrooted cell that never received an environment edge.
     pub(crate) fn rollback_upvalue(&mut self, cell: UpvalueRef) -> Result<(), HeapError> {
         self.require_upvalue(cell)?;
-        self.ensure_sweep_open()?;
+        self.ensure_production_sweep_open()?;
         self.remove_edges_touching(cell.slot());
         self.release_slot(cell.slot());
         Ok(())
@@ -3932,12 +4085,15 @@ impl LuaHeap {
                 self.require_closure(found)?;
                 Ok(Some(CellValue::Closure(found)))
             }
+            EdgeValue::Userdata { slot, generation } => {
+                let found = UserdataRef::userdata(self.domain, *slot, *generation);
+                self.require_userdata(found)?;
+                Ok(Some(CellValue::Userdata(found)))
+            }
             EdgeValue::Scalar(
                 value @ (Value::Bool(_) | Value::Float(_) | Value::String(_) | Value::Bytes(_)),
             ) => Ok(Some(CellValue::Scalar(value.clone()))),
-            EdgeValue::Upvalue { .. } | EdgeValue::Userdata { .. } | EdgeValue::Scalar(_) => {
-                Err(HeapError::WrongKind)
-            }
+            EdgeValue::Upvalue { .. } | EdgeValue::Scalar(_) => Err(HeapError::WrongKind),
         }
     }
 
@@ -4255,6 +4411,32 @@ impl LuaHeap {
 
     /// Roots one closure from the private anchor. The key is the closure
     /// identity, not a guest field and not a second object id.
+    pub(crate) fn hold_table_production(
+        &mut self,
+        anchor: TableRef,
+        table: TableRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(anchor)?;
+        self.require_live(table)?;
+        self.write_edge_production(
+            anchor,
+            EdgeKey::object(table),
+            EdgeValue::Table {
+                slot: table.slot(),
+                generation: table.generation(),
+            },
+        )
+    }
+
+    pub(crate) fn release_hold_table_production(
+        &mut self,
+        anchor: TableRef,
+        table: TableRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(anchor)?;
+        self.clear_edge_production(anchor, &EdgeKey::object(table))
+    }
+
     pub(crate) fn hold_closure(
         &mut self,
         anchor: TableRef,
@@ -4262,8 +4444,7 @@ impl LuaHeap {
     ) -> Result<(), HeapError> {
         self.require_live(anchor)?;
         self.require_closure(closure)?;
-        self.deny_unbarriered()?;
-        self.write_edge(
+        self.write_edge_production(
             anchor,
             EdgeKey::closure_key(closure),
             EdgeValue::Closure {
@@ -4281,7 +4462,7 @@ impl LuaHeap {
         closure: ClosureRef,
     ) -> Result<(), HeapError> {
         self.require_live(anchor)?;
-        self.clear_edge(anchor, &EdgeKey::closure_key(closure))
+        self.clear_edge_production(anchor, &EdgeKey::closure_key(closure))
     }
 
     pub(crate) fn hold_upvalue(
@@ -4291,8 +4472,7 @@ impl LuaHeap {
     ) -> Result<(), HeapError> {
         self.require_live(anchor)?;
         self.require_upvalue(cell)?;
-        self.deny_unbarriered()?;
-        self.write_edge(
+        self.write_edge_production(
             anchor,
             EdgeKey::upvalue_key(cell),
             EdgeValue::Upvalue {
@@ -4308,7 +4488,33 @@ impl LuaHeap {
         cell: UpvalueRef,
     ) -> Result<(), HeapError> {
         self.require_live(anchor)?;
-        self.clear_edge(anchor, &EdgeKey::upvalue_key(cell))
+        self.clear_edge_production(anchor, &EdgeKey::upvalue_key(cell))
+    }
+
+    pub(crate) fn hold_userdata(
+        &mut self,
+        anchor: TableRef,
+        userdata: UserdataRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(anchor)?;
+        self.require_userdata(userdata)?;
+        self.write_edge_production(
+            anchor,
+            EdgeKey::userdata_key(userdata),
+            EdgeValue::Userdata {
+                slot: userdata.slot(),
+                generation: userdata.generation(),
+            },
+        )
+    }
+
+    pub(crate) fn release_hold_userdata(
+        &mut self,
+        anchor: TableRef,
+        userdata: UserdataRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(anchor)?;
+        self.clear_edge_production(anchor, &EdgeKey::userdata_key(userdata))
     }
 
     /// Writes one string under an object key, in the same record and quota.
@@ -4763,7 +4969,7 @@ impl LuaHeap {
         // A tail owns the published graph. A late insertion may reuse an
         // empty record but may not reclaim a cursor gap from another owner.
         if self.occupied_edges >= self.limits.edges
-            && (self.has_sweep_tail() || !self.reclaim_cursor_gap())
+            && (self.has_sweep_tail() || self.close_publish.is_some() || !self.reclaim_cursor_gap())
         {
             return Err(HeapError::EdgeCapacity);
         }
@@ -5298,6 +5504,90 @@ impl LuaHeap {
             }
         }
         self.slots[index].metatable = new;
+        Ok(())
+    }
+
+    pub(crate) fn set_metatable_production(
+        &mut self,
+        owner: TableRef,
+        mt: Option<TableRef>,
+    ) -> Result<(), HeapError> {
+        self.require_live(owner)?;
+        if let Some(target) = mt {
+            self.require_live(target)?;
+        }
+        self.ensure_production_sweep_open()?;
+        if !self.slot_not_condemned_for_production(owner.slot())
+            || mt.is_some_and(|target| !self.slot_not_condemned_for_production(target.slot()))
+        {
+            return Err(HeapError::SweepPending);
+        }
+        let old_tuple = self.slots[owner.slot() as usize].metatable;
+        let new_tuple = mt.map(|target| (target.slot(), target.generation()));
+        if let Some(cp) = self.close_publish.as_ref() {
+            let round = cp.mode_round();
+            let rec = &mut self.slots[owner.slot() as usize];
+            if rec.close_publish_mt_round != round {
+                rec.close_publish_mt_round = round;
+                rec.close_publish_mt = old_tuple;
+            }
+        }
+        if let Some(target) = mt {
+            self.note_attached_mode(target.slot(), target.generation());
+        }
+        let rescan = self.needs_owner_rescan(owner.slot(), old_tuple, new_tuple);
+        let had = old_tuple.is_some();
+        if had != new_tuple.is_some() {
+            if new_tuple.is_some() {
+                self.metatable_edges = self.metatable_edges.saturating_add(1);
+            } else {
+                self.metatable_edges = self.metatable_edges.saturating_sub(1);
+            }
+        }
+        self.slots[owner.slot() as usize].metatable = new_tuple;
+        if rescan {
+            self.schedule_owner_rescan(owner.slot());
+        }
+        if let Some(target) = mt {
+            self.barrier_strong_metatable(owner.slot(), target.slot(), target.generation());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_userdata_metatable_production(
+        &mut self,
+        userdata: UserdataRef,
+        mt: Option<TableRef>,
+    ) -> Result<(), HeapError> {
+        self.require_userdata(userdata)?;
+        if let Some(target) = mt {
+            self.require_live(target)?;
+        }
+        self.ensure_production_sweep_open()?;
+        if !self.slot_not_condemned_for_production(userdata.slot())
+            || mt.is_some_and(|target| !self.slot_not_condemned_for_production(target.slot()))
+        {
+            return Err(HeapError::SweepPending);
+        }
+        let index = userdata.slot() as usize;
+        let old = self.slots[index].metatable;
+        let new = mt.map(|target| (target.slot(), target.generation()));
+        if old.is_some() != new.is_some() {
+            if new.is_some() {
+                self.metatable_edges = self.metatable_edges.saturating_add(1);
+            } else {
+                self.metatable_edges = self.metatable_edges.saturating_sub(1);
+            }
+        }
+        self.slots[index].metatable = new;
+        if let Some(target) = mt {
+            self.barrier_strong_userdata_metatable(
+                userdata.slot(),
+                userdata.generation(),
+                target.slot(),
+                target.generation(),
+            );
+        }
         Ok(())
     }
 
@@ -7567,6 +7857,10 @@ impl LuaHeap {
         mark::ParkedMark::open_ordinary(self)
     }
 
+    pub(super) fn open_scheduler_mark_production(&mut self) -> Result<(), HeapError> {
+        mark::ParkedMark::open_ordinary_production(self)
+    }
+
     /// Saves one mark for a private step cycle. Does not scan.
     pub(super) fn open_private_step(&mut self) -> Result<(), HeapError> {
         mark::ParkedMark::open_saved(self)
@@ -8262,9 +8556,12 @@ impl LuaHeap {
         slot.mode_checked_generation = 0;
         slot.mode_checked_round = 0;
         slot.mode_checked_epoch = 0;
+        slot.close_publish_mt_round = 0;
+        slot.close_publish_mt = None;
         slot.discover_generation = 0;
         slot.discover_batch = 0;
         slot.discover_round = 0;
+        slot.discover_old_mode = WeakMode::default();
         if slot.generation >= self.limits.max_generation {
             slot.state = SlotState::Retired;
             return;
@@ -8470,6 +8767,9 @@ impl LuaHeap {
         let next = self.edge_slots[index as usize].next;
         let cleared_mode = self.slots[owner as usize].mode_edge == Some(index);
         self.repair_parked_cursor(owner, index, next);
+        if let Some(cp) = self.close_publish.as_mut() {
+            cp.repair_cursor(owner, prev, index, next);
+        }
         match prev {
             Some(prev) => self.edge_slots[prev as usize].next = next,
             None => self.slots[owner as usize].edge_head = next,
@@ -9511,6 +9811,7 @@ pub enum GuestKey {
     Bytes(Vec<u8>),
     Object(TableRef),
     Closure(ClosureRef),
+    Userdata(UserdataRef),
 }
 
 /// One stored field. Absence is nil, not a stored null shell.
@@ -9520,6 +9821,7 @@ pub enum StoredField {
     Scalar(Value),
     Table(TableRef),
     Closure(ClosureRef),
+    Userdata(UserdataRef),
 }
 
 impl GuestKey {
@@ -9538,6 +9840,7 @@ impl GuestKey {
             },
             Self::Object(table) => Ok(EdgeKey::object(*table)),
             Self::Closure(closure) => Ok(EdgeKey::closure_key(*closure)),
+            Self::Userdata(userdata) => Ok(EdgeKey::userdata_key(*userdata)),
         }
     }
 }
@@ -9549,6 +9852,208 @@ impl StoredField {
 }
 
 impl LuaHeap {
+    fn slot_not_condemned_for_production(&self, slot: u32) -> bool {
+        if self.close_publish.is_some() {
+            return self
+                .slots
+                .get(slot as usize)
+                .is_some_and(|s| matches!(s.state, SlotState::Live { marked: true }));
+        }
+        if let Some(tail) = self.sweep_tail.as_ref() {
+            if tail.origin() != TailOrigin::Ordinary {
+                return false;
+            }
+            return tail.unreleased_dead().binary_search(&slot).is_err();
+        }
+        true
+    }
+
+    fn ensure_production_sweep_open(&self) -> Result<(), HeapError> {
+        if self.sweep_tail_origin() == Some(TailOrigin::Finalizer) {
+            Err(HeapError::SweepPending)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_slot_edge_production(
+        &mut self,
+        from_slot: u32,
+        key: EdgeKey,
+        value: EdgeValue,
+    ) -> Result<(), HeapError> {
+        if self.close_publish.is_some() || self.sweep_tail_origin() == Some(TailOrigin::Ordinary) {
+            if !self.slot_not_condemned_for_production(from_slot) {
+                return Err(HeapError::SweepPending);
+            }
+            if let EdgeKey::Object { slot, .. } = &key {
+                if !self.slot_not_condemned_for_production(*slot) {
+                    return Err(HeapError::SweepPending);
+                }
+            }
+            match &value {
+                EdgeValue::Table { slot, .. }
+                | EdgeValue::Closure { slot, .. }
+                | EdgeValue::Upvalue { slot, .. }
+                | EdgeValue::Userdata { slot, .. } => {
+                    if !self.slot_not_condemned_for_production(*slot) {
+                        return Err(HeapError::SweepPending);
+                    }
+                }
+                EdgeValue::Scalar(_) => {}
+            }
+            return self.write_from_open(from_slot, key, value);
+        }
+        self.write_from(from_slot, key, value)?;
+        Ok(())
+    }
+
+    fn clear_slot_edge_production(
+        &mut self,
+        from_slot: u32,
+        key: &EdgeKey,
+    ) -> Result<(), HeapError> {
+        if self.close_publish.is_some() || self.sweep_tail_origin() == Some(TailOrigin::Ordinary) {
+            if !self.slot_not_condemned_for_production(from_slot) {
+                return Err(HeapError::SweepPending);
+            }
+            let mut prev = None;
+            let mut cursor = self.slots[from_slot as usize].edge_head;
+            while let Some(index) = cursor {
+                let next = self.edge_slots[index as usize].next;
+                if self.edge_slots[index as usize]
+                    .edge
+                    .as_ref()
+                    .is_some_and(|e| &e.key == key)
+                {
+                    self.unlink_at(from_slot, prev, index);
+                    return Ok(());
+                }
+                prev = Some(index);
+                cursor = next;
+            }
+            return Ok(());
+        }
+        self.unlink_key(from_slot, key)
+    }
+
+    fn write_edge_production(
+        &mut self,
+        from: TableRef,
+        key: EdgeKey,
+        value: EdgeValue,
+    ) -> Result<(), HeapError> {
+        self.write_slot_edge_production(from.slot(), key, value)
+    }
+
+    fn clear_edge_production(
+        &mut self,
+        from: TableRef,
+        key: &EdgeKey,
+    ) -> Result<(), HeapError> {
+        self.clear_slot_edge_production(from.slot(), key)
+    }
+
+    pub(crate) fn write_upvalue_production(
+        &mut self,
+        cell: UpvalueRef,
+        table: TableRef,
+    ) -> Result<(), HeapError> {
+        self.require_upvalue(cell)?;
+        self.require_live(table)?;
+        self.write_slot_edge_production(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Table {
+                slot: table.slot(),
+                generation: table.generation(),
+            },
+        )?;
+        self.barrier_strong_closed_cell(
+            cell.slot(),
+            cell.generation(),
+            table.slot(),
+            table.generation(),
+            mark::ClosedCellTarget::Table,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn write_closure_upvalue_production(
+        &mut self,
+        cell: UpvalueRef,
+        closure: ClosureRef,
+    ) -> Result<(), HeapError> {
+        self.require_upvalue(cell)?;
+        self.require_closure(closure)?;
+        self.write_slot_edge_production(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Closure {
+                slot: closure.slot(),
+                generation: closure.generation(),
+            },
+        )?;
+        self.barrier_strong_closed_cell(
+            cell.slot(),
+            cell.generation(),
+            closure.slot(),
+            closure.generation(),
+            mark::ClosedCellTarget::Closure,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn write_userdata_upvalue_production(
+        &mut self,
+        cell: UpvalueRef,
+        userdata: UserdataRef,
+    ) -> Result<(), HeapError> {
+        self.require_upvalue(cell)?;
+        self.require_userdata(userdata)?;
+        self.write_slot_edge_production(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Userdata {
+                slot: userdata.slot(),
+                generation: userdata.generation(),
+            },
+        )?;
+        self.barrier_strong_closed_cell(
+            cell.slot(),
+            cell.generation(),
+            userdata.slot(),
+            userdata.generation(),
+            mark::ClosedCellTarget::Userdata,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn write_scalar_upvalue_production(
+        &mut self,
+        cell: UpvalueRef,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        if !matches!(
+            value,
+            Value::Bool(_) | Value::Float(_) | Value::String(_) | Value::Bytes(_)
+        ) {
+            return Err(HeapError::WrongKind);
+        }
+        self.require_upvalue(cell)?;
+        self.write_slot_edge_production(
+            cell.slot(),
+            EdgeKey::Field(CURRENT_EDGE),
+            EdgeValue::Scalar(value),
+        )
+    }
+
+    pub(crate) fn clear_upvalue_production(&mut self, cell: UpvalueRef) -> Result<(), HeapError> {
+        self.require_upvalue(cell)?;
+        let key = EdgeKey::Field(CURRENT_EDGE);
+        self.clear_slot_edge_production(cell.slot(), &key)
+    }
+
     /// Writes a scalar, or clears the field when `value` is null.
     pub fn write_guest_scalar(
         &mut self,
@@ -9559,9 +10064,9 @@ impl LuaHeap {
         self.require_live(from)?;
         let edge = key.edge()?;
         if matches!(value, Value::Null) {
-            return self.clear_edge(from, &edge);
+            return self.clear_edge_production(from, &edge);
         }
-        self.write_edge(from, edge, EdgeValue::Scalar(value))
+        self.write_edge_production(from, edge, EdgeValue::Scalar(value))
     }
 
     /// Stores a table edge. The key and the value are the same heap object
@@ -9572,7 +10077,16 @@ impl LuaHeap {
         key: &GuestKey,
         to: TableRef,
     ) -> Result<(), HeapError> {
-        self.write_table_edge(from, key.edge()?, to)
+        self.require_live(from)?;
+        self.require_live(to)?;
+        self.write_edge_production(
+            from,
+            key.edge()?,
+            EdgeValue::Table {
+                slot: to.slot(),
+                generation: to.generation(),
+            },
+        )
     }
 
     /// Stores the original closure generation under a guest key.
@@ -9587,7 +10101,7 @@ impl LuaHeap {
     ) -> Result<(), HeapError> {
         self.require_live(from)?;
         self.require_closure(to)?;
-        self.write_edge(
+        self.write_edge_production(
             from,
             key.edge()?,
             EdgeValue::Closure {
@@ -9597,15 +10111,38 @@ impl LuaHeap {
         )
     }
 
+    pub fn write_guest_userdata(
+        &mut self,
+        from: TableRef,
+        key: &GuestKey,
+        to: UserdataRef,
+    ) -> Result<(), HeapError> {
+        self.require_live(from)?;
+        self.require_userdata(to)?;
+        self.write_edge_production(
+            from,
+            key.edge()?,
+            EdgeValue::Userdata {
+                slot: to.slot(),
+                generation: to.generation(),
+            },
+        )
+    }
+
     pub fn clear_guest(&mut self, from: TableRef, key: &GuestKey) -> Result<(), HeapError> {
         self.require_live(from)?;
-        self.clear_edge(from, &key.edge()?)
+        self.clear_edge_production(from, &key.edge()?)
     }
 
     pub fn read_guest(&self, from: TableRef, key: &GuestKey) -> Result<StoredField, HeapError> {
         self.require_live(from)?;
         let edge = key.edge()?;
         let stored = self.stored_from(from.slot(), &edge);
+        if let (Some(cp), Some(val)) = (self.close_publish.as_ref(), stored) {
+            if cp.hides_dead_weak_entry(self, from, &edge, val) {
+                return Ok(StoredField::Absent);
+            }
+        }
         Ok(match stored {
             None | Some(EdgeValue::Scalar(Value::Null)) => StoredField::Absent,
             Some(EdgeValue::Scalar(value)) => StoredField::Scalar(value.clone()),
@@ -9614,6 +10151,9 @@ impl LuaHeap {
             }
             Some(EdgeValue::Closure { slot, generation }) => {
                 StoredField::Closure(ClosureRef::closure(self.domain, *slot, *generation))
+            }
+            Some(EdgeValue::Userdata { slot, generation }) => {
+                StoredField::Userdata(UserdataRef::userdata(self.domain, *slot, *generation))
             }
             Some(_) => return Err(HeapError::WrongKind),
         })
@@ -9625,6 +10165,235 @@ impl LuaHeap {
         self.slots[table.slot() as usize]
             .token
             .ok_or_else(|| HeapError::Scope("table has no issued token".to_string()))
+    }
+
+    /// Original `lua.userdata` token bound at publication.
+    pub fn bound_userdata_token(&self, userdata: UserdataRef) -> Result<u64, HeapError> {
+        self.require_userdata(userdata)?;
+        self.slots[userdata.slot() as usize]
+            .token
+            .ok_or_else(|| HeapError::Scope("userdata has no issued token".to_string()))
+    }
+
+    pub(crate) fn bind_userdata_token_production(
+        &mut self,
+        userdata: UserdataRef,
+        raw: u64,
+    ) -> Result<(), HeapError> {
+        self.require_userdata(userdata)?;
+        if self.slots[userdata.slot() as usize].token.is_some() {
+            return Err(HeapError::CarrierAlreadyBound);
+        }
+        self.store_slot_token(userdata.slot(), raw);
+        Ok(())
+    }
+
+    pub(crate) fn has_close_publish(&self) -> bool {
+        self.close_publish.is_some()
+    }
+
+    pub(crate) fn scheduler_charged_work(&self) -> u64 {
+        self.scheduler_charged_work
+    }
+
+    pub(super) fn note_scheduler_charged_work(&mut self, units: u64) {
+        self.scheduler_charged_work = self.scheduler_charged_work.saturating_add(units);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_saved_mark_for_test(&self) -> bool {
+        self.mark.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_marked_for_test(&self, slot: u32) -> bool {
+        self.slots
+            .get(slot as usize)
+            .is_some_and(|s| matches!(s.state, SlotState::Live { marked: true }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_publish_phase_name(&self) -> &'static str {
+        match self.close_publish.as_ref().map(|cp| cp.phase()) {
+            None => "None",
+            Some(sweep::ClosePublishPhase::EnumerateTokens) => "EnumerateTokens",
+            Some(sweep::ClosePublishPhase::RetireTokens) => "RetireTokens",
+            Some(sweep::ClosePublishPhase::Select) => "Select",
+            Some(sweep::ClosePublishPhase::Snapshot) => "Snapshot",
+            Some(sweep::ClosePublishPhase::Owners) => "Owners",
+        }
+    }
+
+    pub(super) fn open_close_publish(&mut self) {
+        debug_assert!(self.close_publish.is_none());
+        debug_assert!(self.sweep_tail.is_none());
+        let modes = self.take_drained_ordinary_mark();
+        self.scheduler_freeze_cycle();
+        self.close_publish = Some(sweep::ClosePublish::start(modes));
+    }
+
+    pub(super) fn step_close_publish_enumerate(&mut self, budget: &mut u64) -> u64 {
+        let Some(mut cp) = self.close_publish.take() else {
+            return 0;
+        };
+        let spent = cp.step_enumerate(self, budget);
+        self.close_publish = Some(cp);
+        self.note_scheduler_charged_work(spent);
+        spent
+    }
+
+    pub(super) fn peek_close_publish_doomed(&mut self) -> Option<DoomedToken> {
+        self.close_publish.as_mut()?.peek_doomed()
+    }
+
+    pub(super) fn advance_close_publish_doomed(&mut self) {
+        if let Some(cp) = self.close_publish.as_mut() {
+            cp.advance_doomed();
+            self.note_scheduler_charged_work(1);
+        }
+    }
+
+    pub(super) fn step_close_publish_sweep(&mut self, budget: &mut u64) -> (u64, bool) {
+        let Some(mut cp) = self.close_publish.take() else {
+            return (0, false);
+        };
+        let (spent, finished_tail) = cp.step_sweep(self, budget);
+        self.note_scheduler_charged_work(spent);
+        if let Some(tail) = finished_tail {
+            debug_assert!(self.sweep_tail.is_none());
+            self.sweep_tail = Some(tail);
+            (spent, true)
+        } else {
+            self.close_publish = Some(cp);
+            (spent, false)
+        }
+    }
+
+    pub(super) fn alloc_table_for_close_publish(&mut self) -> Result<TableRef, HeapError> {
+        debug_assert!(self.close_publish.is_some());
+        let (index, generation) = self.alloc_slot_production(HandleKind::Table)?;
+        Ok(TableRef::table(self.domain, index, generation))
+    }
+
+    pub(crate) fn rollback_userdata_production(
+        &mut self,
+        handle: UserdataRef,
+    ) -> Result<(), HeapError> {
+        self.require_userdata(handle)?;
+        let index = handle.slot() as usize;
+        if self.slots[index].token.is_some() {
+            return Err(HeapError::Scope(
+                "cannot rollback userdata with bound host token".to_string(),
+            ));
+        }
+        if self.slots[index].metatable.take().is_some() {
+            self.metatable_edges = self.metatable_edges.saturating_sub(1);
+        }
+        self.clear_rooted_to(Rooted::Userdata(handle));
+        self.release_slot(handle.slot());
+        Ok(())
+    }
+
+    /// Peeks the next published pending finalizer WITHOUT popping or settling it.
+    /// Callers must prepare all fallible callback resources before calling
+    /// [`Self::commit_finalizer_ticket_production`].
+    pub(crate) fn peek_published_pending_finalizer_production(
+        &self,
+    ) -> Result<Option<(PendingFinalizerTicket, PendingFinalizerAction)>, HeapError> {
+        if self.sweep_tail_origin() == Some(TailOrigin::Finalizer) {
+            return Err(HeapError::SweepPending);
+        }
+        if self.close_publish.is_some() || self.sweep_tail_origin() == Some(TailOrigin::Ordinary) {
+            return Ok(None);
+        }
+        let Some(head) = self.pending_finalizers.published_front(&self.slots) else {
+            return Ok(None);
+        };
+        let userdata = UserdataRef::userdata(self.domain, head.slot, head.generation);
+        let action = self.pending_finalizer_action(userdata);
+        Ok(Some((
+            PendingFinalizerTicket {
+                userdata,
+                source: PendingFinalizerSource::PublishedQueue(head),
+            },
+            action,
+        )))
+    }
+
+    /// Peeks the next live unfinalized userdata for explicit VM close in LIFO
+    /// order WITHOUT popping or settling it. Callers commit ownership only
+    /// after all callback setup succeeds.
+    pub(crate) fn peek_close_finalizer_production(
+        &self,
+    ) -> Result<Option<(PendingFinalizerTicket, PendingFinalizerAction)>, HeapError> {
+        self.ensure_sweep_open()?;
+        if let Some(head) = self.pending_finalizers.published_front(&self.slots) {
+            let userdata = UserdataRef::userdata(self.domain, head.slot, head.generation);
+            let action = self.pending_finalizer_action(userdata);
+            return Ok(Some((
+                PendingFinalizerTicket {
+                    userdata,
+                    source: PendingFinalizerSource::PublishedQueue(head),
+                },
+                action,
+            )));
+        }
+        let mut cursor = self.live_userdata_head;
+        while let Some((index, generation)) = cursor {
+            let Some(slot) = self.slots.get(index as usize) else {
+                break;
+            };
+            let next = slot.live_userdata_next;
+            cursor = next;
+            if slot.generation != generation
+                || !slot.live_userdata_linked
+                || slot.kind != HandleKind::Userdata
+                || !matches!(slot.state, SlotState::Live { .. })
+                || slot.finalizer_settled
+                || slot.pending_finalizer
+            {
+                continue;
+            }
+            let userdata = UserdataRef::userdata(self.domain, index, generation);
+            let action = self.pending_finalizer_action(userdata);
+            return Ok(Some((
+                PendingFinalizerTicket {
+                    userdata,
+                    source: PendingFinalizerSource::LiveChain,
+                },
+                action,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Commits one-shot invocation ownership for a previously peeked finalizer
+    /// ticket, popping it from the published queue (if queued) and setting
+    /// `finalizer_settled = true`.
+    pub(crate) fn commit_finalizer_ticket_production(
+        &mut self,
+        ticket: PendingFinalizerTicket,
+    ) -> Result<(), HeapError> {
+        self.ensure_sweep_open()?;
+        match ticket.source {
+            PendingFinalizerSource::PublishedQueue(head) => {
+                let Some(popped) = self
+                    .pending_finalizers
+                    .pop_published_front(&mut self.slots, head)
+                else {
+                    return Err(HeapError::Scope(
+                        "lua pending finalizer head is not published".to_string(),
+                    ));
+                };
+                debug_assert_eq!(popped, head);
+                self.slots[head.slot as usize].finalizer_settled = true;
+            }
+            PendingFinalizerSource::LiveChain => {
+                self.require_userdata(ticket.userdata)?;
+                self.slots[ticket.userdata.slot() as usize].finalizer_settled = true;
+            }
+        }
+        Ok(())
     }
 
     /// Production `next(table, cursor)` over all guest keys (including booleans,
@@ -9660,6 +10429,11 @@ impl LuaHeap {
             if edge.value.is_cursor_gap() {
                 continue;
             }
+            if let Some(cp) = self.close_publish.as_ref() {
+                if cp.hides_dead_weak_entry(self, from, &edge.key, &edge.value) {
+                    continue;
+                }
+            }
             let key = match &edge.key {
                 EdgeKey::Field(field) if *field == Self::MODE_FIELD => {
                     GuestKey::Bytes(b"__mode".to_vec())
@@ -9679,6 +10453,11 @@ impl LuaHeap {
                     generation,
                     kind: HandleKind::Closure,
                 } => GuestKey::Closure(ClosureRef::closure(self.domain, *slot, *generation)),
+                EdgeKey::Object {
+                    slot,
+                    generation,
+                    kind: HandleKind::Userdata,
+                } => GuestKey::Userdata(UserdataRef::userdata(self.domain, *slot, *generation)),
                 EdgeKey::Object { .. } => continue,
             };
             let value = match &edge.value {
@@ -9689,6 +10468,9 @@ impl LuaHeap {
                 }
                 EdgeValue::Closure { slot, generation } => {
                     StoredField::Closure(ClosureRef::closure(self.domain, *slot, *generation))
+                }
+                EdgeValue::Userdata { slot, generation } => {
+                    StoredField::Userdata(UserdataRef::userdata(self.domain, *slot, *generation))
                 }
                 _ => continue,
             };

@@ -36,6 +36,9 @@ pub(crate) mod stdlib_runtime;
 #[cfg(test)]
 #[path = "host_owner/call_final_acceptance.rs"]
 mod call_final_acceptance;
+#[cfg(test)]
+#[path = "host_owner/gc_production_tests.rs"]
+mod gc_production_tests;
 
 pub(crate) use gc_numeric_string::parse_gc_numeric_string;
 
@@ -115,6 +118,36 @@ impl Collection {
     /// Separates a Lua guest fault from host, fuel, and cancellation failures.
     pub fn fault_class(error: &VmError) -> &'static str {
         value_carrier::fault_class(error)
+    }
+
+    /// Explicit Lua VM close lifecycle, distinct from normal `VmStatus::Halted`,
+    /// `Arc` drop, and `reset_for_reuse`.
+    ///
+    /// Runs every remaining live unfinalized userdata `__gc` callback on the
+    /// same halted VM via Core's `Vm::invoke_callable` in LIFO order, records
+    /// callback errors without aborting remaining finalizers, retires host
+    /// carriers/transports/roots, and shuts down the VM so all Core tokens are
+    /// invalidated.
+    pub fn close_vm(vm: &mut Vm) -> Result<(), VmError> {
+        Self::close_vm_with_error_log(vm).map(|_| ())
+    }
+
+    pub(crate) fn close_vm_with_error_log(
+        vm: &mut Vm,
+    ) -> Result<Vec<call_runtime::DetachedFinalizerError>, VmError> {
+        Self::close_vm_with_error_diagnostics(vm).map(|drain| drain.records)
+    }
+
+    pub(crate) fn close_vm_with_error_diagnostics(
+        vm: &mut Vm,
+    ) -> Result<call_runtime::DetachedFinalizerErrorDrain, VmError> {
+        call_runtime::require_quiescent_for_close(vm)?;
+        call_runtime::close_vm_finalizers(vm)?;
+        let drained = call_runtime::drain_finalizer_error_diagnostics(vm);
+        value_carrier::close_owned(vm);
+        call_runtime::close_open(vm);
+        vm.shutdown();
+        Ok(drained)
     }
 }
 
@@ -1319,6 +1352,12 @@ fn runtime_collection(host: &mut HostContext<'_>) -> Result<Collection, VmError>
 /// The tuple field stays private to this owner; plain host slices do not
 /// carry the authority of the bound packed packet, even at width zero.
 pub(super) struct ValidatedPacket(Vec<TableRef>);
+
+impl ValidatedPacket {
+    pub(super) fn empty() -> Self {
+        Self(Vec::new())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum SchedulerRoots<'a> {

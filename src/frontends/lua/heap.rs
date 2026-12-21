@@ -130,7 +130,7 @@ pub use resource::{LuaTableResource, LuaUserdataResource};
 pub(crate) use resource::{TableCloseEvent, TableCloseProbe};
 #[cfg(test)]
 pub(crate) use table::SelectingPendingMark;
-pub(crate) use table::TailOrigin;
+pub(crate) use table::{PendingFinalizerTicket, TailOrigin};
 pub use table::{
     CellValue, CollectReport, GuestClass, GuestKey, HeapError, HeapLimits, HeapStats, LJ_MAX_MEM,
     LuaHeap, ObserveFault, PublishedRead, RootFrameId, SAFEPOINT_GRAPH_EDGE_BOUND,
@@ -524,9 +524,97 @@ fn scheduler_run_inner(
     resume_tail: bool,
     due: bool,
 ) -> Result<SchedulerPulse, HeapError> {
-    let (stopped, origin, cleanup, private) = with_heap(host, |heap| {
+    scheduler_run_inner_mode(host, lim, roots, extra, resume_tail, due, false)
+}
+
+fn advance_close_publish(
+    host: &mut HostContext,
+    budget: u64,
+    resume_tail: bool,
+) -> Result<SchedulerPulse, HeapError> {
+    let mut remaining = budget;
+    let mut spent_any = false;
+    while remaining > 0 {
+        let enum_spent = with_heap(host, |heap| {
+            Ok(heap.step_close_publish_enumerate(&mut remaining))
+        })?;
+        if enum_spent > 0 {
+            spent_any = true;
+        }
+        if remaining == 0 {
+            break;
+        }
+        if let Some(token) = with_heap(host, |heap| Ok(heap.peek_close_publish_doomed()))? {
+            retire_doomed_token(host, token)?;
+            with_heap(host, |heap| {
+                heap.advance_close_publish_doomed();
+                Ok(())
+            })?;
+            remaining -= 1;
+            spent_any = true;
+            continue;
+        }
+        let (sweep_spent, published) = with_heap(host, |heap| {
+            Ok(heap.step_close_publish_sweep(&mut remaining))
+        })?;
+        if sweep_spent > 0 {
+            spent_any = true;
+        }
+        if published {
+            with_heap(host, |heap| {
+                heap.publish_pending_finalizer_prefix();
+                heap.clear_selecting_settlements();
+                Ok(())
+            })?;
+            if !resume_tail {
+                with_heap(host, |heap| {
+                    heap.scheduler_settle_pause(true);
+                    Ok(())
+                })?;
+                return Ok(SchedulerPulse::Published {
+                    window_heads: 0,
+                    window_edges: 0,
+                });
+            }
+            if remaining == 0 {
+                with_heap(host, |heap| {
+                    heap.scheduler_settle_pause(true);
+                    Ok(())
+                })?;
+                return Ok(SchedulerPulse::Paused {
+                    progressed: true,
+                    remaining: 0,
+                });
+            }
+            return scheduler_continue_tail(host, remaining);
+        }
+        if enum_spent == 0 && sweep_spent == 0 {
+            break;
+        }
+    }
+    with_heap(host, |heap| {
+        heap.scheduler_settle_pause(spent_any);
+        Ok(())
+    })?;
+    Ok(SchedulerPulse::Paused {
+        progressed: spent_any,
+        remaining,
+    })
+}
+
+fn scheduler_run_inner_mode(
+    host: &mut HostContext,
+    lim: u64,
+    roots: SchedulerRoots<'_>,
+    extra: Option<TableRef>,
+    resume_tail: bool,
+    due: bool,
+    allow_bounded_close: bool,
+) -> Result<SchedulerPulse, HeapError> {
+    let (stopped, close_publish, origin, cleanup, private) = with_heap(host, |heap| {
         Ok((
             heap.scheduler_state().stopped(),
+            heap.has_close_publish(),
             heap.sweep_tail_origin(),
             heap.has_mark_cleanup(),
             heap.has_private_mark(),
@@ -537,6 +625,20 @@ fn scheduler_run_inner(
     }
     if !due {
         return Ok(SchedulerPulse::NotDue);
+    }
+    if close_publish {
+        return if lim == 0 {
+            Ok(SchedulerPulse::Paused {
+                progressed: false,
+                remaining: 0,
+            })
+        } else {
+            with_heap(host, |heap| {
+                heap.scheduler_commit_debt(heap.scheduler_next_debt());
+                Ok(())
+            })?;
+            advance_close_publish(host, lim, resume_tail)
+        };
     }
     if let Some(origin) = origin {
         if !resume_tail {
@@ -571,6 +673,7 @@ fn scheduler_run_inner(
     if cleanup {
         return with_heap(host, |heap| {
             let removed = heap.clean_cancelled_mark(lim);
+            heap.note_scheduler_charged_work(removed);
             if resume_tail && removed > 0 {
                 heap.scheduler_commit_debt(heap.scheduler_next_debt());
                 heap.scheduler_settle_pause(true);
@@ -586,39 +689,75 @@ fn scheduler_run_inner(
         .map(table::Rooted::Table)
         .collect();
     let mut submission = table::RootSubmission::NotSubmitted;
-    let (used, close) = with_heap(host, |heap| {
+    enum MarkClosePlan {
+        Pause,
+        Atomic(u64, table::DoomedMark),
+        Bounded(u64),
+    }
+    let (used, plan) = with_heap(host, |heap| {
         heap.root_batch_fits(batch.len())?;
         if !heap.has_saved_mark() {
-            heap.open_scheduler_mark()?;
+            if allow_bounded_close {
+                heap.open_scheduler_mark_production()?;
+            } else {
+                heap.open_scheduler_mark()?;
+            }
         }
         let used = heap.advance_ordinary_mark(lim, &batch, &mut submission);
+        heap.note_scheduler_charged_work(used);
         let remaining = lim - used;
-        let close_balance = if remaining > 0 && heap.scheduler_mark_drained() {
-            remaining.checked_sub(heap.scheduler_close_bound())
+        let plan = if remaining > 0 && heap.scheduler_mark_drained() {
+            let close_bound = heap.scheduler_close_bound();
+            if let Some(left) = remaining.checked_sub(close_bound) {
+                heap.scheduler_commit_debt(heap.scheduler_next_debt());
+                heap.note_scheduler_charged_work(close_bound);
+                MarkClosePlan::Atomic(left, heap.scheduler_take_close())
+            } else if allow_bounded_close {
+                heap.scheduler_commit_debt(heap.scheduler_next_debt());
+                heap.open_close_publish();
+                MarkClosePlan::Bounded(remaining)
+            } else {
+                if used > 0 {
+                    heap.scheduler_commit_debt(heap.scheduler_next_debt());
+                }
+                MarkClosePlan::Pause
+            }
         } else {
-            None
+            if used > 0 {
+                heap.scheduler_commit_debt(heap.scheduler_next_debt());
+            }
+            MarkClosePlan::Pause
         };
-        if used > 0 || close_balance.is_some() {
-            heap.scheduler_commit_debt(heap.scheduler_next_debt());
-        }
-        // Reserve the whole interval before taking any close authority.
-        let close = close_balance.map(|left| (left, heap.scheduler_take_close()));
-        Ok((used, close))
+        Ok((used, plan))
     })?;
-    let Some((remaining, doomed)) = close else {
-        with_heap(host, |heap| {
-            heap.scheduler_settle_pause(used > 0);
-            Ok(())
-        })?;
-        return Ok(SchedulerPulse::Paused {
-            progressed: used > 0,
-            remaining: lim - used,
-        });
+    let (remaining, doomed) = match plan {
+        MarkClosePlan::Pause => {
+            with_heap(host, |heap| {
+                heap.scheduler_settle_pause(used > 0);
+                Ok(())
+            })?;
+            return Ok(SchedulerPulse::Paused {
+                progressed: used > 0,
+                remaining: lim - used,
+            });
+        }
+        MarkClosePlan::Bounded(remaining) => {
+            return advance_close_publish(host, remaining, resume_tail);
+        }
+        MarkClosePlan::Atomic(remaining, doomed) => (remaining, doomed),
     };
     for token in doomed.tokens {
         retire_doomed_token(host, token)?;
     }
-    match with_heap(host, |heap| Ok(heap.halt_at_publish(doomed.modes)))? {
+    let publish_halt = with_heap(host, |heap| {
+        let halt = heap.halt_at_publish(doomed.modes);
+        if allow_bounded_close {
+            heap.publish_pending_finalizer_prefix();
+            heap.clear_selecting_settlements();
+        }
+        Ok(halt)
+    })?;
+    match publish_halt {
         table::PublishHalt::Completed(report) => {
             with_heap(host, |heap| {
                 heap.scheduler_complete_cycle();
@@ -1097,6 +1236,366 @@ fn pulse_allocation_mark(
         outcome,
         SchedulerPulse::Completed(_) | SchedulerPulse::Published { .. }
     ) || (bounded && with_heap(host, |heap| Ok(heap.sweep_tail_origin().is_some()))?))
+}
+
+/// Production table publication: allocates an unmarked late table when an
+/// ordinary sweep tail is parked instead of refusing with `SweepPending`.
+pub(crate) fn publish_table_production(
+    host: &mut HostContext,
+) -> Result<(TableRef, i64), HeapError> {
+    if host
+        .scope_state::<LuaHeap>()
+        .is_some_and(LuaHeap::has_close_publish)
+    {
+        let table = with_heap(host, LuaHeap::alloc_table_for_close_publish)?;
+        let resource = match host.push_resource(LuaTableResource::new(table)) {
+            Ok(resource) => resource,
+            Err(error) => {
+                with_heap(host, |heap| heap.rollback(table))?;
+                return Err(HeapError::from_scope(error));
+            }
+        };
+        let raw_u64 = resource.handle().raw();
+        if let Err(error) = with_heap(host, |heap| heap.bind_token(table, raw_u64)) {
+            host.close_resource::<LuaTableResource>(
+                resource.handle(),
+                vm::ResourceCloseReason::Requested,
+            )
+            .map_err(HeapError::from_scope)?;
+            with_heap(host, |heap| heap.rollback(table))?;
+            return Err(error);
+        }
+        let raw = match i64::try_from(raw_u64) {
+            Ok(raw) => raw,
+            Err(_) => {
+                host.close_resource::<LuaTableResource>(
+                    resource.handle(),
+                    vm::ResourceCloseReason::Requested,
+                )
+                .map_err(HeapError::from_scope)?;
+                with_heap(host, |heap| heap.unbind_token(table))?;
+                with_heap(host, |heap| heap.rollback(table))?;
+                return Err(HeapError::CarrierOutOfRange);
+            }
+        };
+        return Ok((table, raw));
+    }
+    match host
+        .scope_state::<LuaHeap>()
+        .and_then(LuaHeap::sweep_tail_origin)
+    {
+        Some(table::TailOrigin::Ordinary) => {
+            let heap = host
+                .scope_state_mut::<LuaHeap>()
+                .expect("ordinary tail keeps its heap installed");
+            let reservation = heap.reserve_late_table()?;
+            let table = reservation.table();
+            let resource = host.push_resource(LuaTableResource::new(table));
+            match resource {
+                Ok(resource) => {
+                    let raw_u64 = resource.handle().raw();
+                    let raw = match i64::try_from(raw_u64) {
+                        Ok(raw) => raw,
+                        Err(_) => {
+                            let _ = host.close_resource::<LuaTableResource>(
+                                resource.handle(),
+                                vm::ResourceCloseReason::Requested,
+                            );
+                            let heap = host
+                                .scope_state_mut::<LuaHeap>()
+                                .expect("ordinary tail keeps its heap installed");
+                            heap.abandon_late(reservation);
+                            return Err(HeapError::CarrierOutOfRange);
+                        }
+                    };
+                    let heap = host
+                        .scope_state_mut::<LuaHeap>()
+                        .expect("ordinary tail keeps its heap installed");
+                    heap.commit_late(reservation, raw_u64);
+                    Ok((table, raw))
+                }
+                Err(error) => {
+                    let heap = host
+                        .scope_state_mut::<LuaHeap>()
+                        .expect("ordinary tail keeps its heap installed");
+                    heap.abandon_late(reservation);
+                    Err(HeapError::from_scope(error))
+                }
+            }
+        }
+        Some(table::TailOrigin::Finalizer) => Err(HeapError::SweepPending),
+        None => publish_table(host),
+    }
+}
+
+/// Production incremental `collectgarbage("step", data)` driver on the
+/// anchor-rooted `LuaHeap`.
+pub(crate) fn scheduler_step_production(
+    host: &mut HostContext,
+    data: i32,
+) -> Result<bool, HeapError> {
+    let (origin, private, bracket) = with_heap(host, |heap| {
+        Ok((
+            heap.sweep_tail_origin(),
+            heap.has_private_mark(),
+            heap.scheduler_finalizer_open(),
+        ))
+    })?;
+    if bracket {
+        return Ok(false);
+    }
+    if origin == Some(TailOrigin::Finalizer) {
+        return Err(HeapError::SweepPending);
+    }
+    if private {
+        return Err(HeapError::MarkActive);
+    }
+    let entry = with_heap(host, |heap| {
+        let entry = heap.scheduler_checkpoint();
+        heap.scheduler_step_threshold(data);
+        Ok(entry)
+    })?;
+    let empty = super::host_owner::ValidatedPacket::empty();
+    let max_slices: u64 = if data <= 0 {
+        1
+    } else {
+        1 + (data as u64).min(64)
+    };
+    let mut any_progress = false;
+    for _ in 0..max_slices {
+        let (lim, due) = with_heap(host, |heap| {
+            Ok((
+                heap.scheduler_state().lim(),
+                heap.scheduler_at_or_over_threshold(),
+            ))
+        })?;
+        if !due {
+            break;
+        }
+        let outcome = scheduler_run_inner_mode(
+            host,
+            lim,
+            SchedulerRoots::Exact(&empty),
+            None,
+            true,
+            true,
+            true,
+        );
+        match outcome {
+            Ok(SchedulerPulse::Completed(_)) => return Ok(true),
+            Ok(SchedulerPulse::Paused {
+                progressed: true, ..
+            })
+            | Ok(SchedulerPulse::CleanupOnly { removed: 1.. }) => {
+                any_progress = true;
+            }
+            Ok(_) => break,
+            Err(error) => {
+                with_heap(host, |heap| {
+                    heap.scheduler_restore_record(entry);
+                    Ok(())
+                })?;
+                return Err(error);
+            }
+        }
+    }
+    if !any_progress {
+        with_heap(host, |heap| {
+            heap.scheduler_restore_record(entry);
+            Ok(())
+        })?;
+    }
+    Ok(false)
+}
+
+/// Records one committed allocation without running a collection pulse.
+pub(crate) fn record_safepoint_commit(host: &mut HostContext) {
+    if let Some(heap) = host.scope_state_mut::<LuaHeap>() {
+        heap.note_safepoint_commit();
+    }
+}
+
+/// Production allocation safepoint pulse: advances at most one bounded
+/// incremental scheduler slice when due. Must be called BEFORE allocating an
+/// unretained object so newborn handles are never collected before rooting.
+pub(crate) fn scheduler_safepoint_production(host: &mut HostContext) -> Result<(), HeapError> {
+    if host.scope_state::<LuaHeap>().is_none() {
+        return Ok(());
+    }
+    let (due, lim, origin, private) = with_heap(host, |heap| {
+        Ok((
+            heap.scheduler_due(),
+            heap.scheduler_state().lim().min(2000),
+            heap.sweep_tail_origin(),
+            heap.has_private_mark(),
+        ))
+    })?;
+    if !due || private || origin == Some(TailOrigin::Finalizer) {
+        return Ok(());
+    }
+    let served = match origin {
+        Some(TailOrigin::Ordinary) => matches!(
+            resume_scheduler_tail(host, lim)?,
+            PublishedResume::Completed(_)
+        ),
+        None => {
+            let empty = super::host_owner::ValidatedPacket::empty();
+            let pulse = scheduler_run_inner_mode(
+                host,
+                lim,
+                SchedulerRoots::Exact(&empty),
+                None,
+                false,
+                true,
+                true,
+            )?;
+            matches!(
+                pulse,
+                SchedulerPulse::Completed(_) | SchedulerPulse::Published { .. }
+            )
+        }
+        Some(TailOrigin::Finalizer) => false,
+    };
+    if served {
+        with_heap(host, |heap| {
+            heap.note_safepoint_served();
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Production full collection with pending-finalizer selection and weak-v
+/// clearing before callbacks run.
+pub(crate) fn scheduler_collect_production(
+    host: &mut HostContext,
+) -> Result<table::CollectReport, HeapError> {
+    let has_close_publish = with_heap(host, |heap| Ok(heap.has_close_publish()))?;
+    if has_close_publish {
+        let _ = advance_close_publish(host, u64::MAX, true)?;
+    }
+    let has_tail = with_heap(host, |heap| Ok(heap.has_sweep_tail()))?;
+    if has_tail {
+        let _ = resume_published_sweep(host, u64::MAX)?;
+    }
+    let base = with_heap(host, |heap| Ok(heap.pending_finalizer_checkpoint()))?;
+    let marked = with_heap(host, |heap| Ok(heap.mark_and_pending_tokens()))?;
+    if let Err(error) = verify_pending_finalizers(host) {
+        with_heap(host, |heap| {
+            heap.discard_pending_finalizers_from(base);
+            heap.discard_settlements();
+            Ok(())
+        })?;
+        return Err(error);
+    }
+    let boundary = close_then_halt_at_publish(host, marked, true, table::TailOrigin::Finalizer)?;
+    let report = match boundary {
+        PublishedBoundary::Completed(report) => report,
+        PublishedBoundary::Published { .. } => match resume_published_sweep(host, u64::MAX)? {
+            PublishedResume::Completed(report) => report,
+            PublishedResume::Paused => return Err(HeapError::SweepDenied),
+        },
+    };
+    with_heap(host, |heap| {
+        heap.publish_pending_finalizer_prefix();
+        heap.clear_selecting_settlements();
+        if !heap.scheduler_finalizer_open() {
+            heap.scheduler_complete_cycle();
+        }
+        Ok(())
+    })?;
+    Ok(report)
+}
+
+pub(crate) fn publish_userdata_production(
+    host: &mut HostContext,
+) -> Result<(UserdataRef, i64), HeapError> {
+    let userdata = with_heap(host, LuaHeap::alloc_userdata_production)?;
+    let resource = match host.push_resource(LuaUserdataResource::new(userdata)) {
+        Ok(resource) => resource,
+        Err(error) => {
+            let _ = with_heap(host, |heap| heap.rollback_userdata_production(userdata));
+            return Err(HeapError::from_scope(error));
+        }
+    };
+    let raw_u64 = resource.handle().raw();
+    if let Err(error) = with_heap(host, |heap| {
+        heap.bind_userdata_token_production(userdata, raw_u64)
+    }) {
+        let _ = host.close_resource::<LuaUserdataResource>(
+            resource.handle(),
+            vm::ResourceCloseReason::Requested,
+        );
+        let _ = with_heap(host, |heap| heap.rollback_userdata_production(userdata));
+        return Err(error);
+    }
+    let raw = match i64::try_from(raw_u64) {
+        Ok(raw) => raw,
+        Err(_) => {
+            let _ = host.close_resource::<LuaUserdataResource>(
+                resource.handle(),
+                vm::ResourceCloseReason::Requested,
+            );
+            let _ = with_heap(host, |heap| heap.unbind_userdata_token(userdata));
+            let _ = with_heap(host, |heap| heap.rollback_userdata_production(userdata));
+            return Err(HeapError::CarrierOutOfRange);
+        }
+    };
+    Ok((userdata, raw))
+}
+
+pub(crate) fn abandon_published_userdata(
+    host: &mut HostContext,
+    userdata: UserdataRef,
+    token: i64,
+) -> Result<(), HeapError> {
+    let raw = u64::try_from(token).map_err(|_| HeapError::CarrierOutOfRange)?;
+    let bound = with_heap(host, |heap| heap.bound_userdata_token(userdata))?;
+    if bound != raw {
+        return Err(HeapError::TokenMismatch);
+    }
+    let handle = vm::ResourceHandle::from_raw(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
+    close_confirmed_token::<LuaUserdataResource>(host, handle)?;
+    with_heap(host, |heap| heap.unbind_userdata_token(userdata))?;
+    with_heap(host, |heap| heap.rollback_userdata_production(userdata))
+}
+
+pub(crate) fn peek_published_pending_finalizer_production(
+    host: &mut HostContext,
+) -> Result<Option<(PendingFinalizerTicket, PendingFinalizerAction)>, HeapError> {
+    with_heap(host, |heap| heap.peek_published_pending_finalizer_production())
+}
+
+pub(crate) fn finish_pending_sweep_for_close(host: &mut HostContext) -> Result<(), HeapError> {
+    loop {
+        let (has_cp, origin) = with_heap(host, |heap| {
+            Ok((heap.has_close_publish(), heap.sweep_tail_origin()))
+        })?;
+        if has_cp {
+            let _ = advance_close_publish(host, u64::MAX, true)?;
+            continue;
+        }
+        match origin {
+            Some(TailOrigin::Ordinary) => {
+                let _ = resume_scheduler_tail(host, u64::MAX)?;
+            }
+            Some(TailOrigin::Finalizer) => return Err(HeapError::SweepPending),
+            None => return Ok(()),
+        }
+    }
+}
+
+pub(crate) fn peek_close_finalizer_production(
+    host: &mut HostContext,
+) -> Result<Option<(PendingFinalizerTicket, PendingFinalizerAction)>, HeapError> {
+    with_heap(host, |heap| heap.peek_close_finalizer_production())
+}
+
+pub(crate) fn commit_finalizer_ticket_production(
+    host: &mut HostContext,
+    ticket: PendingFinalizerTicket,
+) -> Result<(), HeapError> {
+    with_heap(host, |heap| heap.commit_finalizer_ticket_production(ticket))
 }
 
 pub(crate) fn publish_table(host: &mut HostContext) -> Result<(TableRef, i64), HeapError> {

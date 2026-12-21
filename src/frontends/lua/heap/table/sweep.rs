@@ -83,6 +83,7 @@ pub(super) struct SweepSession<'a> {
     pulse_spent: SweepUnits,
 }
 
+#[derive(Debug)]
 struct SweepSlot {
     marked: bool,
     kind: HandleKind,
@@ -244,6 +245,7 @@ impl SweepTail {
                 debug_assert!(spins <= 4, "uncharged tail transition did not settle");
             }
         }
+        heap.note_scheduler_charged_work(releases.saturating_add(roots));
         if matches!(phase, TailPhase::Done) {
             return TailStep::Completed(report.take().expect("a finished tail records one report"));
         }
@@ -1243,6 +1245,605 @@ impl PublishedRead<'_> {
         match error {
             ObserveError::JudgedDead => ObserveFault::JudgedDead,
             ObserveError::Heap(error) => ObserveFault::Heap(error),
+        }
+    }
+}
+
+/// Bounded incremental continuation between a drained ordinary mark and
+/// `SweepTail` (`Release`/`Roots`). Every unit of bound-slot enumeration,
+/// token retirement, Select, Snapshot, and Owners is charged against the
+/// caller's per-call budget so `step` and allocation safepoints never bypass
+/// their allowance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClosePublishPhase {
+    EnumerateTokens,
+    RetireTokens,
+    Select,
+    Snapshot,
+    Owners,
+}
+
+#[derive(Debug)]
+pub(super) struct ClosePublish {
+    phase: ClosePublishPhase,
+    modes: MarkSnapshot,
+    bound_cursor: u32,
+    doomed: Vec<super::DoomedToken>,
+    retire_index: usize,
+    index: usize,
+    dead: Vec<u32>,
+    snapshot: Vec<SweepSlot>,
+    owner: usize,
+    owner_open: bool,
+    owner_weak: bool,
+    owner_weak_keys: bool,
+    prev: Option<u32>,
+    cursor: Option<u32>,
+    marked_nodes: u32,
+    pending_present: bool,
+    settled_present: bool,
+    late_nodes: u32,
+}
+
+impl ClosePublish {
+    pub(super) fn start(modes: MarkSnapshot) -> Self {
+        Self {
+            phase: ClosePublishPhase::EnumerateTokens,
+            modes,
+            bound_cursor: 0,
+            doomed: Vec::new(),
+            retire_index: 0,
+            index: 0,
+            dead: Vec::new(),
+            snapshot: Vec::new(),
+            owner: 0,
+            owner_open: false,
+            owner_weak: false,
+            owner_weak_keys: false,
+            prev: None,
+            cursor: None,
+            marked_nodes: 0,
+            pending_present: false,
+            settled_present: false,
+            late_nodes: 0,
+        }
+    }
+
+    pub(super) fn phase(&self) -> ClosePublishPhase {
+        self.phase
+    }
+
+    pub(super) fn mode_round(&self) -> u64 {
+        self.modes.round
+    }
+
+    fn cycle_metatable(&self, heap: &LuaHeap, owner: usize) -> Option<(u32, u32)> {
+        let slot = &heap.slots[owner];
+        if slot.close_publish_mt_round == self.modes.round {
+            slot.close_publish_mt
+        } else {
+            slot.metatable
+        }
+    }
+
+    /// Records a slot allocated by the mutator while `ClosePublish` is parked.
+    /// The slot is born marked (`Live { marked: true }`), so it is never
+    /// condemned. If Select has already passed this index, it is counted in
+    /// `late_nodes`; if Snapshot already built an entry for this index (e.g.
+    /// free-list reuse), the snapshot entry is refreshed.
+    pub(super) fn note_late_alloc(&mut self, slot: u32, kind: HandleKind, generation: u32) {
+        let idx = slot as usize;
+        let select_passed = match self.phase {
+            ClosePublishPhase::EnumerateTokens | ClosePublishPhase::RetireTokens => false,
+            ClosePublishPhase::Select => idx < self.index,
+            ClosePublishPhase::Snapshot | ClosePublishPhase::Owners => true,
+        };
+        if select_passed {
+            self.late_nodes = self.late_nodes.saturating_add(1);
+        }
+        if let Some(entry) = self.snapshot.get_mut(idx) {
+            *entry = SweepSlot {
+                marked: true,
+                kind,
+                generation,
+                pending: false,
+                settled: false,
+                mode_generation: 0,
+                mode_round: 0,
+                mode_weak: WeakMode::default(),
+            };
+        }
+    }
+
+    /// Repairs the parked Owners edge cursor when the mutator unlinks an edge.
+    pub(super) fn repair_cursor(&mut self, owner: u32, prev: Option<u32>, index: u32, next: Option<u32>) {
+        if self.phase != ClosePublishPhase::Owners || !self.owner_open || self.owner != owner as usize {
+            return;
+        }
+        if self.cursor == Some(index) {
+            self.cursor = next;
+        }
+        if self.prev == Some(index) {
+            self.prev = prev;
+        }
+    }
+
+    /// Returns true when a weak table entry references an unmarked/finalized
+    /// object that this already-committed ClosePublish cycle is clearing.
+    /// Used by production reads so a mutator paused inside ClosePublish never
+    /// resurrects a doomed weak entry or observes a closed token.
+    pub(super) fn hides_dead_weak_entry(
+        &self,
+        heap: &LuaHeap,
+        owner: TableRef,
+        key: &EdgeKey,
+        value: &EdgeValue,
+    ) -> bool {
+        let owner_slot = &heap.slots[owner.slot() as usize];
+        if !matches!(owner_slot.state, SlotState::Live { marked: true }) {
+            return true;
+        }
+        let mode = self.resolve_owner_mode_live(heap, owner.slot() as usize);
+        if !mode.keys && !mode.values {
+            return false;
+        }
+        if mode.keys {
+            if let EdgeKey::Object {
+                slot,
+                generation,
+                kind,
+            } = key
+            {
+                let key_live = heap.slots.get(*slot as usize).is_some_and(|s| {
+                    matches!(s.state, SlotState::Live { marked: true })
+                        && s.kind == *kind
+                        && s.generation == *generation
+                });
+                if !key_live {
+                    return true;
+                }
+            }
+        }
+        let finalized_value = match value {
+            EdgeValue::Userdata { slot, generation } => heap
+                .slots
+                .get(*slot as usize)
+                .is_some_and(|s| {
+                    s.kind == HandleKind::Userdata
+                        && s.generation == *generation
+                        && (s.pending_finalizer || s.finalizer_settled)
+                }),
+            _ => false,
+        };
+        if mode.keys && !mode.values && finalized_value {
+            let hash_key = match key {
+                EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Object { .. } => true,
+                EdgeKey::Field(field) => *field == LuaHeap::MODE_FIELD,
+                EdgeKey::Number(bits) => {
+                    let number = f64::from_bits(*bits);
+                    number < 0.0 || number.fract() != 0.0 || number > LAST_POSSIBLE_ARRAY_INDEX
+                }
+            };
+            if hash_key {
+                return true;
+            }
+        }
+        if mode.values {
+            let val_dead = match value {
+                EdgeValue::Scalar(_) => false,
+                EdgeValue::Table { slot, generation } => !heap
+                    .slots
+                    .get(*slot as usize)
+                    .is_some_and(|s| {
+                        matches!(s.state, SlotState::Live { marked: true })
+                            && s.kind == HandleKind::Table
+                            && s.generation == *generation
+                    }),
+                EdgeValue::Closure { slot, generation } => !heap
+                    .slots
+                    .get(*slot as usize)
+                    .is_some_and(|s| {
+                        matches!(s.state, SlotState::Live { marked: true })
+                            && s.kind == HandleKind::Closure
+                            && s.generation == *generation
+                    }),
+                EdgeValue::Upvalue { slot, generation } => !heap
+                    .slots
+                    .get(*slot as usize)
+                    .is_some_and(|s| {
+                        matches!(s.state, SlotState::Live { marked: true })
+                            && s.kind == HandleKind::Upvalue
+                            && s.generation == *generation
+                    }),
+                EdgeValue::Userdata { slot, generation } => heap
+                    .slots
+                    .get(*slot as usize)
+                    .is_none_or(|s| {
+                        !matches!(s.state, SlotState::Live { marked: true })
+                            || s.kind != HandleKind::Userdata
+                            || s.generation != *generation
+                            || s.pending_finalizer
+                            || s.finalizer_settled
+                    }),
+            };
+            if val_dead {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resolve_owner_mode_live(&self, heap: &LuaHeap, owner: usize) -> WeakMode {
+        let Some((mt_slot, mt_gen)) = self.cycle_metatable(heap, owner) else {
+            return WeakMode::default();
+        };
+        let Some(mt) = heap.slots.get(mt_slot as usize) else {
+            return WeakMode::default();
+        };
+        if !matches!(mt.state, SlotState::Live { marked: true })
+            || mt.kind != HandleKind::Table
+            || mt.generation != mt_gen
+        {
+            return WeakMode::default();
+        }
+        if mt.mode_generation != mt_gen || mt.mode_round != self.modes.round {
+            return WeakMode::default();
+        }
+        match self.modes.modes.as_ref().and_then(|m| m.get(mt_slot as usize)) {
+            Some(mode) => *mode,
+            None => mt.mode_weak,
+        }
+    }
+
+    /// Advances bounded bound-slot enumeration by at most `*budget` units.
+    pub(super) fn step_enumerate(&mut self, heap: &mut LuaHeap, budget: &mut u64) -> u64 {
+        if self.phase != ClosePublishPhase::EnumerateTokens || *budget == 0 {
+            return 0;
+        }
+        let mut spent = 0u64;
+        let mut exhausted = true;
+        let start = self.bound_cursor;
+        for &index in heap.bound_slots.range(start..) {
+            if *budget == 0 {
+                exhausted = false;
+                break;
+            }
+            self.bound_cursor = index.saturating_add(1);
+            heap.scan.node_slot_visits += 1;
+            *budget -= 1;
+            spent += 1;
+            let slot = &heap.slots[index as usize];
+            if let SlotState::Live { marked: false } = slot.state
+                && let Some(raw) = slot.token
+            {
+                self.doomed.push(super::DoomedToken {
+                    raw,
+                    slot: index,
+                    generation: slot.generation,
+                    kind: slot.kind,
+                });
+                heap.scan.scratch.pending_close_pushed += 1;
+            }
+        }
+        if exhausted {
+            self.phase = if self.doomed.is_empty() {
+                ClosePublishPhase::Select
+            } else {
+                ClosePublishPhase::RetireTokens
+            };
+        }
+        spent
+    }
+
+    /// Peeks the next doomed token to retire during `RetireTokens`.
+    pub(super) fn peek_doomed(&mut self) -> Option<super::DoomedToken> {
+        if self.phase != ClosePublishPhase::RetireTokens {
+            return None;
+        }
+        if let Some(&token) = self.doomed.get(self.retire_index) {
+            Some(token)
+        } else {
+            self.doomed.clear();
+            self.retire_index = 0;
+            self.phase = ClosePublishPhase::Select;
+            None
+        }
+    }
+
+    /// Advances past the just-retired doomed token.
+    pub(super) fn advance_doomed(&mut self) {
+        if self.phase == ClosePublishPhase::RetireTokens && self.retire_index < self.doomed.len() {
+            self.retire_index += 1;
+            if self.retire_index >= self.doomed.len() {
+                self.doomed.clear();
+                self.retire_index = 0;
+                self.phase = ClosePublishPhase::Select;
+            }
+        }
+    }
+
+    /// Advances Select / Snapshot / Owners by at most `*budget` units.
+    /// Returns `Some(SweepTail)` once weak publication completes.
+    pub(super) fn step_sweep(&mut self, heap: &mut LuaHeap, budget: &mut u64) -> (u64, Option<SweepTail>) {
+        let mut spent = 0u64;
+        while *budget > 0 {
+            match self.phase {
+                ClosePublishPhase::EnumerateTokens | ClosePublishPhase::RetireTokens => break,
+                ClosePublishPhase::Select => {
+                    if self.index >= heap.slots.len() {
+                        self.index = 0;
+                        if self.dead.is_empty() && !self.pending_present && !self.settled_present {
+                            let tail = SweepTail {
+                                phase: TailPhase::Roots,
+                                origin: TailOrigin::Ordinary,
+                                index: 0,
+                                dead: Vec::new(),
+                                marked_nodes: self.marked_nodes,
+                                live_roots: 0,
+                                late_nodes: self.late_nodes,
+                            };
+                            return (spent, Some(tail));
+                        }
+                        self.phase = ClosePublishPhase::Snapshot;
+                        continue;
+                    }
+                    let idx = self.index;
+                    self.index += 1;
+                    heap.scan.node_slot_visits += 1;
+                    *budget -= 1;
+                    spent += 1;
+                    let slot = &heap.slots[idx];
+                    match slot.state {
+                        SlotState::Live { marked: false } => {
+                            debug_assert!(slot.token.is_none());
+                            self.dead.push(idx as u32);
+                            heap.scan.scratch.dead_slots_pushed += 1;
+                        }
+                        SlotState::Live { marked: true } => {
+                            self.marked_nodes += 1;
+                            if slot.pending_finalizer {
+                                self.pending_present = true;
+                            }
+                            if slot.finalizer_settled {
+                                self.settled_present = true;
+                            }
+                        }
+                        SlotState::Free | SlotState::Retired => {}
+                    }
+                }
+                ClosePublishPhase::Snapshot => {
+                    if self.index >= heap.slots.len() {
+                        self.index = 0;
+                        self.owner = 0;
+                        self.owner_open = false;
+                        self.cursor = None;
+                        self.phase = ClosePublishPhase::Owners;
+                        continue;
+                    }
+                    let idx = self.index;
+                    self.index += 1;
+                    let slot = &heap.slots[idx];
+                    let mode_weak = if slot.mode_generation == slot.generation
+                        && slot.mode_round == self.modes.round
+                    {
+                        match self.modes.modes.as_ref().and_then(|m| m.get(idx)) {
+                            Some(mode) => *mode,
+                            None => slot.mode_weak,
+                        }
+                    } else {
+                        WeakMode::default()
+                    };
+                    self.snapshot.push(SweepSlot {
+                        marked: matches!(slot.state, SlotState::Live { marked: true }),
+                        kind: slot.kind,
+                        generation: slot.generation,
+                        pending: slot.pending_finalizer,
+                        settled: slot.finalizer_settled,
+                        mode_generation: slot.mode_generation,
+                        mode_round: slot.mode_round,
+                        mode_weak,
+                    });
+                    heap.scan.node_slot_visits += 1;
+                    heap.scan.scratch.sweep_bitmap_inited += 1;
+                    *budget -= 1;
+                    spent += 1;
+                }
+                ClosePublishPhase::Owners => {
+                    if let Some(edge_index) = self.cursor {
+                        let owner = self.owner as u32;
+                        let next = heap.edge_slots[edge_index as usize].next;
+                        let action = self.decide_edge(heap, owner, edge_index);
+                        match action {
+                            SweepAction::Keep => self.prev = Some(edge_index),
+                            SweepAction::Gap => {
+                                heap.rewrite_gap(edge_index);
+                                self.prev = Some(edge_index);
+                            }
+                            SweepAction::Drop => heap.unlink_at(owner, self.prev, edge_index),
+                        }
+                        self.cursor = next;
+                        heap.scan.sweep_edge_checks += 1;
+                        *budget -= 1;
+                        spent += 1;
+                    } else if self.owner_open {
+                        self.owner_open = false;
+                        self.owner += 1;
+                    } else if self.owner >= heap.slots.len() {
+                        let tail = SweepTail {
+                            phase: TailPhase::Release,
+                            origin: TailOrigin::Ordinary,
+                            index: 0,
+                            dead: std::mem::take(&mut self.dead),
+                            marked_nodes: self.marked_nodes,
+                            live_roots: 0,
+                            late_nodes: self.late_nodes,
+                        };
+                        return (spent, Some(tail));
+                    } else {
+                        let owner = self.owner;
+                        heap.scan.owner_head_checks += 1;
+                        let mode = self.owner_mode(heap, owner);
+                        self.owner_weak = mode.values;
+                        self.owner_weak_keys = mode.keys;
+                        self.prev = None;
+                        self.cursor = heap.slots[owner].edge_head;
+                        self.owner_open = true;
+                        *budget -= 1;
+                        spent += 1;
+                    }
+                }
+            }
+        }
+        (spent, None)
+    }
+
+    fn is_marked(&self, heap: &LuaHeap, slot: u32) -> bool {
+        if let Some(found) = self.snapshot.get(slot as usize) {
+            found.marked
+        } else {
+            heap.slots
+                .get(slot as usize)
+                .is_some_and(|s| matches!(s.state, SlotState::Live { marked: true }))
+        }
+    }
+
+    fn typed(&self, heap: &LuaHeap, slot: u32, generation: u32, kind: HandleKind) -> bool {
+        if let Some(found) = self.snapshot.get(slot as usize) {
+            found.marked && found.kind == kind && found.generation == generation
+        } else {
+            heap.slots.get(slot as usize).is_some_and(|s| {
+                matches!(s.state, SlotState::Live { marked: true })
+                    && s.kind == kind
+                    && s.generation == generation
+            })
+        }
+    }
+
+    fn pending(&self, slot: u32, generation: u32) -> bool {
+        self.snapshot.get(slot as usize).is_some_and(|found| {
+            found.pending && found.kind == HandleKind::Userdata && found.generation == generation
+        })
+    }
+
+    fn settled(&self, slot: u32, generation: u32) -> bool {
+        self.snapshot.get(slot as usize).is_some_and(|found| {
+            found.settled && found.kind == HandleKind::Userdata && found.generation == generation
+        })
+    }
+
+    fn owner_mode(&self, heap: &LuaHeap, owner: usize) -> WeakMode {
+        let Some(found) = self.snapshot.get(owner) else {
+            return WeakMode::default();
+        };
+        if !found.marked || found.kind != HandleKind::Table {
+            return WeakMode::default();
+        }
+        let Some((mt_slot, mt_gen)) = self.cycle_metatable(heap, owner) else {
+            return WeakMode::default();
+        };
+        let Some(mt) = self.snapshot.get(mt_slot as usize) else {
+            return WeakMode::default();
+        };
+        if !mt.marked || mt.kind != HandleKind::Table || mt.generation != mt_gen {
+            return WeakMode::default();
+        }
+        if mt.mode_generation != mt_gen || mt.mode_round != self.modes.round {
+            return WeakMode::default();
+        }
+        mt.mode_weak
+    }
+
+    fn decide_edge(&self, heap: &LuaHeap, owner: u32, index: u32) -> SweepAction {
+        let edge = heap.edge_slots[index as usize]
+            .edge
+            .as_ref()
+            .expect("owner chain holds an occupied record");
+        let owner_marked = self.is_marked(heap, owner);
+        let weak_values = self.owner_weak;
+        let weak_keys = self.owner_weak_keys;
+        let value_dead = match &edge.value {
+            EdgeValue::Scalar(_) => false,
+            EdgeValue::Table { slot, .. } => !self.is_marked(heap, *slot),
+            EdgeValue::Closure { slot, generation } => {
+                !self.typed(heap, *slot, *generation, HandleKind::Closure)
+            }
+            EdgeValue::Upvalue { slot, generation } => {
+                !self.typed(heap, *slot, *generation, HandleKind::Upvalue)
+            }
+            EdgeValue::Userdata { slot, generation } => {
+                !self.typed(heap, *slot, *generation, HandleKind::Userdata)
+                    || self.pending(*slot, *generation)
+                    || self.settled(*slot, *generation)
+            }
+        };
+        let hash_key = match &edge.key {
+            EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Object { .. } => true,
+            EdgeKey::Field(field) => *field == LuaHeap::MODE_FIELD,
+            EdgeKey::Number(bits) => {
+                let number = f64::from_bits(*bits);
+                number < 0.0 || number.fract() != 0.0 || number > LAST_POSSIBLE_ARRAY_INDEX
+            }
+        };
+        let finalized_value = match &edge.value {
+            EdgeValue::Userdata { slot, generation } => {
+                self.pending(*slot, *generation) || self.settled(*slot, *generation)
+            }
+            EdgeValue::Table { .. }
+            | EdgeValue::Closure { .. }
+            | EdgeValue::Upvalue { .. }
+            | EdgeValue::Scalar(_) => false,
+        };
+        let k_hash_finalized =
+            owner_marked && weak_keys && !weak_values && hash_key && finalized_value;
+        let clear_value = (weak_values && value_dead) || k_hash_finalized;
+        let guest_cursor = !matches!(
+            edge.key,
+            EdgeKey::Object {
+                kind: HandleKind::Userdata,
+                ..
+            }
+        );
+        let make_gap = owner_marked && clear_value && guest_cursor;
+        let value_ok = make_gap
+            || match &edge.value {
+                EdgeValue::Table { slot, .. } => self.is_marked(heap, *slot),
+                EdgeValue::Scalar(_) => true,
+                EdgeValue::Closure { slot, generation } => {
+                    self.typed(heap, *slot, *generation, HandleKind::Closure)
+                }
+                EdgeValue::Upvalue { slot, generation } => {
+                    self.typed(heap, *slot, *generation, HandleKind::Upvalue)
+                }
+                EdgeValue::Userdata { slot, generation } => {
+                    self.typed(heap, *slot, *generation, HandleKind::Userdata)
+                        && !(weak_values
+                            && (self.pending(*slot, *generation)
+                                || self.settled(*slot, *generation)))
+                        && !k_hash_finalized
+                }
+            };
+        let key_ok = match &edge.key {
+            EdgeKey::Field(_)
+            | EdgeKey::Utf8(_)
+            | EdgeKey::Bytes(_)
+            | EdgeKey::Bool(_)
+            | EdgeKey::Number(_) => true,
+            EdgeKey::Object {
+                slot,
+                generation,
+                kind,
+            } if make_gap || edge.value.is_cursor_gap() => {
+                self.typed(heap, *slot, *generation, *kind)
+            }
+            EdgeKey::Object { slot, .. } => self.is_marked(heap, *slot),
+        };
+        let keep = owner_marked && value_ok && key_ok;
+        if !keep {
+            SweepAction::Drop
+        } else if make_gap && !edge.value.is_cursor_gap() {
+            SweepAction::Gap
+        } else {
+            SweepAction::Keep
         }
     }
 }

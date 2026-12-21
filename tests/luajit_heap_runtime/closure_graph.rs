@@ -74,6 +74,7 @@ fn read_capture(host: &mut HostContext<'_>, closure: ClosureRef) -> Value {
     let table = heap::with_heap(host, |heap| match heap.read_cell(closure)? {
         Some(CellValue::Table(table)) => Ok(table),
         Some(CellValue::Closure(_)) => panic!("capture is not a closure"),
+        Some(CellValue::Userdata(_)) => panic!("capture is not a userdata"),
         Some(CellValue::Scalar(_)) => panic!("capture is not a table"),
         None => panic!("capture is nil"),
     })

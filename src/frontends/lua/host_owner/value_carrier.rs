@@ -59,6 +59,10 @@ pub(crate) enum Payload {
     Closure {
         closure: super::super::heap::ClosureRef,
     },
+    Userdata {
+        userdata: super::super::heap::UserdataRef,
+        token: i64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +282,10 @@ fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Payload, String>
                         super::table_runtime::retain_closure(call.vm(), *closure)
                             .map_err(|error| error.to_string())?;
                     }
+                    Payload::Userdata { userdata, .. } => {
+                        super::table_runtime::retain_userdata(call.vm(), *userdata)
+                            .map_err(|error| error.to_string())?;
+                    }
                     _ => {}
                 }
                 Ok(value)
@@ -411,6 +419,9 @@ fn compare(name: &str, left: &Payload, right: &Payload) -> Result<bool, String> 
         (Payload::Closure { .. }, Payload::Closure { .. }) => {
             Err("attempt to compare two function values".to_string())
         }
+        (Payload::Userdata { .. }, Payload::Userdata { .. }) => {
+            Err("attempt to compare two userdata values".to_string())
+        }
         _ => Err("attempt to compare incompatible values".to_string()),
     }
 }
@@ -439,6 +450,7 @@ pub(crate) fn type_label(payload: &Payload) -> &'static str {
         Payload::Bytes(_) => "string",
         Payload::Table { .. } => "table",
         Payload::Closure { .. } => "function",
+        Payload::Userdata { .. } => "userdata",
     }
 }
 
@@ -452,6 +464,9 @@ pub(crate) fn eq_payload(left: &Payload, right: &Payload) -> bool {
         (Payload::Bytes(left), Payload::Bytes(right)) => left == right,
         (Payload::Table { table: left, .. }, Payload::Table { table: right, .. }) => left == right,
         (Payload::Closure { closure: left }, Payload::Closure { closure: right }) => left == right,
+        (Payload::Userdata { userdata: left, .. }, Payload::Userdata { userdata: right, .. }) => {
+            left == right
+        }
         _ => false,
     }
 }
@@ -598,6 +613,7 @@ pub(crate) fn project_payload(payload: &Payload) -> Value {
         // A function has no public product shape. Callers that need the value
         // read the shell; projecting it as a number would invent a result.
         Payload::Closure { .. } => Value::Null,
+        Payload::Userdata { token, .. } => Value::Int(*token),
     }
 }
 
@@ -683,6 +699,7 @@ fn take_raw(call: &mut OwnedHostCall<'_>, raw: i64) -> Result<(), VmError> {
 enum ObjectHold {
     Table(super::super::heap::TableRef),
     Closure(super::super::heap::ClosureRef),
+    Userdata(super::super::heap::UserdataRef),
 }
 
 fn release_table_lease(vm: &mut Vm, handle: ResourceHandle) -> Result<(), VmError> {
@@ -693,14 +710,32 @@ fn release_table_lease(vm: &mut Vm, handle: ResourceHandle) -> Result<(), VmErro
         .and_then(|borrowed| match borrowed.get().payload {
             Payload::Table { table, .. } => Some(ObjectHold::Table(table)),
             Payload::Closure { closure } => Some(ObjectHold::Closure(closure)),
+            Payload::Userdata { userdata, .. } => Some(ObjectHold::Userdata(userdata)),
             _ => None,
         });
     match hold {
         Some(ObjectHold::Table(table)) => super::table_runtime::release(vm, table)?,
         Some(ObjectHold::Closure(closure)) => super::table_runtime::release_closure(vm, closure)?,
+        Some(ObjectHold::Userdata(userdata)) => {
+            super::table_runtime::release_userdata(vm, userdata)?
+        }
         None => {}
     }
     Ok(())
+}
+
+/// Closes a single issued `lua.value` shell, releasing any retained heap hold
+/// and removing it from the carrier ledger.
+pub(crate) fn close_raw_shell(vm: &mut Vm, raw: i64) {
+    if raw <= 0 {
+        return;
+    }
+    let Ok(handle) = ResourceHandle::from_raw(raw as u64) else {
+        return;
+    };
+    let _ = release_table_lease(vm, handle);
+    let _ = vm.host_context().take_owned::<LuaValueCarrier>(handle);
+    note_closed(vm, handle);
 }
 
 /// Drops every shell this scope still owns. A take that already failed is

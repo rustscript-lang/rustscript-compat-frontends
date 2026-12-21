@@ -12,6 +12,14 @@ use super::table_runtime;
 use super::value_carrier::{self, Payload};
 
 pub(crate) const OP_RAWGET: i64 = 1;
+pub(crate) const OP_TEST_NEW_USERDATA: i64 = 9001;
+pub(crate) const OP_TEST_RECORD_CLOSE: i64 = 9002;
+
+#[derive(Default)]
+pub(crate) struct TestUserdataHostAdapter {
+    pub(crate) close_markers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub(crate) created_userdata: Vec<(super::super::heap::UserdataRef, i64)>,
+}
 pub(crate) const OP_RAWSET: i64 = 2;
 pub(crate) const OP_RAWEQUAL: i64 = 3;
 pub(crate) const OP_RAWLEN: i64 = 4;
@@ -84,6 +92,8 @@ pub(crate) enum StdlibResult {
 pub(crate) fn dispatch(vm: &mut Vm, op: i64, args: &[Payload]) -> Result<StdlibResult, VmError> {
     match op {
         OP_RAWGET => op_rawget(vm, args),
+        OP_TEST_NEW_USERDATA => op_test_new_userdata(vm, args),
+        OP_TEST_RECORD_CLOSE => op_test_record_close(vm, args),
         OP_RAWSET => op_rawset(vm, args),
         OP_RAWEQUAL => Ok(op_rawequal(args)),
         OP_RAWLEN => op_rawlen(vm, args),
@@ -336,6 +346,7 @@ fn op_tostring_raw(args: &[Payload]) -> StdlibResult {
         Payload::Closure { closure } => {
             format!("function: 0x{:x}_{:x}", closure.slot(), closure.generation()).into_bytes()
         }
+        Payload::Userdata { token, .. } => format!("userdata: 0x{token:x}").into_bytes(),
     };
     StdlibResult::Ok(vec![Payload::Bytes(bytes)])
 }
@@ -1295,6 +1306,116 @@ fn append_concat_step(
     }
     out.extend_from_slice(bytes);
     Ok(())
+}
+
+fn op_test_new_userdata(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmError> {
+    if vm
+        .host_context()
+        .scope_state::<TestUserdataHostAdapter>()
+        .is_none()
+    {
+        return Ok(StdlibResult::Err("attempt to call a nil value".to_string()));
+    }
+    let with_meta = !matches!(args.first(), None | Some(Payload::Nil) | Some(Payload::Bool(false)));
+    let (userdata, token) = {
+        let mut host = vm.host_context();
+        table_runtime::alloc_with_gc_retry(&mut host, |host| {
+            super::super::heap::publish_userdata_production(host)
+                .map_err(|error| super::fault(error.to_string()))
+        })?
+    };
+    if let Err(error) = table_runtime::retain_userdata(vm, userdata) {
+        let _ = super::super::heap::abandon_published_userdata(
+            &mut vm.host_context(),
+            userdata,
+            token,
+        );
+        return Err(error);
+    }
+    if with_meta {
+        let meta_payload = match table_runtime::new_table_untracked(vm) {
+            Ok(payload) => payload,
+            Err(error) => {
+                let _ = table_runtime::release_userdata(vm, userdata);
+                let _ = super::super::heap::abandon_published_userdata(
+                    &mut vm.host_context(),
+                    userdata,
+                    token,
+                );
+                return Err(error);
+            }
+        };
+        if let Payload::Table {
+            table: meta,
+            token: meta_token,
+        } = meta_payload
+        {
+            let attach_res = {
+                let mut host = vm.host_context();
+                super::super::heap::with_heap(&mut host, |heap| {
+                    heap.set_userdata_metatable_production(userdata, Some(meta))
+                })
+                .map_err(|error| super::fault(error.to_string()))
+            };
+            if let Err(error) = attach_res {
+                let _ = table_runtime::release(vm, meta);
+                let _ = super::super::heap::abandon_published_table(
+                    &mut vm.host_context(),
+                    meta,
+                    meta_token,
+                );
+                let _ = table_runtime::release_userdata(vm, userdata);
+                let _ = super::super::heap::abandon_published_userdata(
+                    &mut vm.host_context(),
+                    userdata,
+                    token,
+                );
+                return Err(error);
+            }
+            if let Err(error) = table_runtime::release(vm, meta) {
+                let _ = super::super::heap::with_heap(&mut vm.host_context(), |heap| {
+                    heap.set_userdata_metatable_production(userdata, None)
+                });
+                let _ = super::super::heap::abandon_published_table(
+                    &mut vm.host_context(),
+                    meta,
+                    meta_token,
+                );
+                let _ = table_runtime::release_userdata(vm, userdata);
+                let _ = super::super::heap::abandon_published_userdata(
+                    &mut vm.host_context(),
+                    userdata,
+                    token,
+                );
+                return Err(error);
+            }
+        }
+    }
+    if let Some(adapter) = vm
+        .host_context()
+        .scope_state_mut::<TestUserdataHostAdapter>()
+    {
+        adapter.created_userdata.push((userdata, token));
+    }
+    Ok(StdlibResult::OkHeld(Payload::Userdata { userdata, token }))
+}
+
+fn op_test_record_close(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmError> {
+    let text = match args.first() {
+        Some(Payload::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+        Some(other) => format!("{other:?}"),
+        None => String::new(),
+    };
+    let mut host = vm.host_context();
+    let Some(adapter) = host.scope_state_mut::<TestUserdataHostAdapter>() else {
+        return Ok(StdlibResult::Err("attempt to call a nil value".to_string()));
+    };
+    adapter
+        .close_markers
+        .lock()
+        .expect("lock close_markers")
+        .push(text);
+    Ok(StdlibResult::Ok(Vec::new()))
 }
 
 #[cfg(test)]

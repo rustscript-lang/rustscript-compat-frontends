@@ -3,6 +3,7 @@
 //! closure; the callable Arc lives on that slot.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use vm::resource::HostResource;
@@ -34,6 +35,7 @@ pub(crate) const RAISE: &str = "lua_call::raise";
 pub(crate) const COMPLETION_CLOSE: &str = "lua_call::completion_close";
 pub(crate) const ENV_NEW: &str = "lua_call::env_new";
 pub(crate) const ENV_ADD: &str = "lua_call::env_add";
+pub(crate) const ENV_DETACH: &str = "lua_call::env_detach";
 pub(crate) const ENV_LINK: &str = "lua_call::env_link";
 pub(crate) const ENV_GET: &str = "lua_call::env_get";
 pub(crate) const ENV_SET: &str = "lua_call::env_set";
@@ -62,6 +64,9 @@ pub(crate) const XP_FINISH: &str = "lua_call::xp_finish";
 pub(crate) const GUEST_SET_META: &str = "lua_call::guest_set_meta";
 pub(crate) const GUEST_GET_META: &str = "lua_call::guest_get_meta";
 pub(crate) const GUEST_COLLECT: &str = "lua_call::guest_collect";
+pub(crate) const FINALIZER_NEXT: &str = "lua_call::finalizer_next";
+pub(crate) const FINALIZER_PACK: &str = "lua_call::finalizer_pack";
+pub(crate) const FINALIZER_DONE: &str = "lua_call::finalizer_done";
 pub(crate) const STDLIB_CALL: &str = "lua_call::stdlib_call";
 pub(crate) const META_FIELD: &str = "lua_call::meta_field";
 pub(crate) const IS_NIL: &str = "lua_call::is_nil";
@@ -96,6 +101,7 @@ enum CompletionKind {
 enum Hold {
     Table(heap::TableRef),
     Closure(ClosureRef),
+    Userdata(heap::UserdataRef),
 }
 
 #[derive(Default)]
@@ -315,6 +321,14 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
             HostTypeSchema::Null,
         ),
         HostFunctionSchema::with_return(
+            ENV_DETACH,
+            vec![
+                borrowed("env", env.clone()),
+                HostParamSchema::value("index", HostTypeSchema::Int),
+            ],
+            HostTypeSchema::Null,
+        ),
+        HostFunctionSchema::with_return(
             ENV_LINK,
             vec![
                 borrowed("child", env.clone()),
@@ -464,7 +478,7 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
         HostFunctionSchema::with_return(
             BUILTIN_GET,
             vec![HostParamSchema::value("id", HostTypeSchema::Int)],
-            value,
+            value.clone(),
         ),
         HostFunctionSchema::with_return(
             PROTECT_WRAP,
@@ -490,6 +504,17 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
             GUEST_COLLECT,
             vec![borrowed("pack", pack.clone())],
             completion.clone(),
+        ),
+        HostFunctionSchema::with_return(FINALIZER_NEXT, Vec::new(), value.clone()),
+        HostFunctionSchema::with_return(FINALIZER_PACK, Vec::new(), pack.clone()),
+        HostFunctionSchema::with_return(
+            FINALIZER_DONE,
+            vec![HostParamSchema::with_passing(
+                "completion",
+                completion.clone(),
+                HostParamPassing::TakeOwned,
+            )],
+            HostTypeSchema::Null,
         ),
         HostFunctionSchema::with_return(
             STDLIB_CALL,
@@ -609,6 +634,10 @@ fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> 
             env_add(call)?;
             Ok(Value::Null)
         }
+        ENV_DETACH => {
+            env_detach(call)?;
+            Ok(Value::Null)
+        }
         ENV_LINK => {
             env_link(call)?;
             Ok(Value::Null)
@@ -654,6 +683,12 @@ fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> 
         GUEST_SET_META => Ok(Value::Int(guest_set_meta(call)?)),
         GUEST_GET_META => Ok(Value::Int(guest_get_meta(call)?)),
         GUEST_COLLECT => Ok(Value::Int(guest_collect(call)?)),
+        FINALIZER_NEXT => Ok(Value::Int(finalizer_next(call)?)),
+        FINALIZER_PACK => Ok(Value::Int(finalizer_pack(call)?)),
+        FINALIZER_DONE => {
+            finalizer_done(call)?;
+            Ok(Value::Null)
+        }
         STDLIB_CALL => Ok(Value::Int(stdlib_call(call)?)),
         META_FIELD => Ok(Value::Int(meta_field(call)?)),
         SELECT_VALUE => Ok(Value::Int(select_value(call)?)),
@@ -720,7 +755,7 @@ fn publish(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let closure = table_runtime::alloc_with_gc_retry(&mut host, |host| {
         let callable = Arc::clone(&callable);
         heap::with_heap(host, |heap| {
-            let closure = heap.alloc_closure()?;
+            let closure = heap.alloc_closure_production()?;
             if let Err(error) = heap.bind_closure_callable(closure, callable) {
                 let _ = heap.rollback_closure(closure);
                 return Err(error);
@@ -1057,6 +1092,7 @@ fn hold_of(payload: &Payload) -> Option<Hold> {
     match payload {
         Payload::Table { table, .. } => Some(Hold::Table(*table)),
         Payload::Closure { closure } => Some(Hold::Closure(*closure)),
+        Payload::Userdata { userdata, .. } => Some(Hold::Userdata(*userdata)),
         _ => None,
     }
 }
@@ -1065,6 +1101,7 @@ fn retain_hold(vm: &mut Vm, hold: Hold) -> Result<(), VmError> {
     match hold {
         Hold::Table(table) => table_runtime::retain_direct(vm, table),
         Hold::Closure(closure) => table_runtime::retain_closure(vm, closure),
+        Hold::Userdata(userdata) => table_runtime::retain_userdata(vm, userdata),
     }
 }
 
@@ -1072,6 +1109,7 @@ fn release_hold(vm: &mut Vm, hold: Hold) -> Result<(), VmError> {
     match hold {
         Hold::Table(table) => table_runtime::release(vm, table),
         Hold::Closure(closure) => table_runtime::release_closure(vm, closure),
+        Hold::Userdata(userdata) => table_runtime::release_userdata(vm, userdata),
     }
 }
 
@@ -1188,18 +1226,22 @@ fn env_new(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let mut host = call.vm().host_context();
     let _ = super::runtime_collection(&mut host)?;
     let table = table_runtime::alloc_with_gc_retry(&mut host, |host| {
-        heap::with_heap(host, |heap| heap.alloc())
+        heap::with_heap(host, |heap| heap.alloc_table_production())
             .map_err(|error| super::fault(error.to_string()))
     })?;
     if let Err(error) = table_runtime::retain_direct(call.vm(), table) {
-        let _ = heap::with_heap(&mut call.vm().host_context(), |heap| heap.rollback(table));
+        let _ = heap::with_heap(&mut call.vm().host_context(), |heap| {
+            heap.rollback_table_production(table)
+        });
         return Err(error);
     }
     match issue_env(call, table) {
         Ok(raw) => Ok(raw),
         Err(error) => {
             let _ = table_runtime::release(call.vm(), table);
-            let _ = heap::with_heap(&mut call.vm().host_context(), |heap| heap.rollback(table));
+            let _ = heap::with_heap(&mut call.vm().host_context(), |heap| {
+                heap.rollback_table_production(table)
+            });
             Err(error)
         }
     }
@@ -1212,7 +1254,7 @@ fn env_add(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
     let _ = super::runtime_collection(&mut host)?;
     table_runtime::alloc_with_gc_retry(&mut host, |host| {
         heap::with_heap(host, |heap| {
-            let cell = heap.alloc_upvalue()?;
+            let cell = heap.alloc_upvalue_production()?;
             if let Err(error) = heap.link_env_cell(table, index, cell) {
                 let _ = heap.rollback_upvalue(cell);
                 return Err(error);
@@ -1221,6 +1263,15 @@ fn env_add(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
         })
         .map_err(|error| super::fault(error.to_string()))
     })
+}
+
+fn env_detach(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
+    let table = env_table(call, 0)?;
+    let index = cell_index(call, 1)?;
+    let mut host = call.vm().host_context();
+    let _ = super::runtime_collection(&mut host)?;
+    heap::with_heap(&mut host, |heap| heap.unlink_env_cell(table, index))
+        .map_err(|error| super::fault(error.to_string()))
 }
 
 fn env_link(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
@@ -1321,6 +1372,10 @@ fn payload_of_cell(heap: &heap::LuaHeap, cell: heap::UpvalueRef) -> Result<Paylo
             Ok(Payload::Table { table, token })
         }
         Some(heap::CellValue::Closure(closure)) => Ok(Payload::Closure { closure }),
+        Some(heap::CellValue::Userdata(userdata)) => {
+            let token = heap.bound_userdata_token(userdata)? as i64;
+            Ok(Payload::Userdata { userdata, token })
+        }
         Some(heap::CellValue::Scalar(_)) => Err(heap::HeapError::WrongKind),
     }
 }
@@ -1331,12 +1386,17 @@ fn write_cell(
     payload: &Payload,
 ) -> Result<(), heap::HeapError> {
     match payload {
-        Payload::Nil => heap.clear_upvalue(cell),
-        Payload::Bool(value) => heap.write_scalar_upvalue(cell, Value::Bool(*value)),
-        Payload::Number(bits) => heap.write_scalar_upvalue(cell, Value::Float(f64::from_bits(*bits))),
-        Payload::Bytes(bytes) => heap.write_scalar_upvalue(cell, Value::bytes(bytes.clone())),
-        Payload::Table { table, .. } => heap.write_upvalue(cell, *table),
-        Payload::Closure { closure } => heap.write_closure_upvalue(cell, *closure),
+        Payload::Nil => heap.clear_upvalue_production(cell),
+        Payload::Bool(value) => heap.write_scalar_upvalue_production(cell, Value::Bool(*value)),
+        Payload::Number(bits) => {
+            heap.write_scalar_upvalue_production(cell, Value::Float(f64::from_bits(*bits)))
+        }
+        Payload::Bytes(bytes) => {
+            heap.write_scalar_upvalue_production(cell, Value::bytes(bytes.clone()))
+        }
+        Payload::Table { table, .. } => heap.write_upvalue_production(cell, *table),
+        Payload::Closure { closure } => heap.write_closure_upvalue_production(cell, *closure),
+        Payload::Userdata { userdata, .. } => heap.write_userdata_upvalue_production(cell, *userdata),
     }
 }
 
@@ -1933,13 +1993,9 @@ fn guest_get_meta(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
 
 fn guest_collect(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let values = cloned_pack(call, 0)?;
-    let option = values.first().unwrap_or(&Payload::Nil);
-    match table_runtime::semantic_collect(call.vm(), option)? {
-        table_runtime::SemanticAccess::Value(payload) => ok_payload(call, payload, false),
-        table_runtime::SemanticAccess::MetaCall { .. } => {
-            Err(super::fault("unexpected metacall from collect"))
-        }
-        table_runtime::SemanticAccess::Guest(message) => fail_message(call, message.to_string()),
+    match table_runtime::semantic_collect(call.vm(), values.first(), values.get(1))? {
+        Ok(payload) => ok_payload(call, payload, false),
+        Err(message) => fail_message(call, message),
     }
 }
 
@@ -2134,6 +2190,7 @@ fn guest_display(payload: &Payload) -> String {
         }
         Payload::Table { .. } => "table".to_string(),
         Payload::Closure { .. } => "function".to_string(),
+        Payload::Userdata { .. } => "userdata".to_string(),
     }
 }
 
@@ -2168,6 +2225,688 @@ pub(crate) fn expand_root(vm: &mut Vm, value: &Value) -> Result<Option<Vec<Paylo
     }
 }
 
+pub(crate) const FINALIZER_ERROR_LOG_MAX_RECORDS: usize = 32;
+pub(crate) const FINALIZER_ERROR_LOG_MAX_RETAINED_BYTES: usize = 4096;
+pub(crate) const FINALIZER_ERROR_REPORTER_MAX_BYTES: usize = 256;
+
+#[derive(Clone, Debug)]
+pub(crate) struct FinalizerErrorRecord {
+    pub(crate) payload: Payload,
+    pub(crate) reporter_line: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DetachedFinalizerPayload {
+    Nil,
+    Bool(bool),
+    Number(u64),
+    Bytes(Vec<u8>),
+    Table { slot: u32, generation: u32 },
+    Closure { slot: u32, generation: u32 },
+    Userdata { slot: u32, generation: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DetachedFinalizerError {
+    pub(crate) payload: DetachedFinalizerPayload,
+    pub(crate) reporter_line: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DetachedFinalizerErrorDrain {
+    pub(crate) records: Vec<DetachedFinalizerError>,
+    pub(crate) evicted_records: u64,
+    pub(crate) dropped_oversized: u64,
+    pub(crate) dropped_unretainable: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FinalizerErrorLogStats {
+    pub(crate) retained_records: usize,
+    pub(crate) retained_bytes: usize,
+    pub(crate) evicted_records: u64,
+    pub(crate) dropped_oversized: u64,
+    pub(crate) dropped_unretainable: u64,
+}
+
+struct StoredFinalizerError {
+    payload: Payload,
+    hold: Option<Hold>,
+    reporter_line: String,
+    retained_bytes: usize,
+}
+
+#[derive(Default)]
+struct FinalizerErrorLog {
+    records: VecDeque<StoredFinalizerError>,
+    retained_bytes: usize,
+    evicted_records: u64,
+    dropped_oversized: u64,
+    dropped_unretainable: u64,
+}
+
+#[derive(Default)]
+struct ActiveFinalizerState {
+    pack_handle: Option<ResourceHandle>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinalizerSetupFault {
+    PackRetain,
+    PackResource,
+    PackLedger,
+    CloseEnvRetain,
+    CloseEnvResource,
+    CloseEnvLedger,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FinalizerSetupFaultSlot {
+    armed: Option<FinalizerSetupFault>,
+}
+
+#[cfg(test)]
+pub(crate) fn arm_finalizer_setup_fault(vm: &mut Vm, fault: FinalizerSetupFault) {
+    let mut host = vm.host_context();
+    if let Ok(slot) = host.scope_state_or_insert_with(FinalizerSetupFaultSlot::default) {
+        slot.armed = Some(fault);
+    }
+}
+
+#[cfg(test)]
+fn take_finalizer_setup_fault(vm: &mut Vm, expected: FinalizerSetupFault) -> bool {
+    let mut host = vm.host_context();
+    let Some(slot) = host.scope_state_mut::<FinalizerSetupFaultSlot>() else {
+        return false;
+    };
+    if slot.armed == Some(expected) {
+        slot.armed = None;
+        return true;
+    }
+    false
+}
+
+fn detach_payload(payload: &Payload) -> DetachedFinalizerPayload {
+    match payload {
+        Payload::Nil => DetachedFinalizerPayload::Nil,
+        Payload::Bool(value) => DetachedFinalizerPayload::Bool(*value),
+        Payload::Number(bits) => DetachedFinalizerPayload::Number(*bits),
+        Payload::Bytes(bytes) => DetachedFinalizerPayload::Bytes(bytes.clone()),
+        Payload::Table { table, .. } => DetachedFinalizerPayload::Table {
+            slot: table.slot(),
+            generation: table.generation(),
+        },
+        Payload::Closure { closure } => DetachedFinalizerPayload::Closure {
+            slot: closure.slot(),
+            generation: closure.generation(),
+        },
+        Payload::Userdata { userdata, .. } => DetachedFinalizerPayload::Userdata {
+            slot: userdata.slot(),
+            generation: userdata.generation(),
+        },
+    }
+}
+
+fn format_finalizer_reporter_line(payload: &Payload) -> String {
+    match payload {
+        Payload::Bytes(bytes) => {
+            let prefix = &bytes[..bytes.len().min(FINALIZER_ERROR_REPORTER_MAX_BYTES)];
+            let nul_pos = prefix.iter().position(|&b| b == 0).unwrap_or(prefix.len());
+            let truncated = String::from_utf8_lossy(&prefix[..nul_pos]);
+            format!("ERROR in finalizer: {truncated}")
+        }
+        other => {
+            let display = guest_display(other);
+            let raw = display.as_bytes();
+            let prefix = &raw[..raw.len().min(FINALIZER_ERROR_REPORTER_MAX_BYTES)];
+            let nul_pos = prefix.iter().position(|&b| b == 0).unwrap_or(prefix.len());
+            let truncated = String::from_utf8_lossy(&prefix[..nul_pos]);
+            format!("ERROR in finalizer: {truncated}")
+        }
+    }
+}
+
+fn finalizer_error_retained_bytes(payload: &Payload, reporter_line: &str) -> usize {
+    let payload_bytes = match payload {
+        Payload::Bytes(bytes) => bytes.len(),
+        _ => 0,
+    };
+    payload_bytes.saturating_add(reporter_line.len())
+}
+
+fn record_finalizer_error(vm: &mut Vm, payload: Payload) -> Result<(), VmError> {
+    let reporter_line = format_finalizer_reporter_line(&payload);
+    let entry_bytes = finalizer_error_retained_bytes(&payload, &reporter_line);
+    if entry_bytes > FINALIZER_ERROR_LOG_MAX_RETAINED_BYTES {
+        let mut host = vm.host_context();
+        let log = host
+            .scope_state_or_insert_with(FinalizerErrorLog::default)
+            .map_err(|error| super::fault(error.to_string()))?;
+        log.dropped_oversized = log.dropped_oversized.saturating_add(1);
+        return Ok(());
+    }
+    let hold = if let Some(held) = hold_of(&payload) {
+        if retain_hold(vm, held).is_err() {
+            let mut host = vm.host_context();
+            let log = host
+                .scope_state_or_insert_with(FinalizerErrorLog::default)
+                .map_err(|error| super::fault(error.to_string()))?;
+            log.dropped_unretainable = log.dropped_unretainable.saturating_add(1);
+            return Ok(());
+        }
+        Some(held)
+    } else {
+        None
+    };
+    let mut evicted_holds = Vec::new();
+    {
+        let mut host = vm.host_context();
+        let log = host
+            .scope_state_or_insert_with(FinalizerErrorLog::default)
+            .map_err(|error| super::fault(error.to_string()))?;
+        while log.records.len() >= FINALIZER_ERROR_LOG_MAX_RECORDS
+            || log.retained_bytes.saturating_add(entry_bytes)
+                > FINALIZER_ERROR_LOG_MAX_RETAINED_BYTES
+        {
+            let Some(oldest) = log.records.pop_front() else {
+                break;
+            };
+            log.retained_bytes = log.retained_bytes.saturating_sub(oldest.retained_bytes);
+            log.evicted_records = log.evicted_records.saturating_add(1);
+            if let Some(old_hold) = oldest.hold {
+                evicted_holds.push(old_hold);
+            }
+        }
+        log.retained_bytes = log.retained_bytes.saturating_add(entry_bytes);
+        log.records.push_back(StoredFinalizerError {
+            payload,
+            hold,
+            reporter_line,
+            retained_bytes: entry_bytes,
+        });
+    }
+    for old_hold in evicted_holds {
+        let _ = release_hold(vm, old_hold);
+    }
+    Ok(())
+}
+
+pub(crate) fn finalizer_error_records(vm: &mut Vm) -> Vec<FinalizerErrorRecord> {
+    vm.host_context()
+        .scope_state::<FinalizerErrorLog>()
+        .map(|log| {
+            log.records
+                .iter()
+                .map(|entry| FinalizerErrorRecord {
+                    payload: entry.payload.clone(),
+                    reporter_line: entry.reporter_line.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn finalizer_error_log_stats(vm: &mut Vm) -> FinalizerErrorLogStats {
+    vm.host_context()
+        .scope_state::<FinalizerErrorLog>()
+        .map(|log| FinalizerErrorLogStats {
+            retained_records: log.records.len(),
+            retained_bytes: log.retained_bytes,
+            evicted_records: log.evicted_records,
+            dropped_oversized: log.dropped_oversized,
+            dropped_unretainable: log.dropped_unretainable,
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn drain_finalizer_error_records(vm: &mut Vm) -> Vec<DetachedFinalizerError> {
+    drain_finalizer_error_diagnostics(vm).records
+}
+
+pub(crate) fn drain_finalizer_error_diagnostics(vm: &mut Vm) -> DetachedFinalizerErrorDrain {
+    let (entries, evicted_records, dropped_oversized, dropped_unretainable) = vm
+        .host_context()
+        .scope_state_mut::<FinalizerErrorLog>()
+        .map(|log| {
+            log.retained_bytes = 0;
+            let evicted = std::mem::take(&mut log.evicted_records);
+            let dropped_over = std::mem::take(&mut log.dropped_oversized);
+            let dropped_unret = std::mem::take(&mut log.dropped_unretainable);
+            (log.records.drain(..).collect::<Vec<_>>(), evicted, dropped_over, dropped_unret)
+        })
+        .unwrap_or_else(|| (Vec::new(), 0, 0, 0));
+    let mut detached = Vec::with_capacity(entries.len());
+    for entry in entries {
+        detached.push(DetachedFinalizerError {
+            payload: detach_payload(&entry.payload),
+            reporter_line: entry.reporter_line,
+        });
+        if let Some(hold) = entry.hold {
+            let _ = release_hold(vm, hold);
+        }
+    }
+    DetachedFinalizerErrorDrain {
+        records: detached,
+        evicted_records,
+        dropped_oversized,
+        dropped_unretainable,
+    }
+}
+
+pub(crate) fn require_quiescent_for_close(vm: &mut Vm) -> Result<(), VmError> {
+    if !vm.execution_frames().is_empty()
+        || vm.execution_scope().is_closing()
+        || vm.waiting_host_op_id().is_some()
+    {
+        return Err(super::fault(
+            "close_vm requires a quiescent halted VM with no active frames, pending host waits, or shutdown in progress",
+        ));
+    }
+    Ok(())
+}
+
+fn build_finalizer_pack(
+    vm: &mut Vm,
+    userdata: heap::UserdataRef,
+    action: heap::PendingFinalizerAction,
+) -> Result<(heap::ClosureRef, ResourceHandle), VmError> {
+    let mut host = vm.host_context();
+    let ud_token = heap::with_heap(&mut host, |heap| heap.bound_userdata_token(userdata))
+        .map_err(|error| super::fault(error.to_string()))? as i64;
+    let ud_payload = Payload::Userdata {
+        userdata,
+        token: ud_token,
+    };
+    let (closure, values): (heap::ClosureRef, Vec<Payload>) = match action {
+        heap::PendingFinalizerAction::Closure(closure) => (closure, vec![ud_payload]),
+        heap::PendingFinalizerAction::TableCall { receiver, call } => {
+            let rec_token = heap::with_heap(&mut host, |heap| heap.bound_token(receiver))
+                .map_err(|error| super::fault(error.to_string()))? as i64;
+            (
+                call,
+                vec![
+                    Payload::Table {
+                        table: receiver,
+                        token: rec_token,
+                    },
+                    ud_payload,
+                ],
+            )
+        }
+        heap::PendingFinalizerAction::UserdataCall { receiver, call } => {
+            let rec_token =
+                heap::with_heap(&mut host, |heap| heap.bound_userdata_token(receiver))
+                    .map_err(|error| super::fault(error.to_string()))? as i64;
+            (
+                call,
+                vec![
+                    Payload::Userdata {
+                        userdata: receiver,
+                        token: rec_token,
+                    },
+                    ud_payload,
+                ],
+            )
+        }
+        heap::PendingFinalizerAction::Skip | heap::PendingFinalizerAction::NonCallable(_) => {
+            return Err(super::fault("non-callable finalizer action"));
+        }
+    };
+    drop(host);
+    #[cfg(test)]
+    if take_finalizer_setup_fault(vm, FinalizerSetupFault::PackRetain) {
+        return Err(super::fault("injected finalizer pack retain failure"));
+    }
+    let mut holds = Vec::new();
+    for item in &values {
+        if let Some(hold) = hold_of(item) {
+            if let Err(error) = retain_hold(vm, hold) {
+                for prior in holds {
+                    let _ = release_hold(vm, prior);
+                }
+                return Err(error);
+            }
+            holds.push(hold);
+        }
+    }
+    #[cfg(test)]
+    if take_finalizer_setup_fault(vm, FinalizerSetupFault::PackResource) {
+        for hold in holds {
+            let _ = release_hold(vm, hold);
+        }
+        return Err(super::fault("injected finalizer pack resource failure"));
+    }
+    let created = match vm.host_context().push_resource(PackCarrier {
+        values: RefCell::new(values),
+        holds: RefCell::new(holds.clone()),
+    }) {
+        Ok(created) => created,
+        Err(error) => {
+            for hold in holds {
+                let _ = release_hold(vm, hold);
+            }
+            return Err(super::fault(error.to_string()));
+        }
+    };
+    let handle = created.handle();
+    #[cfg(test)]
+    if take_finalizer_setup_fault(vm, FinalizerSetupFault::PackLedger) {
+        let _ = close_pack_handle(vm, handle);
+        return Err(super::fault("injected finalizer pack ledger failure"));
+    }
+    if let Err(error) = vm
+        .host_context()
+        .scope_state_or_insert_with(TransportLedger::default)
+        .map(|ledger| ledger.packs.push(handle))
+    {
+        let _ = close_pack_handle(vm, handle);
+        return Err(super::fault(error.to_string()));
+    }
+    Ok((closure, handle))
+}
+
+fn close_pack_handle(vm: &mut Vm, handle: ResourceHandle) -> Result<(), VmError> {
+    let taken = vm
+        .host_context()
+        .take_owned::<PackCarrier>(handle)
+        .map_err(|error| super::fault(error.to_string()))?;
+    let holds = taken.holds.into_inner();
+    for hold in holds {
+        let _ = release_hold(vm, hold);
+    }
+    if let Some(ledger) = vm.host_context().scope_state_mut::<TransportLedger>() {
+        ledger.packs.retain(|item| *item != handle);
+    }
+    Ok(())
+}
+
+fn consume_finalizer_completion(vm: &mut Vm, handle: ResourceHandle) -> Result<(), VmError> {
+    let taken = vm
+        .host_context()
+        .take_owned::<CompletionCarrier>(handle)
+        .map_err(|error| super::fault(error.to_string()))?;
+    if let Some(ledger) = vm.host_context().scope_state_mut::<TransportLedger>() {
+        ledger.completions.retain(|item| *item != handle);
+    }
+    let holds = taken.holds.into_inner();
+    let record_res = match taken.kind.into_inner() {
+        CompletionKind::Err(payload) => record_finalizer_error(vm, payload),
+        CompletionKind::Ok(_) => Ok(()),
+    };
+    for hold in holds {
+        let _ = release_hold(vm, hold);
+    }
+    record_res
+}
+
+fn close_env_handle(vm: &mut Vm, handle: ResourceHandle) -> Result<(), VmError> {
+    let taken = vm
+        .host_context()
+        .take_owned::<EnvCarrier>(handle)
+        .map_err(|error| super::fault(error.to_string()))?;
+    let _ = table_runtime::release(vm, taken.table);
+    if let Some(ledger) = vm.host_context().scope_state_mut::<TransportLedger>() {
+        ledger.envs.retain(|item| *item != handle);
+    }
+    Ok(())
+}
+
+fn finalizer_next(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    let already_open = {
+        let mut host = call.vm().host_context();
+        let _ = super::runtime_collection(&mut host)?;
+        heap::with_heap(&mut host, |heap| Ok(heap.scheduler_finalizer_open()))
+            .map_err(|error| super::fault(error.to_string()))?
+    };
+    if already_open {
+        return value_carrier::issue_shell(call, Payload::Nil);
+    }
+    loop {
+        let peeked = {
+            let mut host = call.vm().host_context();
+            heap::peek_published_pending_finalizer_production(&mut host)
+                .map_err(|error| super::fault(error.to_string()))?
+        };
+        let Some((ticket, action)) = peeked else {
+            return value_carrier::issue_shell(call, Payload::Nil);
+        };
+        match action {
+            heap::PendingFinalizerAction::Skip => {
+                heap::commit_finalizer_ticket_production(&mut call.vm().host_context(), ticket)
+                    .map_err(|error| super::fault(error.to_string()))?;
+                continue;
+            }
+            heap::PendingFinalizerAction::NonCallable(nc) => {
+                let msg = format!("attempt to call a {:?} value", nc);
+                record_finalizer_error(call.vm(), Payload::Bytes(msg.into_bytes()))?;
+                heap::commit_finalizer_ticket_production(&mut call.vm().host_context(), ticket)
+                    .map_err(|error| super::fault(error.to_string()))?;
+                continue;
+            }
+            callable_action => {
+                let (closure, pack_handle) =
+                    build_finalizer_pack(call.vm(), ticket.userdata(), callable_action)?;
+                if let Err(error) = table_runtime::retain_closure(call.vm(), closure) {
+                    let _ = close_pack_handle(call.vm(), pack_handle);
+                    return Err(error);
+                }
+                if let Err(error) = heap::scheduler_enter_finalizer(&mut call.vm().host_context()) {
+                    let _ = table_runtime::release_closure(call.vm(), closure);
+                    let _ = close_pack_handle(call.vm(), pack_handle);
+                    return Err(super::fault(error.to_string()));
+                }
+                if let Err(error) = call
+                    .vm()
+                    .host_context()
+                    .scope_state_or_insert_with(ActiveFinalizerState::default)
+                    .map(|active| active.pack_handle = Some(pack_handle))
+                {
+                    let _ = heap::scheduler_restore_finalizer(&mut call.vm().host_context());
+                    let _ = table_runtime::release_closure(call.vm(), closure);
+                    let _ = close_pack_handle(call.vm(), pack_handle);
+                    return Err(super::fault(error.to_string()));
+                }
+                let raw = match value_carrier::issue_shell(call, Payload::Closure { closure }) {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        let _ = heap::scheduler_restore_finalizer(&mut call.vm().host_context());
+                        let _ = table_runtime::release_closure(call.vm(), closure);
+                        let _ = close_pack_handle(call.vm(), pack_handle);
+                        if let Some(active) = call
+                            .vm()
+                            .host_context()
+                            .scope_state_mut::<ActiveFinalizerState>()
+                        {
+                            active.pack_handle = None;
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = heap::commit_finalizer_ticket_production(
+                    &mut call.vm().host_context(),
+                    ticket,
+                ) {
+                    let _ = heap::scheduler_restore_finalizer(&mut call.vm().host_context());
+                    value_carrier::close_raw_shell(call.vm(), raw);
+                    let _ = close_pack_handle(call.vm(), pack_handle);
+                    if let Some(active) = call
+                        .vm()
+                        .host_context()
+                        .scope_state_mut::<ActiveFinalizerState>()
+                    {
+                        active.pack_handle = None;
+                    }
+                    return Err(super::fault(error.to_string()));
+                }
+                return Ok(raw);
+            }
+        }
+    }
+}
+
+fn finalizer_pack(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    let handle = call
+        .vm()
+        .host_context()
+        .scope_state::<ActiveFinalizerState>()
+        .and_then(|state| state.pack_handle)
+        .ok_or_else(|| super::fault("no active finalizer pack"))?;
+    Ok(handle.raw() as i64)
+}
+
+fn finalizer_done(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
+    let comp_handle = handle_arg(call, 0)?;
+    let record_res = consume_finalizer_completion(call.vm(), comp_handle);
+    let pack_handle = call
+        .vm()
+        .host_context()
+        .scope_state_mut::<ActiveFinalizerState>()
+        .and_then(|state| state.pack_handle.take());
+    if let Some(handle) = pack_handle {
+        let _ = close_pack_handle(call.vm(), handle);
+    }
+    let _ = heap::scheduler_restore_finalizer(&mut call.vm().host_context());
+    record_res
+}
+
+/// Runs all remaining live unfinalized userdata `__gc` callbacks on the same
+/// quiescent halted VM via Core's `Vm::invoke_callable`, continuing past guest
+/// callback errors while propagating real Core/VM faults.
+pub(crate) fn close_vm_finalizers(vm: &mut Vm) -> Result<(), VmError> {
+    require_quiescent_for_close(vm)?;
+    if vm.host_context().scope_state::<heap::LuaHeap>().is_none() {
+        return Ok(());
+    }
+    heap::finish_pending_sweep_for_close(&mut vm.host_context())
+        .map_err(|error| super::fault(error.to_string()))?;
+    loop {
+        let peeked = {
+            let mut host = vm.host_context();
+            heap::peek_close_finalizer_production(&mut host)
+                .map_err(|error| super::fault(error.to_string()))?
+        };
+        let Some((ticket, action)) = peeked else {
+            break;
+        };
+        match action {
+            heap::PendingFinalizerAction::Skip => {
+                heap::commit_finalizer_ticket_production(&mut vm.host_context(), ticket)
+                    .map_err(|error| super::fault(error.to_string()))?;
+                continue;
+            }
+            heap::PendingFinalizerAction::NonCallable(nc) => {
+                let msg = format!("attempt to call a {:?} value", nc);
+                record_finalizer_error(vm, Payload::Bytes(msg.into_bytes()))?;
+                heap::commit_finalizer_ticket_production(&mut vm.host_context(), ticket)
+                    .map_err(|error| super::fault(error.to_string()))?;
+                continue;
+            }
+            callable_action => {
+                let (closure, pack_handle) =
+                    build_finalizer_pack(vm, ticket.userdata(), callable_action)?;
+                let (callable, env_table) = {
+                    let mut host = vm.host_context();
+                    let callable =
+                        match heap::with_heap(&mut host, |heap| heap.closure_callable(closure)) {
+                            Ok(callable) => callable,
+                            Err(error) => {
+                                drop(host);
+                                let _ = close_pack_handle(vm, pack_handle);
+                                return Err(super::fault(error.to_string()));
+                            }
+                        };
+                    let env_table =
+                        match heap::with_heap(&mut host, |heap| heap.closure_env(closure)) {
+                            Ok(env_table) => env_table,
+                            Err(error) => {
+                                drop(host);
+                                let _ = close_pack_handle(vm, pack_handle);
+                                return Err(super::fault(error.to_string()));
+                            }
+                        };
+                    (callable, env_table)
+                };
+                #[cfg(test)]
+                if take_finalizer_setup_fault(vm, FinalizerSetupFault::CloseEnvRetain) {
+                    let _ = close_pack_handle(vm, pack_handle);
+                    return Err(super::fault("injected finalizer close env retain failure"));
+                }
+                if let Err(error) = table_runtime::retain_direct(vm, env_table) {
+                    let _ = close_pack_handle(vm, pack_handle);
+                    return Err(error);
+                }
+                #[cfg(test)]
+                if take_finalizer_setup_fault(vm, FinalizerSetupFault::CloseEnvResource) {
+                    let _ = table_runtime::release(vm, env_table);
+                    let _ = close_pack_handle(vm, pack_handle);
+                    return Err(super::fault(
+                        "injected finalizer close env resource failure",
+                    ));
+                }
+                let env_handle =
+                    match vm.host_context().push_resource(EnvCarrier { table: env_table }) {
+                        Ok(created) => created.handle(),
+                        Err(error) => {
+                            let _ = table_runtime::release(vm, env_table);
+                            let _ = close_pack_handle(vm, pack_handle);
+                            return Err(super::fault(error.to_string()));
+                        }
+                    };
+                #[cfg(test)]
+                if take_finalizer_setup_fault(vm, FinalizerSetupFault::CloseEnvLedger) {
+                    let _ = close_env_handle(vm, env_handle);
+                    let _ = close_pack_handle(vm, pack_handle);
+                    return Err(super::fault("injected finalizer close env ledger failure"));
+                }
+                if let Err(error) = vm
+                    .host_context()
+                    .scope_state_or_insert_with(TransportLedger::default)
+                    .map(|ledger| ledger.envs.push(env_handle))
+                {
+                    let _ = close_env_handle(vm, env_handle);
+                    let _ = close_pack_handle(vm, pack_handle);
+                    return Err(super::fault(error.to_string()));
+                }
+                if let Err(error) = heap::scheduler_enter_finalizer(&mut vm.host_context()) {
+                    let _ = close_env_handle(vm, env_handle);
+                    let _ = close_pack_handle(vm, pack_handle);
+                    return Err(super::fault(error.to_string()));
+                }
+                if let Err(error) =
+                    heap::commit_finalizer_ticket_production(&mut vm.host_context(), ticket)
+                {
+                    let _ = heap::scheduler_restore_finalizer(&mut vm.host_context());
+                    let _ = close_env_handle(vm, env_handle);
+                    let _ = close_pack_handle(vm, pack_handle);
+                    return Err(super::fault(error.to_string()));
+                }
+                let invoke_res = vm.invoke_callable(
+                    Value::Callable(callable),
+                    &[
+                        Value::Int(env_handle.raw() as i64),
+                        Value::Int(pack_handle.raw() as i64),
+                    ],
+                );
+                let _ = heap::scheduler_restore_finalizer(&mut vm.host_context());
+                let _ = close_pack_handle(vm, pack_handle);
+                let _ = close_env_handle(vm, env_handle);
+                match invoke_res {
+                    Ok(Value::Int(comp_raw)) if comp_raw > 0 => {
+                        let comp_handle = ResourceHandle::from_raw(comp_raw as u64)
+                            .map_err(|error| super::fault(error.to_string()))?;
+                        consume_finalizer_completion(vm, comp_handle)?;
+                    }
+                    Ok(_) => {}
+                    Err(vm_error) => return Err(vm_error),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn pack_tables(vm: &mut Vm, raw: i64) -> Option<Vec<value_carrier::TableIdentity>> {
     let handle = ResourceHandle::from_raw(raw as u64).ok()?;
@@ -2197,4 +2936,17 @@ pub(crate) fn pack_tables(vm: &mut Vm, raw: i64) -> Option<Vec<value_carrier::Ta
         })
         .collect();
     Some(tables)
+}
+
+#[cfg(test)]
+pub(crate) fn transport_ledger_counts(vm: &mut Vm) -> (usize, usize, usize) {
+    vm.host_context()
+        .scope_state::<TransportLedger>()
+        .map(|ledger| (ledger.packs.len(), ledger.completions.len(), ledger.envs.len()))
+        .unwrap_or((0, 0, 0))
+}
+
+#[cfg(test)]
+pub(crate) fn record_finalizer_error_for_test(vm: &mut Vm, payload: Payload) -> Result<(), VmError> {
+    record_finalizer_error(vm, payload)
 }

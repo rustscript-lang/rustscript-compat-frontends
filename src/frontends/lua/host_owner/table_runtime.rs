@@ -28,6 +28,7 @@ enum LeaseKind {
     Table,
     Closure,
     Upvalue,
+    Userdata,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +131,29 @@ pub(crate) fn release_upvalue(vm: &mut Vm, cell: heap::UpvalueRef) -> Result<(),
     })
 }
 
+pub(crate) fn retain_userdata(vm: &mut Vm, userdata: heap::UserdataRef) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    retain_object(
+        &mut host,
+        LeaseKind::Userdata,
+        userdata.slot(),
+        userdata.generation(),
+        |heap, anchor| heap.hold_userdata(anchor, userdata),
+    )
+}
+
+pub(crate) fn release_userdata(vm: &mut Vm, userdata: heap::UserdataRef) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    release_object(
+        &mut host,
+        LeaseKind::Userdata,
+        userdata.slot(),
+        userdata.generation(),
+        |heap, anchor| heap.release_hold_userdata(anchor, userdata),
+    )
+}
+
 pub(crate) fn release(vm: &mut Vm, table: TableRef) -> Result<(), VmError> {
     let mut host = vm.host_context();
     boot(&mut host)?;
@@ -151,7 +175,7 @@ pub(crate) fn raw_border_len(vm: &mut Vm, table: TableRef) -> Result<f64, VmErro
 pub(crate) fn new_table_untracked(vm: &mut Vm) -> Result<Payload, VmError> {
     let mut host = vm.host_context();
     alloc_with_gc_retry(&mut host, |host| {
-        let (table, token) = heap::publish_table(host).map_err(fault)?;
+        let (table, token) = heap::publish_table_production(host).map_err(fault)?;
         if let Err(error) = retain_host(host, table, false) {
             let _ = heap::abandon_published_table(host, table, token);
             return Err(error);
@@ -197,12 +221,18 @@ pub(crate) fn metatable_field_unretained(
     value: &Payload,
     field: &[u8],
 ) -> Result<Option<Payload>, VmError> {
-    let Payload::Table { table, .. } = value else {
-        return Ok(None);
-    };
     let mut host = vm.host_context();
     boot(&mut host)?;
-    let Some(meta) = heap::with_heap(&mut host, |heap| heap.metatable(*table)).map_err(fault)? else {
+    let meta = match value {
+        Payload::Table { table, .. } => {
+            heap::with_heap(&mut host, |heap| heap.metatable(*table)).map_err(fault)?
+        }
+        Payload::Userdata { userdata, .. } => {
+            heap::with_heap(&mut host, |heap| heap.userdata_metatable(*userdata)).map_err(fault)?
+        }
+        _ => return Ok(None),
+    };
+    let Some(meta) = meta else {
         return Ok(None);
     };
     let key = GuestKey::Bytes(field.to_vec());
@@ -259,6 +289,13 @@ fn stored_to_payload_unretained(
             })
         }
         StoredField::Closure(closure) => Ok(Payload::Closure { closure }),
+        StoredField::Userdata(userdata) => {
+            let raw =
+                heap::with_heap(host, |heap| heap.bound_userdata_token(userdata)).map_err(fault)?;
+            let token = i64::try_from(raw)
+                .map_err(|_| fault("userdata token does not fit a product value"))?;
+            Ok(Payload::Userdata { userdata, token })
+        }
     }
 }
 
@@ -277,6 +314,13 @@ fn guest_key_to_payload_unretained(
             Ok(Payload::Table { table, token })
         }
         GuestKey::Closure(closure) => Ok(Payload::Closure { closure }),
+        GuestKey::Userdata(userdata) => {
+            let raw =
+                heap::with_heap(host, |heap| heap.bound_userdata_token(userdata)).map_err(fault)?;
+            let token = i64::try_from(raw)
+                .map_err(|_| fault("userdata token does not fit a product value"))?;
+            Ok(Payload::Userdata { userdata, token })
+        }
     }
 }
 
@@ -299,23 +343,36 @@ fn boot(host: &mut HostContext) -> Result<(), VmError> {
     super::runtime_collection(host).map(|_| ())
 }
 
+fn scheduler_stopped(host: &mut HostContext) -> Result<bool, VmError> {
+    heap::with_heap(host, |heap| Ok(heap.scheduler_state().stopped())).map_err(fault)
+}
+
 pub(crate) fn alloc_with_gc_retry<T>(
     host: &mut HostContext,
     mut alloc: impl FnMut(&mut HostContext) -> Result<T, VmError>,
 ) -> Result<T, VmError> {
     let enabled = collection_enabled(host)?;
     ensure_anchor(host)?;
-    if enabled && under_pressure(host)? {
-        relieve_pressure(host)?;
-    }
-    match alloc(host) {
-        Ok(value) => Ok(value),
-        Err(error) if enabled && is_capacity(&error) => {
-            collect_for_retry(host)?;
-            alloc(host)
+    let stopped = scheduler_stopped(host)?;
+    if enabled && !stopped {
+        if under_pressure(host)? {
+            relieve_pressure(host)?;
+        } else {
+            heap::scheduler_safepoint_production(host).map_err(fault)?;
         }
-        Err(error) => Err(error),
     }
+    let value = match alloc(host) {
+        Ok(value) => value,
+        Err(error) if enabled && !stopped && is_capacity(&error) => {
+            collect_for_retry(host)?;
+            alloc(host)?
+        }
+        Err(error) => return Err(error),
+    };
+    if enabled {
+        heap::record_safepoint_commit(host);
+    }
+    Ok(value)
 }
 
 fn new_table(vm: &mut Vm) -> Result<Payload, VmError> {
@@ -324,7 +381,7 @@ fn new_table(vm: &mut Vm) -> Result<Payload, VmError> {
 }
 
 fn publish_retained(host: &mut HostContext) -> Result<Payload, VmError> {
-    let (table, token) = heap::publish_table(host).map_err(fault)?;
+    let (table, token) = heap::publish_table_production(host).map_err(fault)?;
     if let Err(error) = retain_host(host, table, true) {
         clear_pending(host);
         let _ = heap::abandon_published_table(host, table, token);
@@ -364,6 +421,20 @@ fn get_field(call: &mut OwnedHostCall<'_>) -> Result<Payload, VmError> {
             )?;
             Ok(Payload::Closure { closure })
         }
+        StoredField::Userdata(userdata) => {
+            let raw = heap::with_heap(&mut host, |heap| heap.bound_userdata_token(userdata))
+                .map_err(fault)?;
+            let token = i64::try_from(raw)
+                .map_err(|_| fault("userdata token does not fit a product value"))?;
+            retain_object(
+                &mut host,
+                LeaseKind::Userdata,
+                userdata.slot(),
+                userdata.generation(),
+                |heap, anchor| heap.hold_userdata(anchor, userdata),
+            )?;
+            Ok(Payload::Userdata { userdata, token })
+        }
     }
 }
 
@@ -381,10 +452,14 @@ fn set_meta(call: &mut OwnedHostCall<'_>) -> Result<Payload, VmError> {
     boot(&mut host)?;
     match &meta {
         Payload::Nil => {
-            heap::with_heap(&mut host, |heap| heap.set_metatable(owner, None)).map_err(fault)?;
+            heap::with_heap(&mut host, |heap| heap.set_metatable_production(owner, None))
+                .map_err(fault)?;
         }
         Payload::Table { table, .. } => {
-            heap::with_heap(&mut host, |heap| heap.set_metatable(owner, Some(*table))).map_err(fault)?;
+            heap::with_heap(&mut host, |heap| {
+                heap.set_metatable_production(owner, Some(*table))
+            })
+            .map_err(fault)?;
         }
         _ => return Err(guest("setmetatable meta is not a table")),
     }
@@ -421,6 +496,12 @@ fn set_field(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
             heap::with_heap(&mut host, |heap| heap.write_guest_closure(receiver, &key, closure))
                 .map_err(fault)?;
         }
+        Payload::Userdata { userdata, .. } => {
+            heap::with_heap(&mut host, |heap| {
+                heap.write_guest_userdata(receiver, &key, userdata)
+            })
+            .map_err(fault)?;
+        }
         other => {
             let scalar = stored_scalar(&other)?;
             heap::with_heap(&mut host, |heap| heap.write_guest_scalar(receiver, &key, scalar))
@@ -450,7 +531,7 @@ fn collect_now(vm: &mut Vm) -> Result<Payload, VmError> {
     if !collection_enabled(&mut host)? {
         return Ok(number_payload(0.0));
     }
-    heap::collect(&mut host).map_err(fault)?;
+    heap::scheduler_collect(&mut host).map_err(fault)?;
     Ok(number_payload(0.0))
 }
 
@@ -506,7 +587,7 @@ fn retain_host(host: &mut HostContext, table: TableRef, note: bool) -> Result<()
             return Err(fault("injected table root lease failure"));
         }
         heap::with_heap(host, |heap| {
-            heap.set_object_edge(anchor, table, table)?;
+            heap.hold_table_production(anchor, table)?;
             Ok(())
         })
         .map_err(fault)?;
@@ -636,7 +717,7 @@ fn release_host(host: &mut HostContext, table: TableRef) -> Result<(), VmError> 
             .and_then(|ledger| ledger.anchor)
             .ok_or_else(|| fault("table root anchor is missing"))?;
         heap::with_heap(host, |heap| {
-            heap.clear_object_edge(anchor, table)?;
+            heap.release_hold_table_production(anchor, table)?;
             Ok(())
         })
         .map_err(fault)?;
@@ -716,6 +797,7 @@ fn guest_key(payload: &Payload) -> Result<GuestKey, VmError> {
         Payload::Bytes(bytes) => Ok(GuestKey::Bytes(bytes.clone())),
         Payload::Table { table, .. } => Ok(GuestKey::Object(*table)),
         Payload::Closure { closure } => Ok(GuestKey::Closure(*closure)),
+        Payload::Userdata { userdata, .. } => Ok(GuestKey::Userdata(*userdata)),
     }
 }
 
@@ -736,7 +818,7 @@ fn stored_scalar(payload: &Payload) -> Result<Value, VmError> {
         Payload::Bool(value) => Ok(Value::Bool(*value)),
         Payload::Number(bits) => Ok(Value::Float(f64::from_bits(*bits))),
         Payload::Bytes(bytes) => Ok(Value::bytes(bytes.clone())),
-        Payload::Nil | Payload::Table { .. } | Payload::Closure { .. } => {
+        Payload::Nil | Payload::Table { .. } | Payload::Closure { .. } | Payload::Userdata { .. } => {
             Err(fault("internal scalar store saw a non-scalar"))
         }
     }
@@ -788,15 +870,16 @@ fn collection_enabled(host: &mut HostContext) -> Result<bool, VmError> {
 
 /// Core's default resource-table cap. Automatic collection must stay inside it.
 const NATIVE_RESOURCE_LIMIT: usize = 1024;
-/// Room for the still-live table token and value shell, plus the new pair and
-/// the field shells a constructor installs after `new` returns.
+/// Room for the still-live table token and value shell, plus the new pair,
+/// field shells, and per-iteration transport carriers installed after `new` returns.
+const RESOURCE_HEADROOM: usize = 32;
 const ALLOCATION_HEADROOM: u32 = 8;
 
 fn under_pressure(host: &mut HostContext) -> Result<bool, VmError> {
     let resources = host.resource_count();
     let stats = heap::stats(host).map_err(fault)?;
     let limits = heap::HeapLimits::production();
-    Ok(resources.saturating_add(ALLOCATION_HEADROOM as usize) >= NATIVE_RESOURCE_LIMIT
+    Ok(resources.saturating_add(RESOURCE_HEADROOM) >= NATIVE_RESOURCE_LIMIT
         || stats.live_nodes.saturating_add(ALLOCATION_HEADROOM) >= limits.nodes
         || stats.edge_slots.saturating_add(ALLOCATION_HEADROOM) >= limits.edges)
 }
@@ -804,14 +887,14 @@ fn under_pressure(host: &mut HostContext) -> Result<bool, VmError> {
 fn relieve_pressure(host: &mut HostContext) -> Result<(), VmError> {
     compact_gaps(host)?;
     if under_pressure(host)? {
-        heap::collect(host).map_err(fault)?;
+        heap::scheduler_collect_production(host).map_err(fault)?;
     }
     Ok(())
 }
 
 fn collect_for_retry(host: &mut HostContext) -> Result<(), VmError> {
     compact_gaps(host)?;
-    heap::collect(host).map_err(fault)?;
+    heap::scheduler_collect_production(host).map_err(fault)?;
     Ok(())
 }
 
@@ -935,11 +1018,14 @@ pub(crate) fn semantic_set_meta(
     boot(&mut host)?;
     match meta {
         Payload::Nil => {
-            heap::with_heap(&mut host, |heap| heap.set_metatable(*owner, None)).map_err(fault)?;
+            heap::with_heap(&mut host, |heap| heap.set_metatable_production(*owner, None))
+                .map_err(fault)?;
         }
         Payload::Table { table, .. } => {
-            heap::with_heap(&mut host, |heap| heap.set_metatable(*owner, Some(*table)))
-                .map_err(fault)?;
+            heap::with_heap(&mut host, |heap| {
+                heap.set_metatable_production(*owner, Some(*table))
+            })
+            .map_err(fault)?;
         }
         _ => {
             return Ok(SemanticAccess::Guest("bad argument #2 to 'setmetatable' (nil or table expected)"));
@@ -952,30 +1038,152 @@ pub(crate) fn semantic_get_meta(
     vm: &mut Vm,
     value: &Payload,
 ) -> Result<SemanticAccess, VmError> {
-    let Payload::Table { table: owner, .. } = value else {
-        return Ok(SemanticAccess::Value(Payload::Nil));
-    };
     let mut host = vm.host_context();
     boot(&mut host)?;
-    match heap::with_heap(&mut host, |heap| heap.metatable(*owner)).map_err(fault)? {
+    let meta = match value {
+        Payload::Table { table: owner, .. } => {
+            heap::with_heap(&mut host, |heap| heap.metatable(*owner)).map_err(fault)?
+        }
+        Payload::Userdata { userdata, .. } => {
+            heap::with_heap(&mut host, |heap| heap.userdata_metatable(*userdata)).map_err(fault)?
+        }
+        _ => return Ok(SemanticAccess::Value(Payload::Nil)),
+    };
+    match meta {
         None => Ok(SemanticAccess::Value(Payload::Nil)),
         Some(table) => Ok(SemanticAccess::Value(table_payload(&mut host, table, false)?)),
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProdGcOption {
+    Stop,
+    Restart,
+    Collect,
+    Count,
+    Step,
+    SetPause,
+    SetStepMul,
+    IsRunning,
+}
+
+fn parse_prod_gc_option(option: Option<&Payload>) -> Result<ProdGcOption, String> {
+    let bytes = match option {
+        None | Some(Payload::Nil) => return Ok(ProdGcOption::Collect),
+        Some(Payload::Bytes(bytes)) => bytes.as_slice(),
+        Some(Payload::Number(bits)) => {
+            let text = String::from_utf8_lossy(&value_carrier::number_to_bytes(f64::from_bits(*bits))).into_owned();
+            return Err(format!("bad argument #1 to 'collectgarbage' (invalid option '{text}')"));
+        }
+        Some(other) => {
+            return Err(format!(
+                "bad argument #1 to 'collectgarbage' (string expected, got {})",
+                value_carrier::type_label(other)
+            ));
+        }
+    };
+    Ok(match bytes {
+        b"stop" => ProdGcOption::Stop,
+        b"restart" => ProdGcOption::Restart,
+        b"collect" => ProdGcOption::Collect,
+        b"count" => ProdGcOption::Count,
+        b"step" => ProdGcOption::Step,
+        b"setpause" => ProdGcOption::SetPause,
+        b"setstepmul" => ProdGcOption::SetStepMul,
+        b"isrunning" => ProdGcOption::IsRunning,
+        _ => {
+            let text = String::from_utf8_lossy(bytes);
+            return Err(format!("bad argument #1 to 'collectgarbage' (invalid option '{text}')"));
+        }
+    })
+}
+
+fn parse_prod_gc_data(data: Option<&Payload>) -> Result<i32, String> {
+    let value = match data {
+        None | Some(Payload::Nil) => return Ok(0),
+        Some(value) => value,
+    };
+    match value {
+        Payload::Number(bits) => Ok(super::gc_numeric_string::gc_float_to_i32(f64::from_bits(*bits))),
+        Payload::Bytes(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(super::parse_gc_numeric_string)
+            .ok_or_else(|| "bad argument #2 to 'collectgarbage' (number expected, got string)".to_string()),
+        other => Err(format!(
+            "bad argument #2 to 'collectgarbage' (number expected, got {})",
+            value_carrier::type_label(other)
+        )),
+    }
+}
+
 pub(crate) fn semantic_collect(
     vm: &mut Vm,
-    option: &Payload,
-) -> Result<SemanticAccess, VmError> {
-    match option {
-        Payload::Nil => Ok(SemanticAccess::Value(collect_now(vm)?)),
-        Payload::Bytes(bytes) => match bytes.as_slice() {
-            b"collect" => Ok(SemanticAccess::Value(collect_now(vm)?)),
-            b"count" => Ok(SemanticAccess::Value(count_now(vm)?)),
-            _ => Ok(SemanticAccess::Guest("attempt to call collectgarbage with an unsupported option")),
-        },
-        _ => Ok(SemanticAccess::Guest("attempt to call collectgarbage with a non-string option")),
-    }
+    option: Option<&Payload>,
+    data: Option<&Payload>,
+) -> Result<Result<Payload, String>, VmError> {
+    let opt = match parse_prod_gc_option(option) {
+        Ok(opt) => opt,
+        Err(msg) => return Ok(Err(msg)),
+    };
+    let data = match parse_prod_gc_data(data) {
+        Ok(data) => data,
+        Err(msg) => return Ok(Err(msg)),
+    };
+    let mut host = vm.host_context();
+    let enabled = collection_enabled(&mut host)?;
+    let result = match opt {
+        ProdGcOption::Stop => {
+            heap::with_heap(&mut host, |heap| {
+                heap.scheduler_stop();
+                Ok(())
+            })
+            .map_err(fault)?;
+            number_payload(0.0)
+        }
+        ProdGcOption::Restart => {
+            heap::with_heap(&mut host, |heap| {
+                heap.scheduler_restart(data);
+                Ok(())
+            })
+            .map_err(fault)?;
+            number_payload(0.0)
+        }
+        ProdGcOption::Collect => {
+            if enabled {
+                heap::scheduler_collect_production(&mut host).map_err(fault)?;
+            }
+            number_payload(0.0)
+        }
+        ProdGcOption::Count => {
+            let kib = heap::with_heap(&mut host, |heap| Ok(heap.logical_kib())).map_err(fault)?;
+            number_payload(kib)
+        }
+        ProdGcOption::Step => {
+            if !enabled {
+                Payload::Bool(false)
+            } else {
+                let done = heap::scheduler_step_production(&mut host, data).map_err(fault)?;
+                Payload::Bool(done)
+            }
+        }
+        ProdGcOption::SetPause => {
+            let prev = heap::with_heap(&mut host, |heap| Ok(heap.scheduler_set_pause(data as u32)))
+                .map_err(fault)?;
+            number_payload(f64::from(prev as i32))
+        }
+        ProdGcOption::SetStepMul => {
+            let prev =
+                heap::with_heap(&mut host, |heap| Ok(heap.scheduler_set_stepmul(data as u32)))
+                    .map_err(fault)?;
+            number_payload(f64::from(prev as i32))
+        }
+        ProdGcOption::IsRunning => {
+            let running = heap::with_heap(&mut host, |heap| Ok(!heap.scheduler_state().stopped()))
+                .map_err(fault)?;
+            Payload::Bool(running)
+        }
+    };
+    Ok(Ok(result))
 }
 
 pub(crate) fn semantic_get(
@@ -1129,6 +1337,20 @@ fn read_table(vm: &mut Vm, table: TableRef, key_payload: &Payload) -> Result<Sem
             )?;
             Payload::Closure { closure }
         }
+        StoredField::Userdata(userdata) => {
+            let raw = heap::with_heap(&mut host, |heap| heap.bound_userdata_token(userdata))
+                .map_err(fault)?;
+            let token = i64::try_from(raw)
+                .map_err(|_| fault("userdata token does not fit a product value"))?;
+            retain_object(
+                &mut host,
+                LeaseKind::Userdata,
+                userdata.slot(),
+                userdata.generation(),
+                |heap, anchor| heap.hold_userdata(anchor, userdata),
+            )?;
+            Payload::Userdata { userdata, token }
+        }
     };
     Ok(SemanticAccess::Value(payload))
 }
@@ -1154,6 +1376,12 @@ fn write_table(
         Payload::Closure { closure } => {
             heap::with_heap(&mut host, |heap| heap.write_guest_closure(table, &key, *closure))
                 .map_err(fault)?;
+        }
+        Payload::Userdata { userdata, .. } => {
+            heap::with_heap(&mut host, |heap| {
+                heap.write_guest_userdata(table, &key, *userdata)
+            })
+            .map_err(fault)?;
         }
         other => {
             let scalar = stored_scalar(other)?;

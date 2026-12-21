@@ -1925,6 +1925,31 @@ impl<'a> Lowerer<'a> {
         for slot in slots {
             out.extend(self.close_slot(slot, line)?);
         }
+        if let Some(env_slot) = self.env_slot {
+            let ended_cells: Vec<u32> = self
+                .resolution
+                .bindings
+                .iter()
+                .enumerate()
+                .filter(|(_, binding)| binding.visible_to == end)
+                .filter_map(|(index, _)| {
+                    if self.binding_owned_by(index, self.func_span) {
+                        self.cell_index(self.func_span, index)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for cell in ended_cells {
+                let detach = self.host_call(
+                    call_runtime::ENV_DETACH,
+                    vec![var(env_slot), int(i64::from(cell))],
+                    &[call_runtime::env_type(), TypeSchema::Int],
+                    line,
+                )?;
+                out.push(assign(self.discard, detach, line));
+            }
+        }
         Ok(out)
     }
 
@@ -1941,6 +1966,31 @@ impl<'a> Lowerer<'a> {
         let mut out = Vec::new();
         for slot in slots {
             out.extend(self.close_slot(slot, line)?);
+        }
+        if let Some(env_slot) = self.env_slot {
+            let ended_cells: Vec<u32> = self
+                .resolution
+                .bindings
+                .iter()
+                .enumerate()
+                .filter(|(_, binding)| binding.span.start < end && binding.visible_to <= end)
+                .filter_map(|(index, _)| {
+                    if self.binding_owned_by(index, self.func_span) {
+                        self.cell_index(self.func_span, index)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for cell in ended_cells {
+                let detach = self.host_call(
+                    call_runtime::ENV_DETACH,
+                    vec![var(env_slot), int(i64::from(cell))],
+                    &[call_runtime::env_type(), TypeSchema::Int],
+                    line,
+                )?;
+                out.push(assign(self.discard, detach, line));
+            }
         }
         Ok(out)
     }
@@ -4927,11 +4977,25 @@ impl<'a> Lowerer<'a> {
                 self.pack_completion_builtin(call_runtime::GUEST_GET_META, pack, discard, outcome, line)?
             }
             "collectgarbage" => {
-                self.pack_completion_builtin(call_runtime::GUEST_COLLECT, pack, discard, outcome, line)?
+                self.collectgarbage_builtin_body(pack, discard, outcome, line)?
             }
             "pcall" => self.pcall_builtin_body(pack, discard, outcome, line)?,
             "xpcall" => self.xpcall_builtin_body(pack, discard, outcome, line)?,
             "rawget" => self.stdlib_op_builtin(stdlib_runtime::OP_RAWGET, pack, discard, outcome, line)?,
+            "__host_new_userdata" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_TEST_NEW_USERDATA,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "__host_record_close" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_TEST_RECORD_CLOSE,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
             "rawset" => self.stdlib_op_builtin(stdlib_runtime::OP_RAWSET, pack, discard, outcome, line)?,
             "rawequal" => self.stdlib_op_builtin(stdlib_runtime::OP_RAWEQUAL, pack, discard, outcome, line)?,
             "rawlen" => self.stdlib_op_builtin(stdlib_runtime::OP_RAWLEN, pack, discard, outcome, line)?,
@@ -5082,6 +5146,108 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         self.swap_completion(discard, outcome, selected, line)
+    }
+
+    fn collectgarbage_builtin_body(
+        &mut self,
+        pack: LocalSlot,
+        discard: LocalSlot,
+        outcome: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut out = self.pack_completion_builtin(
+            call_runtime::GUEST_COLLECT,
+            pack,
+            discard,
+            outcome,
+            line,
+        )?;
+        let fin_callee = self.alloc("$gc_fin_callee")?;
+        let fin_loaded = self.alloc("$gc_fin_loaded")?;
+        let fin_env = self.alloc("$gc_fin_env")?;
+        let fin_pack = self.alloc("$gc_fin_pack")?;
+        let fin_res = self.alloc("$gc_fin_res")?;
+        let next_expr = self.host_call(call_runtime::FINALIZER_NEXT, Vec::new(), &[], line)?;
+        let is_nil = self.host_call(
+            call_runtime::IS_NIL,
+            vec![var(fin_callee)],
+            &[value_schema()],
+            line,
+        )?;
+        let mut stop_branch = self.close_value_stmt(discard, fin_callee, line)?;
+        stop_branch.push(CoreStmt::Break { line });
+
+        let loaded_expr = self.host_call(
+            call_runtime::LOAD,
+            vec![var(fin_callee)],
+            &[value_schema()],
+            line,
+        )?;
+        let env_expr = self.host_call(
+            call_runtime::ENV_OF,
+            vec![var(fin_callee)],
+            &[value_schema()],
+            line,
+        )?;
+        let pack_expr = self.host_call(call_runtime::FINALIZER_PACK, Vec::new(), &[], line)?;
+        let done_expr = self.host_call(
+            call_runtime::FINALIZER_DONE,
+            vec![var(fin_res)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let mut run_branch = vec![
+            self.let_typed(fin_loaded, TypeSchema::Unknown, loaded_expr, line),
+            self.let_typed(fin_env, call_runtime::env_type(), env_expr, line),
+            self.let_typed(fin_pack, call_runtime::pack_type(), pack_expr, line),
+            self.let_typed(
+                fin_res,
+                call_runtime::completion_type(),
+                CoreExpr::LocalCall(
+                    fin_loaded,
+                    Vec::new(),
+                    vec![var(fin_env), var(fin_pack)],
+                    None,
+                ),
+                line,
+            ),
+            assign(discard, done_expr, line),
+        ];
+        let close_env = self.host_call(
+            call_runtime::ENV_CLOSE,
+            vec![var(fin_env)],
+            &[call_runtime::env_type()],
+            line,
+        )?;
+        run_branch.push(assign(discard, close_env, line));
+        run_branch.extend(self.close_value_stmt(discard, fin_callee, line)?);
+
+        let loop_body = vec![
+            self.let_typed(fin_callee, value_schema(), next_expr, line),
+            CoreStmt::IfElse {
+                condition: is_nil,
+                then_branch: stop_branch,
+                else_branch: run_branch,
+                line,
+            },
+        ];
+        let outcome_ok = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(outcome)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        out.push(CoreStmt::IfElse {
+            condition: outcome_ok,
+            then_branch: vec![CoreStmt::While {
+                condition: CoreExpr::Bool(true),
+                body: loop_body,
+                line,
+            }],
+            else_branch: Vec::new(),
+            line,
+        });
+        Ok(out)
     }
 
     fn type_builtin_body(
@@ -6850,6 +7016,8 @@ impl<'a> Lowerer<'a> {
             b"select" => "select",
             b"type" => "type",
             b"rawget" => "rawget",
+            b"__host_new_userdata" => "__host_new_userdata",
+            b"__host_record_close" => "__host_record_close",
             b"rawset" => "rawset",
             b"rawequal" => "rawequal",
             b"rawlen" => "rawlen",
@@ -7676,6 +7844,8 @@ fn resolve_error_span(error: &resolve::ResolveError) -> Span {
 fn stdlib_op_for(kind: &str) -> Option<i64> {
     Some(match kind {
         "rawget" => stdlib_runtime::OP_RAWGET,
+        "__host_new_userdata" => stdlib_runtime::OP_TEST_NEW_USERDATA,
+        "__host_record_close" => stdlib_runtime::OP_TEST_RECORD_CLOSE,
         "rawset" => stdlib_runtime::OP_RAWSET,
         "rawequal" => stdlib_runtime::OP_RAWEQUAL,
         "rawlen" => stdlib_runtime::OP_RAWLEN,

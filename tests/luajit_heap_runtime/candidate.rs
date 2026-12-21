@@ -1842,6 +1842,7 @@ fn read_cell(call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> {
         }
         Some(heap::CellValue::Scalar(value)) => Ok(value),
         Some(heap::CellValue::Closure(_)) => Err(host_fault("Lua cell holds a closure")),
+        Some(heap::CellValue::Userdata(_)) => Err(host_fault("Lua cell holds a userdata")),
         None => Ok(Value::Null),
     }
 }

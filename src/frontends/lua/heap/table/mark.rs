@@ -207,7 +207,7 @@ pub(super) struct MarkState {
 /// depends on a late metatable. There is no separate event vector: the state
 /// lives on the owner slot or the edge record, so a repeat write coalesces in
 /// place and an unlink or release removes it in constant work.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 struct ModeDiscoveryMark {
     generation: u32,
     batch: u32,
@@ -215,6 +215,10 @@ struct ModeDiscoveryMark {
     /// mark, so a same-generation metatable that survives into a later round
     /// must not match an old slot-fallback stamp.
     round: u64,
+    /// Weak sides that were active before this metatable strengthened in this
+    /// round, so a concurrent `set_metatable` still sees the pre-mutation weak
+    /// sides after the cache is updated.
+    old_mode: WeakMode,
 }
 
 /// Mark phases. `ModeLate` is entered only while the mark is already inside
@@ -362,7 +366,7 @@ impl MarkState {
             && self.index == root_slots
             && self.pending_reservation_checked
             && self.pending_offer.is_none()
-            && !self.select_pending
+            && (!self.select_pending || self.pending_scan_done)
             && self.pending_live.is_none()
             && self.pending_lookup.is_none()
             && self.gray_head.is_none()
@@ -569,6 +573,18 @@ impl<'a> ParkedMark<'a> {
 
     pub(super) fn open_ordinary(heap: &mut LuaHeap) -> Result<(), HeapError> {
         ParkedMark::start_with_origin(heap, MarkOrigin::Ordinary)?.park()
+    }
+
+    pub(super) fn open_ordinary_production(heap: &mut LuaHeap) -> Result<(), HeapError> {
+        heap.clear_selecting_settlements();
+        let session = ParkedMark::start_with_origin(heap, MarkOrigin::Ordinary)?;
+        session
+            .heap
+            .mark
+            .as_mut()
+            .expect("start_with_origin installed the mark state")
+            .select_pending = true;
+        session.park()
     }
 
     pub(super) fn meter(&self) -> super::ScanMeter {
@@ -1648,8 +1664,15 @@ fn finish_late_mode(heap: &mut LuaHeap, state: &mut MarkState, parsed: WeakMode)
     state.late_edge = None;
     state.late_byte_at = 0;
     state.late_pending_mode = WeakMode::default();
+    let old_mode = mode_for_slot(heap, state, slot, generation);
     if parsed.keys || parsed.values {
         store_parsed_mode(heap, state, slot, generation, parsed, true);
+    } else if state.origin == MarkOrigin::Ordinary && old_mode.is_some() {
+        // In ordinary mark, a real `__mode` write that clears every weak side
+        // must overwrite the current-round weak cache entry with strong mode
+        // before pending owners or rescans inspect it.
+        store_parsed_mode(heap, state, slot, generation, WeakMode::default(), true);
+        mark_mode_checked(heap, state, slot);
     } else {
         // A strong late result is a field observation, not an authoritative
         // weak cache. It ends the wait for this version and lets a same-version
@@ -1657,6 +1680,13 @@ fn finish_late_mode(heap: &mut LuaHeap, state: &mut MarkState, parsed: WeakMode)
         // write, so that write still registers a new late parse.
         mark_mode_checked(heap, state, slot);
         heap.scan.mode_late_parsed += 1;
+    }
+    if state.origin == MarkOrigin::Ordinary
+        && let Some(old) = old_mode
+        && ((old.keys && !parsed.keys) || (old.values && !parsed.values))
+    {
+        heap.scan.mode_cache_updates += 1;
+        arm_deleted_mode(heap, state, slot, generation, old);
     }
 }
 
@@ -3133,13 +3163,11 @@ fn probe_deleted_mode_owner(heap: &mut LuaHeap, state: &mut MarkState) -> bool {
     let Some(stamp) = discovery_stamp(heap, state, meta_slot) else {
         return true;
     };
-    let active = ModeDiscoveryMark {
-        generation: meta_gen,
-        batch: state.discover_batch,
-        round: state.rescan_epoch,
-    };
     heap.scan.mode_discover_compares += 1;
-    if stamp == active {
+    if stamp.generation == meta_gen
+        && stamp.batch == state.discover_batch
+        && stamp.round == state.rescan_epoch
+    {
         queue_started_owner(heap, state, at as u32);
     }
     true
@@ -3169,7 +3197,13 @@ fn queue_started_owner(heap: &mut LuaHeap, state: &mut MarkState, owner: u32) {
 /// slot per mark. The stamp lives in the reset-sized sidecar below its length
 /// and on the metatable slot beyond it, so no late vector growth is needed.
 /// A stale generation or an unexpected path does not panic the collector.
-fn arm_deleted_mode(heap: &mut LuaHeap, state: &mut MarkState, slot: u32, generation: u32) {
+fn arm_deleted_mode(
+    heap: &mut LuaHeap,
+    state: &mut MarkState,
+    slot: u32,
+    generation: u32,
+    old_mode: WeakMode,
+) {
     if !state.discover_on {
         state.discover_batch += 1;
         state.discover_on = true;
@@ -3180,10 +3214,24 @@ fn arm_deleted_mode(heap: &mut LuaHeap, state: &mut MarkState, slot: u32, genera
         state.discover_next = true;
         state.discover_batch + 1
     };
+    let combined_old = match discovery_stamp(heap, state, slot) {
+        Some(prev)
+            if prev.batch != 0
+                && prev.generation == generation
+                && prev.round == state.rescan_epoch =>
+        {
+            WeakMode {
+                keys: prev.old_mode.keys || old_mode.keys,
+                values: prev.old_mode.values || old_mode.values,
+            }
+        }
+        _ => old_mode,
+    };
     let stamp = ModeDiscoveryMark {
         generation,
         batch,
         round: state.rescan_epoch,
+        old_mode: combined_old,
     };
     if let Some(found) = state.discover_marks.get_mut(slot as usize) {
         *found = stamp;
@@ -3191,6 +3239,7 @@ fn arm_deleted_mode(heap: &mut LuaHeap, state: &mut MarkState, slot: u32, genera
         stored.discover_generation = generation;
         stored.discover_batch = batch;
         stored.discover_round = state.rescan_epoch;
+        stored.discover_old_mode = combined_old;
     } else {
         return;
     }
@@ -3362,6 +3411,7 @@ fn discovery_stamp(heap: &LuaHeap, state: &MarkState, slot: u32) -> Option<ModeD
             generation: stored.discover_generation,
             batch: stored.discover_batch,
             round: stored.discover_round,
+            old_mode: stored.discover_old_mode,
         })
 }
 
@@ -3380,10 +3430,7 @@ fn mode_before_direct_delete(
     if stamp.batch == 0 || stamp.generation != generation || stamp.round != state.rescan_epoch {
         return None;
     }
-    Some(WeakMode {
-        keys: false,
-        values: true,
-    })
+    Some(stamp.old_mode)
 }
 
 fn owner_mode(heap: &mut LuaHeap, state: &mut MarkState, slot: u32) -> WeakMode {
@@ -3534,6 +3581,7 @@ fn mode_string_byte(heap: &LuaHeap, edge_index: u32, at: usize) -> Option<u8> {
 pub(super) enum ClosedCellTarget {
     Table,
     Closure,
+    Userdata,
 }
 
 impl LuaHeap {
@@ -3569,6 +3617,26 @@ impl LuaHeap {
     pub fn saved_root_cursor(&self) -> Option<usize> {
         let state = self.mark.as_ref()?;
         matches!(state.phase, MarkPhase::Roots).then_some(state.index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_weak_scan_started_for_test(&self, slot: u32) -> bool {
+        let Some(state) = self.mark.as_ref() else {
+            return false;
+        };
+        self.slots
+            .get(slot as usize)
+            .is_some_and(|s| s.rescan_epoch == state.rescan_epoch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_weak_scan_finished_for_test(&self, slot: u32) -> bool {
+        let Some(state) = self.mark.as_ref() else {
+            return false;
+        };
+        self.slots.get(slot as usize).is_some_and(|s| {
+            s.rescan_epoch == state.rescan_epoch && state.owner != Some(slot)
+        })
     }
 
     /// Late-mode queue ends. Reads the saved header only. Does not walk, unlink,
@@ -3894,16 +3962,22 @@ impl LuaHeap {
         }
         let generation = self.slots[owner as usize].generation;
         let cached = mode_for_slot(self, &state, owner, generation);
-        if !cached.is_some_and(|mode| mode.values && !mode.keys) {
+        let accepted = if state.origin == MarkOrigin::Ordinary {
+            cached.is_some_and(|mode| mode.keys || mode.values)
+        } else {
+            cached.is_some_and(|mode| mode.values && !mode.keys)
+        };
+        if !accepted {
             self.mark = Some(state);
             return;
         }
+        let old_mode = cached.expect("accepted weak mode");
         store_cache_mode(self, &mut state, owner, generation, WeakMode::default());
         self.scan.mode_cache_updates += 1;
         if self.slots[owner as usize].late_mode_epoch == state.rescan_epoch {
             self.scan.mode_late_cancels += 1;
         }
-        arm_deleted_mode(self, &mut state, owner, generation);
+        arm_deleted_mode(self, &mut state, owner, generation, old_mode);
         self.mark = Some(state);
     }
 
@@ -3945,6 +4019,30 @@ impl LuaHeap {
         self.mark = Some(state);
     }
 
+    /// Enqueues a metatable attached to an already discovered userdata during
+    /// ordinary mark so releasing the metatable's independent anchor cannot
+    /// lose the live userdata-metatable edge.
+    pub(super) fn barrier_strong_userdata_metatable(
+        &mut self,
+        owner: u32,
+        owner_generation: u32,
+        slot: u32,
+        generation: u32,
+    ) {
+        let Some(mut state) = self.mark.take() else {
+            return;
+        };
+        let discovered = self.slots.get(owner as usize).is_some_and(|stored| {
+            matches!(stored.state, SlotState::Live { marked: true })
+                && stored.kind == HandleKind::Userdata
+                && stored.generation == owner_generation
+        });
+        if state.write_barriers_open() && discovered {
+            enqueue_barrier_target(self, &mut state, slot, generation, HandleKind::Table);
+        }
+        self.mark = Some(state);
+    }
+
     /// Enqueues the direct object stored through an already discovered closed cell.
     ///
     /// The current edge is strong: a cell is not a table entry, so weak values
@@ -3969,6 +4067,7 @@ impl LuaHeap {
             let kind = match target {
                 ClosedCellTarget::Table => HandleKind::Table,
                 ClosedCellTarget::Closure => HandleKind::Closure,
+                ClosedCellTarget::Userdata => HandleKind::Userdata,
             };
             enqueue_barrier_target(self, &mut state, slot, generation, kind);
         }
@@ -4032,7 +4131,7 @@ impl LuaHeap {
                 && self.slots[owner as usize].mode_round == state.rescan_epoch;
             if self.slots[owner as usize].late_mode_epoch == state.rescan_epoch {
                 self.scan.mode_late_cancels += 1;
-            } else if !current_mode {
+            } else if !current_mode || state.origin == MarkOrigin::Ordinary {
                 push_late_mode(self, &mut state, owner);
                 self.scan.mode_late_registrations += 1;
             }
