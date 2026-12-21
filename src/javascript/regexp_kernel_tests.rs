@@ -537,6 +537,15 @@ fn p9_huge_quantifier_order_is_exact() {
     assert!(compile_pattern(&"a{0002,2}".encode_utf16().collect::<Vec<_>>(), "").is_ok());
 }
 #[test]
+fn p9_nested_large_quantifier_minimum_width_saturates() {
+    // Three nested saturated repeats followed by a mandatory literal: the
+    // minimum-width fold must saturate instead of overflowing in debug builds.
+    let pattern = "((((a{1000001}){1000001}){1000001}){1000001})b";
+    let compiled = compile_pattern(&pattern.encode_utf16().collect::<Vec<_>>(), "")
+        .expect("saturating minimum width must compile");
+    assert_eq!(compiled.min_units, i64::MAX);
+}
+#[test]
 fn p9_search_start_and_empty_result_facts() {
     worker(|| {
         for start in [0, 1, 3, 4, -1] {

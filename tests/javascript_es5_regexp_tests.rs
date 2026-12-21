@@ -2172,3 +2172,132 @@ fn fixed_micro_regexp_refuses_unsupported_patterns() {
         );
     }
 }
+
+/// `split` with a capturing RegExp separator inserts every captured group
+/// after its piece (`undefined` for a non-participating group), and captures
+/// count toward the result limit. Pinned MicroQuickJS `6d4d7eb6`.
+#[test]
+fn regexp_cew38_split_capture_groups_oracle() {
+    shared(
+        r#"
+var splitSimple = 'xby'.split(/(b)/);
+var splitSimpleOk = splitSimple.length === 3 && splitSimple[0] === 'x' && splitSimple[1] === 'b' && splitSimple[2] === 'y';
+splitSimpleOk;
+var splitTwo = 'ab'.split(/(a)(b)/);
+var splitTwoOk = splitTwo.length === 4 && splitTwo[0] === '' && splitTwo[1] === 'a' && splitTwo[2] === 'b' && splitTwo[3] === '';
+splitTwoOk;
+var splitUnmatched = 'b'.split(/(a)|(b)/);
+var splitUnmatchedOk = splitUnmatched.length === 4 && splitUnmatched[0] === '' && splitUnmatched[1] === undefined && splitUnmatched[2] === 'b' && splitUnmatched[3] === '';
+splitUnmatchedOk;
+var splitLimit = 'a1b2c'.split(/(\d)/, 3);
+var splitLimitOk = splitLimit.length === 3 && splitLimit[0] === 'a' && splitLimit[1] === '1' && splitLimit[2] === 'b';
+splitLimitOk;
+var splitLimitOne = 'xby'.split(/(b)/, 1);
+var splitLimitOneOk = splitLimitOne.length === 1 && splitLimitOne[0] === 'x';
+splitLimitOneOk;
+"#,
+        &[
+            ("splitSimpleOk", true),
+            ("splitTwoOk", true),
+            ("splitUnmatchedOk", true),
+            ("splitLimitOk", true),
+            ("splitLimitOneOk", true),
+        ],
+    );
+}
+
+/// Non-global `String.prototype.match` returns the full exec-shaped array:
+/// group zero plus every capture group (`undefined` when it did not
+/// participate), with the own `index` and `input` rows. Pinned MicroQuickJS
+/// `6d4d7eb6`.
+#[test]
+fn regexp_cew38_match_capture_groups_oracle() {
+    shared(
+        r#"
+var matchTwo = 'ab'.match(/(a)(b)/);
+var matchTwoOk = matchTwo !== null && matchTwo.length === 3 && matchTwo[0] === 'ab' && matchTwo[1] === 'a' && matchTwo[2] === 'b' && matchTwo.index === 0 && matchTwo.input === 'ab';
+matchTwoOk;
+var matchUnmatched = 'b'.match(/(a)|(b)/);
+var matchUnmatchedOk = matchUnmatched !== null && matchUnmatched.length === 3 && matchUnmatched[0] === 'b' && matchUnmatched[1] === undefined && matchUnmatched[2] === 'b' && matchUnmatched.index === 0 && matchUnmatched.input === 'b';
+matchUnmatchedOk;
+var matchOffset = 'zab'.match(/(a)(b)/);
+var matchOffsetOk = matchOffset !== null && matchOffset.length === 3 && matchOffset[0] === 'ab' && matchOffset[1] === 'a' && matchOffset[2] === 'b' && matchOffset.index === 1 && matchOffset.input === 'zab';
+matchOffsetOk;
+"#,
+        &[
+            ("matchTwoOk", true),
+            ("matchUnmatchedOk", true),
+            ("matchOffsetOk", true),
+        ],
+    );
+}
+
+/// RegExp `replace` expands `$1`/`$01`/`$nn` groups (unmatched groups expand
+/// to nothing, out-of-range or `$0` stays literal), keeps the other `$`
+/// replacements, and passes function replacements `(match, p1..pn, offset,
+/// string)` with `undefined` for unmatched groups. Pinned MicroQuickJS
+/// `6d4d7eb6`.
+#[test]
+fn regexp_cew38_replace_capture_groups_oracle() {
+    shared_at_fuel(
+        r#"
+var replaceOne = 'abc'.replace(/(b)/, '[$1]') === 'a[b]c';
+replaceOne;
+var replaceUnmatched = 'abc'.replace(/(z)?(b)/, '[$1][$2]') === 'a[][b]c';
+replaceUnmatched;
+var replaceAlternation = 'b'.replace(/(a)|(b)/, '[$1][$2]') === '[][b]';
+replaceAlternation;
+var replaceOutOfRange = 'abc'.replace(/(b)/, '$99') === 'a$99c'
+    && 'abc'.replace(/(b)/, '$10') === 'a$10c'
+    && 'abc'.replace(/(b)/, '$0') === 'a$0c';
+replaceOutOfRange;
+var replaceLeadingZero = 'abc'.replace(/(b)/, '$01') === 'abc';
+replaceLeadingZero;
+var replaceSpecial = 'abc'.replace(/(b)/, "[$$][$&][$`][$']") === 'a[$][b][a][c]c';
+replaceSpecial;
+var replaceStringDollar = 'abc'.replace('b', '[$1]') === 'a[$1]c';
+replaceStringDollar;
+var fnCapture = 'zabc'.replace(/(b)/, function (m, p1, off, s) {
+    return '[' + m + ',' + p1 + ',' + off + ',' + s + ']';
+}) === 'za[b,b,2,zabc]c';
+fnCapture;
+var fnUnmatched = 'b'.replace(/(a)|(b)/, function (m, p1, p2, off, s) {
+    return (m === 'b' && p1 === undefined && p2 === 'b' && off === 0 && s === 'b'
+        && arguments.length === 5) ? 'OK' : 'BAD';
+}) === 'OK';
+fnUnmatched;
+var fnStringShape = 'abc'.replace('b', function (m, off, s) {
+    return '[' + m + ',' + off + ',' + s + ']';
+}) === 'a[b,1,abc]c';
+fnStringShape;
+"#,
+        &[
+            ("replaceOne", true),
+            ("replaceUnmatched", true),
+            ("replaceAlternation", true),
+            ("replaceOutOfRange", true),
+            ("replaceLeadingZero", true),
+            ("replaceSpecial", true),
+            ("replaceStringDollar", true),
+            ("fnCapture", true),
+            ("fnUnmatched", true),
+            ("fnStringShape", true),
+        ],
+        32_000_000,
+    );
+}
+
+/// The saturated minimum-width pattern compiles and publishes its literal
+/// metadata without an arithmetic overflow in the frontend compiler. Pinned
+/// MicroQuickJS `6d4d7eb6` accepts the same literal and source.
+#[test]
+fn regexp_cew38_overflow_minimum_width_oracle() {
+    shared(
+        r#"
+var overflow = /((((a{1000001}){1000001}){1000001}){1000001})b/;
+var overflowSource = overflow.source === '((((a{1000001}){1000001}){1000001}){1000001})b';
+overflowSource;
+"#,
+        &[("overflowSource", true)],
+    );
+}

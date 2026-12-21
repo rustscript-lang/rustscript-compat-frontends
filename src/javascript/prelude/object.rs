@@ -5606,6 +5606,10 @@ fn append_string_char_code_at(
     };
     let match_chars = e.lower.slot(span)?;
     let match_element = e.boxed()?;
+    let match_caps = e.lower.slot(span)?;
+    let match_groups = e.integer()?;
+    let match_at = e.integer()?;
+    let match_group = e.integer()?;
     let match_alloc = e.temp(
         value::allocation_schema(),
         value::allocation(int(0), int(0), int(0)),
@@ -7162,6 +7166,13 @@ fn append_string_char_code_at(
     let replace_end = e.lower.slot(span)?;
     let replace_first = e.lower.slot(span)?;
     let replace_done = e.lower.slot(span)?;
+    let replace_caps = e.lower.slot(span)?;
+    let replace_cap_chars = e.lower.slot(span)?;
+    let replace_cap_at = e.lower.slot(span)?;
+    let replace_cap_start = e.lower.slot(span)?;
+    let replace_cap_end = e.lower.slot(span)?;
+    let replace_group = e.lower.slot(span)?;
+    let replace_digits = e.lower.slot(span)?;
     // RegExp searchValue arm for the string replace family. `replace_rx_on`
     // is 0 for every string/other value, every non-branded object, and
     // `replaceAll` with `/a/`; it is 1 for `replace` with `/a/`, and 2 for
@@ -7182,6 +7193,7 @@ fn append_string_char_code_at(
     let replace_fn_threw = e.integer()?;
     let replace_fn_units = e.temp(array.clone(), call(B::ArrayNew.call_index(), Vec::new()))?;
     let replace_fn_match = e.boxed()?;
+    let replace_fn_capture = e.boxed()?;
     let replace_fn_args = e.temp(
         T::Array(Box::new(value::schema())),
         call(B::ArrayNew.call_index(), Vec::new()),
@@ -7237,6 +7249,100 @@ fn append_string_char_code_at(
     let literal_token = vec![
         assign(case_out, call(B::ArrayPush.call_index(), vec![E::MoveVar(case_out), var(replace_token)]), l),
         assign(replace_cursor, add(var(replace_cursor), int(1)), l),
+    ];
+    // `$n` / `$nn` replacement groups for a RegExp searchValue. The index is
+    // valid only for 1..=capture count; a non-participating group expands to
+    // nothing, and an invalid index keeps the `$` literal for the next steps.
+    let digit_token = vec![
+        assign(replace_group, sub(var(replace_next), int(48)), l),
+        assign(replace_digits, int(1), l),
+        branch(
+            lt(add(var(replace_cursor), int(2)), var(replace_repl_len)),
+            vec![
+                assign(
+                    replace_item,
+                    call(
+                        B::Get.call_index(),
+                        vec![
+                            E::Borrow(Box::new(var(replace_units))),
+                            add(var(replace_cursor), int(2)),
+                        ],
+                    ),
+                    l,
+                ),
+                branch(
+                    and(
+                        not(lt(var(replace_item), int(48))),
+                        not(lt(int(57), var(replace_item))),
+                    ),
+                    vec![
+                        assign(
+                            replace_group,
+                            add(
+                                mul(var(replace_group), int(10)),
+                                sub(var(replace_item), int(48)),
+                            ),
+                            l,
+                        ),
+                        assign(replace_digits, int(2), l),
+                    ],
+                    vec![],
+                    l,
+                ),
+            ],
+            vec![],
+            l,
+        ),
+        S::Let {
+            index: replace_caps,
+            declared_schema: Some(T::Array(Box::new(T::Int))),
+            expr: field(var(replace_rx_kernel), "captures"),
+            line: l,
+        },
+        branch(
+            and(
+                not(lt(var(replace_group), int(1))),
+                lt(
+                    var(replace_group),
+                    E::Div(Box::new(array_len(replace_caps)), Box::new(int(2))),
+                ),
+            ),
+            vec![
+                assign(
+                    replace_cursor,
+                    add(var(replace_cursor), add(int(1), var(replace_digits))),
+                    l,
+                ),
+                assign(replace_cap_at, mul(var(replace_group), int(2)), l),
+                assign(
+                    replace_cap_start,
+                    call(
+                        B::Get.call_index(),
+                        vec![E::Borrow(Box::new(var(replace_caps))), var(replace_cap_at)],
+                    ),
+                    l,
+                ),
+                assign(
+                    replace_cap_end,
+                    call(
+                        B::Get.call_index(),
+                        vec![
+                            E::Borrow(Box::new(var(replace_caps))),
+                            add(var(replace_cap_at), int(1)),
+                        ],
+                    ),
+                    l,
+                ),
+                branch(
+                    lt(var(replace_cap_start), int(0)),
+                    vec![],
+                    token_range(var(replace_cap_start), var(replace_cap_end)),
+                    l,
+                ),
+            ],
+            literal_token.clone(),
+            l,
+        ),
     ];
     // The branded searchValue's find step. It reports the same contract the
     // string scan reports (`replace_pos` < 0 on a miss, a UTF-16 index on a
@@ -7317,6 +7423,113 @@ fn append_string_char_code_at(
         assign(replace_repl_len, array_len(replace_units), l),
     ];
     fn_append.extend(append_units(int(0), var(replace_repl_len), replace_units));
+    let fn_capture_args = branch(
+        not(eq(var(replace_rx_on), int(0))),
+        vec![
+            S::Let {
+                index: replace_caps,
+                declared_schema: Some(T::Array(Box::new(T::Int))),
+                expr: field(var(replace_rx_kernel), "captures"),
+                line: l,
+            },
+            assign(replace_cap_at, int(2), l),
+            S::While {
+                condition: lt(var(replace_cap_at), array_len(replace_caps)),
+                body: vec![
+                    assign(
+                        replace_cap_start,
+                        call(
+                            B::Get.call_index(),
+                            vec![
+                                E::Borrow(Box::new(var(replace_caps))),
+                                var(replace_cap_at),
+                            ],
+                        ),
+                        l,
+                    ),
+                    assign(
+                        replace_cap_end,
+                        call(
+                            B::Get.call_index(),
+                            vec![
+                                E::Borrow(Box::new(var(replace_caps))),
+                                add(var(replace_cap_at), int(1)),
+                            ],
+                        ),
+                        l,
+                    ),
+                    branch(
+                        lt(var(replace_cap_start), int(0)),
+                        vec![assign(replace_fn_capture, value::undefined(), l)],
+                        vec![
+                            S::Let {
+                                index: replace_cap_chars,
+                                declared_schema: Some(array.clone()),
+                                expr: call(B::ArrayNew.call_index(), Vec::new()),
+                                line: l,
+                            },
+                            assign(replace_copy, var(replace_cap_start), l),
+                            S::While {
+                                condition: lt(var(replace_copy), var(replace_cap_end)),
+                                body: vec![
+                                    assign(
+                                        replace_item,
+                                        call(
+                                            B::Get.call_index(),
+                                            vec![
+                                                E::Borrow(Box::new(var(src_units))),
+                                                var(replace_copy),
+                                            ],
+                                        ),
+                                        l,
+                                    ),
+                                    assign(
+                                        replace_cap_chars,
+                                        call(
+                                            B::ArrayPush.call_index(),
+                                            vec![
+                                                E::MoveVar(replace_cap_chars),
+                                                var(replace_item),
+                                            ],
+                                        ),
+                                        l,
+                                    ),
+                                    assign(replace_copy, add(var(replace_copy), int(1)), l),
+                                ],
+                                line: l,
+                            },
+                            assign(
+                                replace_fn_capture,
+                                call(
+                                    publish,
+                                    vec![
+                                        var(c),
+                                        E::MoveVar(replace_cap_chars),
+                                        var(frame),
+                                        int(3),
+                                    ],
+                                ),
+                                l,
+                            ),
+                        ],
+                        l,
+                    ),
+                    assign(
+                        replace_fn_args,
+                        call(
+                            B::ArrayPush.call_index(),
+                            vec![E::MoveVar(replace_fn_args), var(replace_fn_capture)],
+                        ),
+                        l,
+                    ),
+                    assign(replace_cap_at, add(var(replace_cap_at), int(2)), l),
+                ],
+                line: l,
+            },
+        ],
+        vec![],
+        l,
+    );
     let mut fn_call = vec![
         assign(replace_fn_units, call(B::ArrayNew.call_index(), Vec::new()), l),
         assign(replace_copy, int(0), l),
@@ -7363,6 +7576,7 @@ fn append_string_char_code_at(
             ),
             l,
         ),
+        fn_capture_args,
         assign(
             replace_fn_args,
             call(
@@ -7428,6 +7642,7 @@ fn append_string_char_code_at(
         fn_throw,
     )?);
     let mut replacement_result = vec![
+        S::Let { index: replace_rx_kernel, declared_schema: None, expr: value::undefined(), line: l },
         branch(
             eq(var(replace_fn_on), int(1)),
             vec![
@@ -7473,6 +7688,11 @@ fn append_string_char_code_at(
         S::Let { index: replace_token, declared_schema: Some(T::Int), expr: int(0), line: l },
         S::Let { index: replace_next, declared_schema: Some(T::Int), expr: int(0), line: l },
         S::Let { index: replace_item, declared_schema: Some(T::Int), expr: int(0), line: l },
+        S::Let { index: replace_cap_at, declared_schema: Some(T::Int), expr: int(0), line: l },
+        S::Let { index: replace_cap_start, declared_schema: Some(T::Int), expr: int(0), line: l },
+        S::Let { index: replace_cap_end, declared_schema: Some(T::Int), expr: int(0), line: l },
+        S::Let { index: replace_group, declared_schema: Some(T::Int), expr: int(0), line: l },
+        S::Let { index: replace_digits, declared_schema: Some(T::Int), expr: int(1), line: l },
         S::Let { index: case_out, declared_schema: Some(array.clone()), expr: call(B::ArrayNew.call_index(), Vec::new()), line: l },
         S::While {
             condition: eq(var(replace_done), int(0)),
@@ -7546,7 +7766,18 @@ fn append_string_char_code_at(
                                         branch(
                                             or(or(eq(var(replace_next), int(36)), eq(var(replace_next), int(38))), or(eq(var(replace_next), int(96)), eq(var(replace_next), int(39)))),
                                             expanded_token.clone(),
-                                            literal_token.clone(),
+                                            vec![branch(
+                                                and(
+                                                    not(eq(var(replace_rx_on), int(0))),
+                                                    and(
+                                                        not(lt(var(replace_next), int(48))),
+                                                        not(lt(int(57), var(replace_next))),
+                                                    ),
+                                                ),
+                                                digit_token.clone(),
+                                                literal_token.clone(),
+                                                l,
+                                            )],
                                             l,
                                         ),
                                     ],
@@ -7804,6 +8035,11 @@ fn append_string_char_code_at(
     let split_rx_kernel = e.lower.slot(span)?;
     let split_rx_last = e.integer()?;
     let split_rx_fail = e.integer()?;
+    let split_caps = e.lower.slot(span)?;
+    let split_cap_chars = e.lower.slot(span)?;
+    let split_cap_at = e.integer()?;
+    let split_cap_start = e.integer()?;
+    let split_cap_end = e.integer()?;
     let split_find = vec![
         assign(split_scan, var(split_start), l),
         assign(split_found, int(0), l),
@@ -7906,6 +8142,7 @@ fn append_string_char_code_at(
         l,
     )];
     let split_separator_ready = vec![
+        S::Let { index: split_rx_kernel, declared_schema: None, expr: value::undefined(), line: l },
         S::Let { index: split_separator, declared_schema: Some(value::schema()), expr: var(primitive), line: l },
         root_entry(6, var(split_separator)),
         S::Let { index: src_units, declared_schema: Some(array.clone()), expr: call(to_units, vec![var(c), var(text)]), line: l },
@@ -7946,7 +8183,39 @@ fn append_string_char_code_at(
                 scan.extend([
                     assign(split_count, add(var(split_count), int(1)), l),
                     branch(eq(var(split_found), int(1)),
-                        vec![assign(split_start, add(var(split_scan), var(split_step)), l)],
+                        vec![
+                            assign(split_start, add(var(split_scan), var(split_step)), l),
+                            // Captured separator groups count toward the
+                            // output length and stop at the limit.
+                            branch(
+                                and(
+                                    eq(var(split_rx_on), int(1)),
+                                    lt(num(var(split_count)), var(split_limit)),
+                                ),
+                                vec![
+                                    S::Let {
+                                        index: split_caps,
+                                        declared_schema: Some(T::Array(Box::new(T::Int))),
+                                        expr: field(var(split_rx_kernel), "captures"),
+                                        line: l,
+                                    },
+                                    assign(split_cap_at, int(2), l),
+                                    S::While {
+                                        condition: and(
+                                            lt(var(split_cap_at), array_len(split_caps)),
+                                            lt(num(var(split_count)), var(split_limit)),
+                                        ),
+                                        body: vec![
+                                            assign(split_count, add(var(split_count), int(1)), l),
+                                            assign(split_cap_at, add(var(split_cap_at), int(2)), l),
+                                        ],
+                                        line: l,
+                                    },
+                                ],
+                                vec![],
+                                l,
+                            ),
+                        ],
                         vec![assign(split_active, int(0), l)], l),
                 ]);
                 scan
@@ -8035,6 +8304,127 @@ fn append_string_char_code_at(
         ]), l),
         assign(split_start, choose(eq(var(split_needle_len), int(0)), var(split_end), add(var(split_end), var(split_step))), l),
         assign(split_kept, add(var(split_kept), int(1)), l),
+        // Insert captured separator groups after the piece; unmatched
+        // captures publish `undefined`. Each element counts toward the limit.
+        branch(
+            and(
+                eq(var(split_rx_on), int(1)),
+                eq(var(split_found), int(1)),
+            ),
+            vec![
+                S::Let {
+                    index: split_caps,
+                    declared_schema: Some(T::Array(Box::new(T::Int))),
+                    expr: field(var(split_rx_kernel), "captures"),
+                    line: l,
+                },
+                assign(split_cap_at, int(2), l),
+                S::While {
+                    condition: and(
+                        lt(var(split_cap_at), array_len(split_caps)),
+                        lt(var(split_kept), var(split_count)),
+                    ),
+                    body: vec![
+                        assign(
+                            split_cap_start,
+                            call(
+                                B::Get.call_index(),
+                                vec![E::Borrow(Box::new(var(split_caps))), var(split_cap_at)],
+                            ),
+                            l,
+                        ),
+                        assign(
+                            split_cap_end,
+                            call(
+                                B::Get.call_index(),
+                                vec![
+                                    E::Borrow(Box::new(var(split_caps))),
+                                    add(var(split_cap_at), int(1)),
+                                ],
+                            ),
+                            l,
+                        ),
+                        branch(
+                            lt(var(split_cap_start), int(0)),
+                            vec![assign(split_piece, value::undefined(), l)],
+                            vec![
+                                S::Let {
+                                    index: split_cap_chars,
+                                    declared_schema: Some(array.clone()),
+                                    expr: call(B::ArrayNew.call_index(), Vec::new()),
+                                    line: l,
+                                },
+                                assign(split_copy, var(split_cap_start), l),
+                                S::While {
+                                    condition: lt(var(split_copy), var(split_cap_end)),
+                                    body: vec![
+                                        assign(
+                                            split_item,
+                                            call(
+                                                B::Get.call_index(),
+                                                vec![
+                                                    E::Borrow(Box::new(var(src_units))),
+                                                    var(split_copy),
+                                                ],
+                                            ),
+                                            l,
+                                        ),
+                                        assign(
+                                            split_cap_chars,
+                                            call(
+                                                B::ArrayPush.call_index(),
+                                                vec![
+                                                    E::MoveVar(split_cap_chars),
+                                                    var(split_item),
+                                                ],
+                                            ),
+                                            l,
+                                        ),
+                                        assign(split_copy, add(var(split_copy), int(1)), l),
+                                    ],
+                                    line: l,
+                                },
+                                assign(
+                                    split_piece,
+                                    call(
+                                        publish,
+                                        vec![
+                                            var(c),
+                                            E::MoveVar(split_cap_chars),
+                                            var(frame),
+                                            int(1),
+                                        ],
+                                    ),
+                                    l,
+                                ),
+                            ],
+                            l,
+                        ),
+                        assign(split_base, e.base(var(answer)), l),
+                        assign(
+                            split_put,
+                            call(
+                                heap.array_put,
+                                vec![
+                                    var(c),
+                                    var(split_base),
+                                    var(split_kept),
+                                    var(split_piece),
+                                    field(var(answer), "ref_slot"),
+                                    field(var(answer), "generation"),
+                                ],
+                            ),
+                            l,
+                        ),
+                        assign(split_kept, add(var(split_kept), int(1)), l),
+                        assign(split_cap_at, add(var(split_cap_at), int(2)), l),
+                    ],
+                    line: l,
+                },
+            ],
+            vec![],
+            l,
+        ),
     ]);
     split_count_steps.extend([
         S::While { condition: lt(var(split_kept), var(split_count)), body: split_fill, line: l },
@@ -8345,11 +8735,12 @@ fn append_string_char_code_at(
     // that guest TypeError instead of an internal assertion.
     //
     // Status 0 is the upstream `null`; status 1 allocates a real tagged Array
-    // with one element, the matched substring published through the same UTF-16
-    // bridge `split`/`replaceAll` use. Statuses 2..4 stay TypeErrors. The
-    // element String is published into root entry 1 and the result Array into
-    // entry 7 before `array_put` stores it, so every allocation point leaves the
-    // roots complete.
+    // with one element per capture group (group zero first, non-participating
+    // groups publish `undefined`), every element String published through the
+    // same UTF-16 bridge `split`/`replaceAll` use. Statuses 2..4 stay
+    // TypeErrors. Each element String is published into root entry 1 and the
+    // result Array into entry 7 before `array_put` stores it, so every
+    // allocation point leaves the roots complete.
     //
     // Upstream also gives that Array the enumerable own data rows `index`
     // and `input`. After `array_put` stores the substring in the Array
@@ -8400,51 +8791,23 @@ fn append_string_char_code_at(
             assign(match_begin, call(decode, vec![var(match_from)]), l),
             assign(match_end, call(decode, vec![var(match_to)]), l),
             S::Let {
-                index: match_chars,
-                declared_schema: Some(array.clone()),
-                expr: call(B::ArrayNew.call_index(), Vec::new()),
-                line: l,
-            },
-            assign(match_cursor, var(match_begin), l),
-            S::While {
-                condition: lt(var(match_cursor), var(match_end)),
-                body: vec![
-                    assign(
-                        match_chars,
-                        call(
-                            B::ArrayPush.call_index(),
-                            vec![
-                                E::MoveVar(match_chars),
-                                call(
-                                    B::Get.call_index(),
-                                    vec![
-                                        E::Borrow(Box::new(var(match_units))),
-                                        var(match_cursor),
-                                    ],
-                                ),
-                            ],
-                        ),
-                        l,
-                    ),
-                    assign(match_cursor, add(var(match_cursor), int(1)), l),
-                ],
+                index: match_caps,
+                declared_schema: Some(T::Array(Box::new(T::Int))),
+                expr: field(var(match_kernel), "captures"),
                 line: l,
             },
             assign(
-                match_element,
-                call(
-                    publish,
-                    vec![var(c), E::MoveVar(match_chars), var(frame), int(1)],
-                ),
+                match_groups,
+                E::Div(Box::new(array_len(match_caps)), Box::new(int(2))),
                 l,
             ),
-            // One dense element: the eight-cell Array header plus one five-cell
-            // tagged entry. `present` is `length + 1`, the existing encoding.
+            // One dense element per capture group (group zero first). `present`
+            // is `length + 1`, the existing encoding.
             assign(
                 match_cells,
                 add(
                     int(layout::ARRAY_HEADER_CELLS),
-                    mul(int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY), int(1)),
+                    mul(int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY), var(match_groups)),
                 ),
                 l,
             ),
@@ -8471,10 +8834,10 @@ fn append_string_char_code_at(
             ),
         ];
         for (offset, payload) in [
-            (2i64, int(1)),
+            (2i64, var(match_groups)),
             (3, num(value::field(match_proto, "ref_slot"))),
             (4, num(value::field(match_proto, "generation"))),
-            (layout::ARRAY_PRESENT_OFFSET, int(2)),
+            (layout::ARRAY_PRESENT_OFFSET, add(var(match_groups), int(1))),
         ] {
             built.push(e.write(add(var(match_base), int(offset)), payload)?);
         }
@@ -8482,7 +8845,7 @@ fn append_string_char_code_at(
         built.push(S::While {
             condition: lt(
                 var(match_cursor),
-                mul(int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY), int(1)),
+                mul(int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY), var(match_groups)),
             ),
             body: vec![
                 e.write(
@@ -8512,23 +8875,107 @@ fn append_string_char_code_at(
                 ),
                 l,
             ),
-            assign(match_base, e.base(var(answer)), l),
-            assign(
-                match_put,
-                call(
-                    heap.array_put,
-                    vec![
-                        var(c),
-                        var(match_base),
-                        int(0),
-                        var(match_element),
-                        field(var(answer), "ref_slot"),
-                        field(var(answer), "generation"),
-                    ],
-                ),
-                l,
-            ),
+            assign(match_at, int(0), l),
+            assign(match_group, int(0), l),
         ]);
+        built.push(S::While {
+            condition: lt(var(match_at), array_len(match_caps)),
+            body: vec![
+                assign(
+                    match_begin,
+                    call(
+                        B::Get.call_index(),
+                        vec![E::Borrow(Box::new(var(match_caps))), var(match_at)],
+                    ),
+                    l,
+                ),
+                assign(
+                    match_end,
+                    call(
+                        B::Get.call_index(),
+                        vec![
+                            E::Borrow(Box::new(var(match_caps))),
+                            add(var(match_at), int(1)),
+                        ],
+                    ),
+                    l,
+                ),
+                branch(
+                    lt(var(match_begin), int(0)),
+                    vec![assign(match_element, value::undefined(), l)],
+                    vec![
+                        S::Let {
+                            index: match_chars,
+                            declared_schema: Some(array.clone()),
+                            expr: call(B::ArrayNew.call_index(), Vec::new()),
+                            line: l,
+                        },
+                        assign(match_cursor, var(match_begin), l),
+                        S::While {
+                            condition: lt(var(match_cursor), var(match_end)),
+                            body: vec![
+                                assign(
+                                    match_chars,
+                                    call(
+                                        B::ArrayPush.call_index(),
+                                        vec![
+                                            E::MoveVar(match_chars),
+                                            call(
+                                                B::Get.call_index(),
+                                                vec![
+                                                    E::Borrow(Box::new(var(match_units))),
+                                                    var(match_cursor),
+                                                ],
+                                            ),
+                                        ],
+                                    ),
+                                    l,
+                                ),
+                                assign(
+                                    match_cursor,
+                                    add(var(match_cursor), int(1)),
+                                    l,
+                                ),
+                            ],
+                            line: l,
+                        },
+                        assign(
+                            match_element,
+                            call(
+                                publish,
+                                vec![
+                                    var(c),
+                                    E::MoveVar(match_chars),
+                                    var(frame),
+                                    int(1),
+                                ],
+                            ),
+                            l,
+                        ),
+                    ],
+                    l,
+                ),
+                assign(match_base, e.base(var(answer)), l),
+                assign(
+                    match_put,
+                    call(
+                        heap.array_put,
+                        vec![
+                            var(c),
+                            var(match_base),
+                            var(match_group),
+                            var(match_element),
+                            field(var(answer), "ref_slot"),
+                            field(var(answer), "generation"),
+                        ],
+                    ),
+                    l,
+                ),
+                assign(match_at, add(var(match_at), int(2)), l),
+                assign(match_group, add(var(match_group), int(1)), l),
+            ],
+            line: l,
+        });
         // Publish the own `index` row. The substring is reachable from the
         // Array payload now, so root entry 1 may be reused for the key; the
         // Array handle stays rooted at entry 7 and every later step uses the

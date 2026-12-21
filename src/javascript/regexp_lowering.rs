@@ -142,7 +142,9 @@ fn minimum_width(nodes: &[Node], root: usize) -> i64 {
         let width = match node {
             Node::Empty | Node::Anchor(..) | Node::Look(..) | Node::Ref(_) => 0,
             Node::Set(_) => 1,
-            Node::Seq(children) => children.iter().map(|&child| widths[child]).sum(),
+            Node::Seq(children) => children
+                .iter()
+                .fold(0i64, |sum, &child| sum.saturating_add(widths[child])),
             Node::Alt(children) => children
                 .iter()
                 .map(|&child| widths[child])
