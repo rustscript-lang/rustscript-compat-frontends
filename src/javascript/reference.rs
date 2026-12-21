@@ -12,6 +12,7 @@ use vm::{BuiltinFunction, Expr, ParseError, Stmt, TypeSchema};
 
 use super::heap as layout;
 use super::lowerer::{CallResultRooting, Kind, Lowered, Lowerer};
+use super::regexp_lowering::RegexpLiteral;
 use super::representation as value;
 use super::scope::{BindingId, ConstructorAlias, ScopeId};
 
@@ -1963,15 +1964,15 @@ impl SourceScan<'_> {
             ast::Expr::Ident(ident) => self.identifier(ident),
             ast::Expr::Lit(ast::Lit::Regex(literal)) => {
                 // Coarse: the feature validation decides admission. Any
-                // admitted single-character literal forces the body to be
-                // walked, so the `lastIndex` setter reservation, extra
-                // matchers, and the object runtime are registered before the
-                // realm is appended even when the literal lives only inside a
-                // function. The `/a/g` marker keeps its own bit because only
-                // that flag also needs the shared global value helper.
-                if let Some((_, flags)) = admitted_regexp_literal(literal) {
+                // admitted literal forces the body to be walked, so the
+                // `lastIndex` setter reservation, extra matchers, and the
+                // object runtime are registered before the realm is appended
+                // even when the literal lives only inside a function. The
+                // `/a/g` marker keeps its own bit because only that flag also
+                // needs the shared global value helper.
+                if let Some(admitted) = admitted_regexp_literal(literal) {
                     self.possible_regexp_lastindex = true;
-                    if flags == "g" {
+                    if admitted.flags == "g" {
                         self.possible_regexp_global = true;
                     }
                 }
@@ -8158,13 +8159,23 @@ fn validate_update(
     Ok(mutation_fact(result))
 }
 
-/// Admit any single plain printable ASCII character pattern (excluding regexp
-/// metacharacters) with a single ES5 flag in `"" | "g" | "i" | "m"`.
+/// Admit an ES5 RegExp literal whose pattern the frontend kernel compiler
+/// accepts, with a single ES5 flag in `"" | "g" | "i" | "m"`.
 ///
-/// Every admitted pattern matches exactly one UTF-16 unit, is never zero-width,
-/// has no anchors, and has no captures beyond group 0. Multi-character
-/// patterns, metacharacters, and combined or post-ES5 flags stay refused.
-pub(super) fn admitted_regexp_literal(literal: &ast::Regex) -> Option<(char, &'static str)> {
+/// The returned value is the brand/reference payload: the exact source
+/// pattern as UTF-16 units (escapes preserved, never re-encoded) and the
+/// flag string. The compiler below is the gate, so alternation, groups,
+/// classes, quantifiers, anchors, escapes and backreferences are admitted
+/// exactly when they compile; anything `compile_pattern` rejects keeps the
+/// caller's existing refusal path.
+///
+/// The historical `/a/`-style fast path stays a direct accept: one printable
+/// ASCII non-metacharacter is a single `Set` step with no captures, anchors
+/// or repeats, so it always compiles to a non-empty matcher. Patterns that
+/// can match the empty string (for example `/a*/` or `/^/`) stay refused
+/// because the existing `split`/`match`/`replace` adapters assert a positive
+/// match width; a zero-width kernel is compiled only by the kernel tests.
+pub(super) fn admitted_regexp_literal(literal: &ast::Regex) -> Option<RegexpLiteral> {
     let flags = match literal.flags.as_str() {
         "" => "",
         "g" => "g",
@@ -8172,13 +8183,36 @@ pub(super) fn admitted_regexp_literal(literal: &ast::Regex) -> Option<(char, &'s
         "m" => "m",
         _ => return None,
     };
-    let bytes = literal.exp.as_str().as_bytes();
-    if bytes.len() != 1 {
+    let source = literal.exp.as_str();
+    let pattern: Vec<u16> = source.encode_utf16().collect();
+    if let [unit] = pattern.as_slice() {
+        if single_plain_ascii(*unit) {
+            return Some(RegexpLiteral {
+                pattern,
+                flags,
+                source: source.to_owned(),
+            });
+        }
+    }
+    let compiled = super::regexp_lowering::compile_pattern(&pattern, flags).ok()?;
+    if compiled.min_units == 0 {
         return None;
     }
-    let ch = bytes[0];
-    if !(0x20..=0x7E).contains(&ch)
-        || matches!(
+    Some(RegexpLiteral {
+        pattern,
+        flags,
+        source: source.to_owned(),
+    })
+}
+
+/// One printable ASCII unit that is not a regexp metacharacter: the shared
+/// single-character specialization (`/a/`, `/b/`, `/X/i`, ...).
+fn single_plain_ascii(unit: u16) -> bool {
+    let Ok(ch) = u8::try_from(unit) else {
+        return false;
+    };
+    (0x20..=0x7E).contains(&ch)
+        && !matches!(
             ch,
             b'\\'
                 | b'^'
@@ -8196,25 +8230,22 @@ pub(super) fn admitted_regexp_literal(literal: &ast::Regex) -> Option<(char, &'s
                 | b'|'
                 | b'/'
         )
-    {
-        return None;
-    }
-    Some((ch as char, flags))
 }
 
-/// The admitted single-character regexp literals with flags in `"" | "g" | "i" | "m"`.
+/// The admitted RegExp literals with flags in `"" | "g" | "i" | "m"`.
 ///
-/// Any other pattern, any other flag set, and the `RegExp` constructor keep
-/// the existing refusal. Admitted literals are real private `KIND_REGEXP`
-/// values with zero own rows, an inherited `lastIndex` accessor pair and the
-/// inherited `test`, `exec`, `source` and `flags` rows. The shared setter
-/// adapter is charged for every admitted literal. Patterns beyond `a` register
-/// an extra matcher kernel and value helper on demand.
+/// Any pattern the kernel compiler rejects, any other flag set, and the
+/// `RegExp` constructor keep the existing refusal. Admitted literals are real
+/// private `KIND_REGEXP` values with zero own rows, an inherited `lastIndex`
+/// accessor pair and the inherited `test`, `exec`, `source` and `flags` rows.
+/// The shared setter adapter is charged for every admitted literal. Patterns
+/// beyond the shared `/a/` specialization register their own matcher kernel
+/// and value helper on demand.
 fn validate_regexp_literal(
     lower: &Lowerer<'_>,
     literal: &ast::Regex,
 ) -> Result<ProfileFact, ParseError> {
-    let Some((ch, flags)) = admitted_regexp_literal(literal) else {
+    let Some(admitted) = admitted_regexp_literal(literal) else {
         return Err(lower.error(
             literal.span,
             "unsupported JavaScript ES5 P0 primitive expression",
@@ -8231,18 +8262,15 @@ fn validate_regexp_literal(
     // Function.prototype.toString method even when the source never spells
     // `.toString`; this lets inherited overrides remain observable.
     lower.function_to_string_used.set(true);
-    if ch == 'a' {
-        if flags == "g" {
-            lower.needs_regexp_global.set(true);
-        }
-        if flags == "i" {
-            lower.needs_regexp_ignore.set(true);
-        }
-        if flags == "m" {
-            lower.needs_regexp_multiline.set(true);
+    if admitted.pattern.as_slice() == [97u16] {
+        match admitted.flags {
+            "g" => lower.needs_regexp_global.set(true),
+            "i" => lower.needs_regexp_ignore.set(true),
+            "m" => lower.needs_regexp_multiline.set(true),
+            _ => {}
         }
     } else {
-        lower.register_extra_regexp(ch, flags);
+        lower.register_extra_regexp(&admitted);
     }
     Ok(ProfileFact::scalar(Kind::Object))
 }

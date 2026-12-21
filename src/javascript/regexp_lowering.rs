@@ -34,6 +34,20 @@ pub(super) struct Flags {
     pub multiline: bool,
 }
 
+/// One admitted RegExp literal: the exact pattern text as UTF-16 units
+/// (escapes included, exactly what the guest `source` getter publishes) plus
+/// the canonical flag string. This is the brand/reference payload: the
+/// lowering session keeps one entry per distinct `(pattern, flags, source)`
+/// and every entry owns its own guest kernel. No source spelling is
+/// discarded, so `/\u0061/` and `/a/` never share a kernel even though both
+/// compile to the same matcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RegexpLiteral {
+    pub pattern: Vec<u16>,
+    pub flags: &'static str,
+    pub source: String,
+}
+
 /// MicroQuickJS `6d4d7eb6` publishes `.flags` in the order `g`, then `i`, then
 /// `m`, independent of the source spelling (`"ig"` and `"mi"` both canonicalize).
 pub(super) fn canonical_flags(flags: &str) -> &'static str {
@@ -57,6 +71,9 @@ pub(super) struct Pattern {
     pub code: Vec<[i64; 10]>,
     pub ranges: Vec<i64>,
     pub entry: i64,
+    /// The minimum number of UTF-16 units this pattern can consume. Zero
+    /// means the pattern is capable of a zero-width match.
+    pub min_units: i64,
 }
 #[derive(Clone)]
 enum Node {
@@ -114,6 +131,29 @@ fn finish(nodes: &mut Vec<Node>, f: &mut Frame) -> usize {
     } else {
         add(nodes, Node::Alt(std::mem::take(&mut f.alts)))
     }
+}
+/// The minimum UTF-16 width the compiled node arena can consume, folded over
+/// the postorder arena (children always precede their parent). Anchors,
+/// lookarounds and backreferences can all be empty; a positive lookahead may
+/// require subject text but still consumes nothing.
+fn minimum_width(nodes: &[Node], root: usize) -> i64 {
+    let mut widths = vec![0i64; nodes.len()];
+    for (id, node) in nodes.iter().enumerate() {
+        let width = match node {
+            Node::Empty | Node::Anchor(..) | Node::Look(..) | Node::Ref(_) => 0,
+            Node::Set(_) => 1,
+            Node::Seq(children) => children.iter().map(|&child| widths[child]).sum(),
+            Node::Alt(children) => children
+                .iter()
+                .map(|&child| widths[child])
+                .min()
+                .unwrap_or(0),
+            Node::Group(_, child) => widths[*child],
+            Node::Repeat { child, min, .. } => min.saturating_mul(widths[*child]),
+        };
+        widths[id] = width;
+    }
+    widths[root]
 }
 // Unicode 3.0 default uppercase (not the running host's Unicode/locale).
 // Multi-unit uppercase and non-ASCII -> ASCII mappings remain unchanged,
@@ -605,6 +645,7 @@ pub(super) fn compile_pattern(p: &[u16], flags: &str) -> Result<Pattern, Pattern
         return Err(err(frames.last().unwrap().offset, "unclosed group"));
     }
     let root = finish(&mut nodes, &mut frames.pop().unwrap());
+    let min_units = minimum_width(&nodes, root);
     let mut result = Pattern {
         flags: f,
         captures,
@@ -612,6 +653,7 @@ pub(super) fn compile_pattern(p: &[u16], flags: &str) -> Result<Pattern, Pattern
         code: vec![],
         ranges: vec![],
         entry: 0,
+        min_units,
     };
     struct Fragment {
         entry: i64,

@@ -53,6 +53,14 @@ fn check_micro(script: &str, points: &[Point]) {
 }
 
 fn check_compat(script: &str, points: &[Point]) {
+    check_compat_at_fuel(script, points, 10_000_000);
+}
+
+/// Compat replay with an explicit fuel budget. The realm bootstrap and the
+/// shared dispatch adapters dominate fuel, so a script with many oracle
+/// points legitimately needs more than the default 10M; the budget stays a
+/// finite run bound and every point must still reach `Halted`.
+fn check_compat_at_fuel(script: &str, points: &[Point], fuel: u64) {
     let label = points[0].0;
     let mut machine = compile_javascript_es5_source(script)
         .unwrap_or_else(|error| panic!("{label}: unexpected Compat compile error: {error:?}"));
@@ -60,7 +68,7 @@ fn check_compat(script: &str, points: &[Point]) {
         enabled: false,
         ..*machine.jit_config()
     });
-    machine.set_fuel(10_000_000);
+    machine.set_fuel(fuel);
     let status = machine
         .run()
         .unwrap_or_else(|error| panic!("{label}: Compat runtime error: {error:?}"));
@@ -104,6 +112,11 @@ fn check_compat(script: &str, points: &[Point]) {
 fn shared(script: &str, points: &[Point]) {
     check_micro(script, points);
     check_compat(script, points);
+}
+
+fn shared_at_fuel(script: &str, points: &[Point], fuel: u64) {
+    check_micro(script, points);
+    check_compat_at_fuel(script, points, fuel);
 }
 
 fn differences(script: &str, points: &[(&'static str, bool, bool)]) {
@@ -1988,9 +2001,10 @@ fn regexp_function_argument_honors_written_function_prototype_to_string() {
     );
 }
 
-/// Pinned `6d4d7eb6` flag surface on the literals this frontend admits.
+/// Pinned `6d4d7eb6` flag surface on the shared `/a/` specialization.
 /// Canonical order is `g`, then `i`, then `m`. A plain object has no `flags`
-/// data property. `new RegExp` and `/ab/i` stay refused (separate card).
+/// data property. `new RegExp` stays refused; general patterns carry their
+/// own flags through the same value helper.
 #[test]
 fn regexp_admitted_flags_match_pinned_order() {
     shared(
@@ -2076,11 +2090,76 @@ splitMiss;
     );
 }
 
+/// General literal patterns admitted by the kernel compiler: a multi-unit
+/// body, capture groups, a character class with a quantifier, general
+/// ignore-case folding and `split` with a non-capturing separator all reach
+/// per-literal kernels and the real subject. Pinned MicroQuickJS `6d4d7eb6`
+/// observes every point as `true` except the three explicit non-matches.
 #[test]
-fn fixed_micro_regexp_refuses_multi_char_and_metachar_patterns() {
-    for source in ["'abc'.match(/ab/);", "'abc'.match(/a+/);", "/[a-z]/.test('a');"] {
+fn fixed_micro_regexp_shared_general_literal_domain() {
+    shared_at_fuel(
+        r#"
+var abcTestHit = /abc/.test('xabcx');
+abcTestHit;
+var abcTestMiss = /abc/.test('xabdx');
+abcTestMiss;
+var abcExecHit = (function(){ var m = /abc/.exec('xabcx'); return m !== null && m[0] === 'abc' && m.index === 1 && m.input === 'xabcx' && m.length === 1; })();
+abcExecHit;
+var abcExecMiss = /abc/.exec('ab') === null;
+abcExecMiss;
+var abcSource = /abc/.source === 'abc' && /abc/.flags === '';
+abcSource;
+var twoGroups = (function(){ var m = /(a)(b)/.exec('zab'); return m !== null && m.length === 3 && m[0] === 'ab' && m[1] === 'a' && m[2] === 'b' && m.index === 1; })();
+twoGroups;
+var altGroup = (function(){ var m = /(a)|(b)/.exec('zb'); return m !== null && m.length === 3 && m[0] === 'b' && m[1] === undefined && m[2] === 'b'; })();
+altGroup;
+var digitMatch = (function(){ var m = 'a12b'.match(/[0-9]+/); return m !== null && m[0] === '12' && m.index === 1; })();
+digitMatch;
+var digitExec = (function(){ var m = /[0-9]+/.exec('x99y'); return m !== null && m[0] === '99' && m.index === 1; })();
+digitExec;
+var foldHit = /a/i.test('A');
+foldHit;
+var foldMiss = /a/.test('A');
+foldMiss;
+var splitParts = 'xabcx'.split(/abc/);
+var splitGeneral = splitParts.length === 2 && splitParts[0] === 'x' && splitParts[1] === 'x';
+splitGeneral;
+"#,
+        &[
+            ("abcTestHit", true),
+            ("abcTestMiss", false),
+            ("abcExecHit", true),
+            ("abcExecMiss", true),
+            ("abcSource", true),
+            ("twoGroups", true),
+            ("altGroup", true),
+            ("digitMatch", true),
+            ("digitExec", true),
+            ("foldHit", true),
+            ("foldMiss", false),
+            ("splitGeneral", true),
+        ],
+        128_000_000,
+    );
+}
+
+/// Patterns the kernel compiler rejects, combined/post-ES5 flags, and
+/// zero-width-capable patterns keep the existing literal refusal. The
+/// `split`/`match`/`replace` adapters assert a positive match width, so
+/// `/a*/` and `/^/` stay outside admission until those arms gain a zero-width
+/// advance.
+#[test]
+fn fixed_micro_regexp_refuses_unsupported_patterns() {
+    for source in [
+        "'abc'.match(/[z-a]/);",
+        "/(/.test('a');",
+        "/a{2,1}/.test('a');",
+        "/\\p{L}/.test('a');",
+        "var r=/a/gi;",
+        "/a*/.test('b');",
+    ] {
         let Err(error) = compile_javascript_es5_source(source) else {
-            panic!("unsupported regexp pattern was admitted: {source}");
+            panic!("unsupported regexp literal was admitted: {source}");
         };
         assert!(
             matches!(

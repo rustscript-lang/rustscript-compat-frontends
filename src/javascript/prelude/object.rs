@@ -4,6 +4,7 @@
 use super::super::{
     heap as layout,
     lowerer::{Lowerer, assert_stmt},
+    regexp_lowering::RegexpLiteral,
     representation as value,
 };
 use super::heap::declare_helper;
@@ -5596,7 +5597,7 @@ fn append_string_char_code_at(
     let match_proto = e.boxed()?;
     let match_units = e.lower.slot(span)?;
     let match_kernel = e.lower.slot(span)?;
-    let extra_regexp_literals: Vec<(char, &'static str)> =
+    let extra_regexp_literals: Vec<RegexpLiteral> =
         e.lower.extra_regexp_literals.borrow().clone();
     let rx_marker = if !extra_regexp_literals.is_empty() {
         Some(e.temp(T::Float, E::Float(0.0))?)
@@ -7278,10 +7279,17 @@ fn append_string_char_code_at(
                             assign(match_to, num(field(var(replace_rx_kernel), "end")), l),
                             assign(replace_pos, call(decode, vec![var(match_from)]), l),
                             assign(match_end, call(decode, vec![var(match_to)]), l),
-                            // `/a/` is one UTF-16 unit: the arm asserts the
-                            // kernel's own end instead of trusting a step and
-                            // never needs the zero-width advance branch.
-                            assert_stmt(eq(var(match_end), add(var(replace_pos), int(1))), l),
+                            // The branded find reports the kernel's real
+                            // width; the shared prefix/`$&`/advance block
+                            // derives from this, so multi-unit patterns are
+                            // not pinned to one unit. The admission gate
+                            // keeps zero-width patterns out, so the advance
+                            // always makes progress.
+                            assign(
+                                replace_needle_len,
+                                sub(var(match_end), var(replace_pos)),
+                                l,
+                            ),
                         ],
                         vec![],
                         l,
@@ -7441,9 +7449,10 @@ fn append_string_char_code_at(
             not(eq(var(replace_rx_on), int(0))),
             vec![
                 // The branded value is matched by the private kernel: the
-                // needle is a non-owning alias of the receiver units and the
-                // one-unit `/a/` match pins needle_len to 1, which keeps the
-                // shared prefix/token/advance block below unchanged.
+                // needle is a non-owning alias of the receiver units. The
+                // initial length 1 only keeps the string-only empty-needle
+                // arms inert; the find step overwrites it with the kernel's
+                // real match width on every hit.
                 S::Let { index: replace_needle, declared_schema: Some(array.clone()), expr: var(src_units), line: l },
                 S::Let { index: replace_needle_len, declared_schema: Some(T::Int), expr: int(1), line: l },
             ],
@@ -18181,12 +18190,12 @@ pub(crate) fn append(
             0,
         )?;
     }
-    let extra_literals: Vec<(char, &'static str)> = lower.extra_regexp_literals.borrow().clone();
+    let extra_literals: Vec<RegexpLiteral> = lower.extra_regexp_literals.borrow().clone();
     if !extra_literals.is_empty() {
         let fold = h.regexp_matcher.checked_sub(1).ok_or_else(|| {
             lower.error(span, "extra regexp kernel requires the shared fold")
         })?;
-        for (idx, (ch, flags)) in extra_literals.into_iter().enumerate() {
+        for (idx, literal) in extra_literals.iter().enumerate() {
             let expected_matcher = h
                 .regexp_extra_base
                 .checked_add((idx as u16) * 2)
@@ -18195,11 +18204,13 @@ pub(crate) fn append(
                 .checked_add(1)
                 .ok_or_else(|| lower.error(span, "extra regexp value index overflow"))?;
             lower.reserve_private_locals(ir, span)?;
-            let matcher_flags = if flags == "i" { "i" } else { "" };
+            // The kernel gets the literal's own units and flags. The pattern
+            // is already proven by the admission gate, and `m` must reach the
+            // kernel because anchors consult `Pattern.flags.multiline`.
             let kernel = match super::super::regexp_lowering::append_matcher(
                 ir,
-                &[ch as u16],
-                matcher_flags,
+                &literal.pattern,
+                literal.flags,
                 Some(fold),
             ) {
                 Ok(kernel) => kernel,
@@ -18214,7 +18225,7 @@ pub(crate) fn append(
                     "extra regexp kernel index disagreed with the reservation",
                 ));
             }
-            let marker = super::regexp::extra_regexp_marker(idx, flags);
+            let marker = super::regexp::extra_regexp_marker(idx, literal.flags);
             let value_helper = super::regexp::append_extra_value(
                 lower,
                 ir,
@@ -18222,8 +18233,7 @@ pub(crate) fn append(
                 span,
                 stmts,
                 idx,
-                ch,
-                flags,
+                literal,
                 marker,
             )?;
             if value_helper != expected_value {

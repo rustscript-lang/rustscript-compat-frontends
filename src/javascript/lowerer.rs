@@ -15,6 +15,7 @@ use super::prelude::undefined_box;
 use super::prelude::utf16_init;
 use super::prelude::values as value_emitters;
 use super::reference;
+use super::regexp_lowering::RegexpLiteral;
 use super::representation as value;
 use super::scope;
 #[path = "expression.rs"]
@@ -401,11 +402,13 @@ pub(super) struct Lowerer<'a> {
     /// Admitted `/a/m`. Pattern `a` has no anchors, so the existing matcher is
     /// already correct; only the value helper (flags string `"m"`) is extra.
     pub(super) needs_regexp_multiline: std::cell::Cell<bool>,
-    /// Extra admitted single-character regexp literals beyond `/a/` (each entry
-    /// is `(pattern_char, canonical_flag)` with `pattern_char != 'a'`,
-    /// deduplicated in encounter order). Each distinct entry appends one
-    /// matcher kernel and one value helper right after `regexp_multiline_value`.
-    pub(super) extra_regexp_literals: std::cell::RefCell<Vec<(char, &'static str)>>,
+    /// Extra admitted regexp literals beyond the shared `/a/`
+    /// specialization, deduplicated in encounter order by the full
+    /// `(pattern units, flags, source text)` key. Each distinct entry appends
+    /// one matcher kernel and one value helper right after
+    /// `regexp_multiline_value`; distinct source spellings never share a
+    /// kernel even when they compile to the same matcher.
+    pub(super) extra_regexp_literals: std::cell::RefCell<Vec<RegexpLiteral>>,
     /// Set only while lowering a function that can publish a pending throw.
     /// Call sites consume callee `Err` into these slots; the single epilogue
     /// turns that completion into `Result::Err`.
@@ -6038,43 +6041,43 @@ impl Lowerer<'_> {
         Ok(entries)
     }
 
-    /// The admitted regexp literals, `/a/g` and `/a/`.
+    /// The admitted regexp literals that need their own kernel and helper.
     ///
     /// The profile layer proved the exact pattern and flags before this site
-    /// is reached, so any other pattern, any other flag set, or any other
-    /// regexp form keeps the existing refusal. Both admitted literals publish
-    /// one guest value: a zero-own-row private `KIND_REGEXP` node whose private
-    /// prototype carries the `lastIndex` accessor pair, the branded source/flags
-    /// getters and the real inherited `test` method; `/a/g` additionally carries
-    /// the global marker cell and its own value helper. `/a/` reuses the object
-    /// runtime's shared value helper. The guest matcher is shared; no permanent
-    /// intrinsic object and no second matcher is installed, and nothing is
-    /// rooted through the carrier's empty Core array.
-    pub(super) fn register_extra_regexp(&self, ch: char, flags: &'static str) -> usize {
+    /// is reached, so any pattern the kernel compiler rejects, any other flag
+    /// set, or any other regexp form keeps the existing refusal. Each entry
+    /// publishes one guest value: a zero-own-row private `KIND_REGEXP` node
+    /// whose private prototype carries the `lastIndex` accessor pair, the
+    /// branded source/flags getters and the real inherited `test`/`exec`
+    /// methods. The guest matcher kernel is emitted per distinct entry from
+    /// the entry's own pattern units and flags; identical entries share one
+    /// kernel and nothing is rooted through the carrier's empty Core array.
+    pub(super) fn register_extra_regexp(&self, literal: &RegexpLiteral) -> usize {
         let mut list = self.extra_regexp_literals.borrow_mut();
-        if let Some(idx) = list.iter().position(|&(c, f)| c == ch && f == flags) {
+        if let Some(idx) = list.iter().position(|entry| entry == literal) {
             idx
         } else {
             let idx = list.len();
-            list.push((ch, flags));
+            list.push(literal.clone());
             idx
         }
     }
 
-    pub(super) fn extra_regexp_index(&self, ch: char, flags: &'static str) -> Option<usize> {
+    pub(super) fn extra_regexp_index(&self, literal: &RegexpLiteral) -> Option<usize> {
         self.extra_regexp_literals
             .borrow()
             .iter()
-            .position(|&(c, f)| c == ch && f == flags)
+            .position(|entry| entry == literal)
     }
 
     fn lower_regexp_literal(&mut self, literal: &ast::Regex) -> Result<Lowered, ParseError> {
-        let Some((ch, flags_text)) = reference::admitted_regexp_literal(literal) else {
+        let Some(admitted) = reference::admitted_regexp_literal(literal) else {
             return Err(self.error(
                 literal.span,
                 "unsupported JavaScript ES5 P0 primitive expression",
             ));
         };
+        let flags_text = admitted.flags;
         let objects = self.objects.ok_or_else(|| {
             self.error(
                 literal.span,
@@ -6082,7 +6085,7 @@ impl Lowerer<'_> {
             )
         })?;
         let is_global = flags_text == "g";
-        let helper = if ch == 'a' {
+        let helper = if admitted.pattern.as_slice() == [97u16] {
             match flags_text {
                 "" => objects.regexp_value,
                 "g" => {
@@ -6094,7 +6097,7 @@ impl Lowerer<'_> {
                 _ => unreachable!("validated flag set"),
             }
         } else {
-            let idx = self.extra_regexp_index(ch, flags_text).ok_or_else(|| {
+            let idx = self.extra_regexp_index(&admitted).ok_or_else(|| {
                 self.error(literal.span, "missing extra regexp literal value helper")
             })?;
             debug_assert_ne!(objects.regexp_extra_base, 0, "extra regexp helpers must be appended");
@@ -6105,7 +6108,7 @@ impl Lowerer<'_> {
         };
         let carrier = self.active_carrier(literal.span)?;
         let line = self.line(literal.span);
-        let source_text = literal.exp.as_str();
+        let source_text = admitted.source.as_str();
         // Charge the complete private metadata prototype and its managed
         // environment once per literal, including every key and value:
         // seven Strings, six zero/one-row functions, the five-row private

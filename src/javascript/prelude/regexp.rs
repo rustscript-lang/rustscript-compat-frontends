@@ -1,7 +1,7 @@
 //! Finite typed guest backtracking VM. All matching executes in guest IR.
 #![allow(dead_code)]
 use super::super::lowerer::{Lowerer, assert_stmt};
-use super::super::regexp_lowering::{Pattern, SCRATCH_LIMIT, TRANSITION_LIMIT};
+use super::super::regexp_lowering::{Pattern, RegexpLiteral, SCRATCH_LIMIT, TRANSITION_LIMIT};
 use super::super::{heap as layout, representation as value};
 use super::object as obj;
 use vm::compiler::ir::{FunctionDecl, FunctionImpl, StructDecl, StructDeclOrigin};
@@ -832,11 +832,11 @@ pub(crate) fn extra_regexp_marker(idx: usize, flags: &str) -> i64 {
 /// Predicate: `marker_expr` is an admitted non-global string-op marker
 /// (`0.0`, plus every extra `""`/`"m"`/`"i"` literal marker; canonical
 /// `/a/i` marker `2.0` stays outside `marker_is_nonglobal`).
-pub(crate) fn marker_is_nonglobal(marker_expr: E, extra_literals: &[(char, &'static str)]) -> E {
+pub(crate) fn marker_is_nonglobal(marker_expr: E, extra_literals: &[RegexpLiteral]) -> E {
     let mut expr = obj::eq(marker_expr.clone(), E::Float(0.0));
-    for (idx, &(_, flags)) in extra_literals.iter().enumerate() {
-        if matches!(flags, "" | "m" | "i") {
-            let m = extra_regexp_marker(idx, flags) as f64;
+    for (idx, literal) in extra_literals.iter().enumerate() {
+        if matches!(literal.flags, "" | "m" | "i") {
+            let m = extra_regexp_marker(idx, literal.flags) as f64;
             expr = obj::or(expr, obj::eq(marker_expr.clone(), E::Float(m)));
         }
     }
@@ -845,11 +845,11 @@ pub(crate) fn marker_is_nonglobal(marker_expr: E, extra_literals: &[(char, &'sta
 
 /// Predicate: `marker_expr` is an admitted global marker (`1.0`, plus every
 /// extra `"g"` literal marker).
-pub(crate) fn marker_is_global(marker_expr: E, extra_literals: &[(char, &'static str)]) -> E {
+pub(crate) fn marker_is_global(marker_expr: E, extra_literals: &[RegexpLiteral]) -> E {
     let mut expr = obj::eq(marker_expr.clone(), E::Float(1.0));
-    for (idx, &(_, flags)) in extra_literals.iter().enumerate() {
-        if flags == "g" {
-            let m = extra_regexp_marker(idx, flags) as f64;
+    for (idx, literal) in extra_literals.iter().enumerate() {
+        if literal.flags == "g" {
+            let m = extra_regexp_marker(idx, literal.flags) as f64;
             expr = obj::or(expr, obj::eq(marker_expr.clone(), E::Float(m)));
         }
     }
@@ -862,15 +862,15 @@ pub(crate) fn marker_is_global(marker_expr: E, extra_literals: &[(char, &'static
 pub(crate) fn marker_is_non_global_any(
     marker_expr: E,
     needs_ignore: bool,
-    extra_literals: &[(char, &'static str)],
+    extra_literals: &[RegexpLiteral],
 ) -> E {
     let mut expr = obj::eq(marker_expr.clone(), E::Float(0.0));
     if needs_ignore {
         expr = obj::or(expr, obj::eq(marker_expr.clone(), E::Float(2.0)));
     }
-    for (idx, &(_, flags)) in extra_literals.iter().enumerate() {
-        if flags != "g" {
-            let m = extra_regexp_marker(idx, flags) as f64;
+    for (idx, literal) in extra_literals.iter().enumerate() {
+        if literal.flags != "g" {
+            let m = extra_regexp_marker(idx, literal.flags) as f64;
             expr = obj::or(expr, obj::eq(marker_expr.clone(), E::Float(m)));
         }
     }
@@ -883,7 +883,7 @@ pub(crate) fn marker_is_non_global_any(
 pub(crate) fn dispatch_regexp_matcher(
     default_matcher: u16,
     extra_base: u16,
-    extra_literals: &[(char, &'static str)],
+    extra_literals: &[RegexpLiteral],
     marker_var: Option<u16>,
     units: E,
     start: E,
@@ -906,8 +906,8 @@ pub(crate) fn dispatch_regexp_matcher(
         return call_one(default_matcher);
     }
     let mut expr = call_one(default_matcher);
-    for (idx, &(_, flags)) in extra_literals.iter().enumerate().rev() {
-        let marker = extra_regexp_marker(idx, flags) as f64;
+    for (idx, literal) in extra_literals.iter().enumerate().rev() {
+        let marker = extra_regexp_marker(idx, literal.flags) as f64;
         let extra_matcher = extra_base + (idx as u16) * 2;
         expr = obj::choose(
             obj::eq(obj::var(marker_var), E::Float(marker)),
@@ -1120,7 +1120,7 @@ fn append_test_adapter(
     } else {
         None
     };
-    let extra_literals: Vec<(char, &'static str)> =
+    let extra_literals: Vec<RegexpLiteral> =
         e.lower.extra_regexp_literals.borrow().clone();
     let receiver_marker = if !extra_literals.is_empty() {
         Some(e.temp(T::Float, E::Float(0.0))?)
@@ -1762,7 +1762,7 @@ fn argument_arm(
     units: u16,
     kernel: u16,
     matcher: u16,
-    extra_dispatch: (u16, &[(char, &'static str)], Option<u16>),
+    extra_dispatch: (u16, &[RegexpLiteral], Option<u16>),
     to_units: u16,
     number_string: u16,
     callee: u16,
@@ -2018,12 +2018,15 @@ fn argument_arm(
 }
 
 /// Build the successful `exec` result: one real tagged Array rooted at adapter
-/// entry 4, the matched UTF-16 substring published through the existing
-/// managed bridge into entry 5, then the two own data rows in `index`, `input`
-/// order. Every cross-allocation base is re-derived from its rooted box: the
-/// element String may collect and move, so the Array base used by `array_put`
-/// is taken from the answer box only after the publisher returns. The global
-/// state write happens last, after both defines succeeded.
+/// entry 4 with group zero and one element per capture group, every element
+/// String published through the existing managed bridge into entry 5, then
+/// the two own data rows in `index`, `input` order. The group count and all
+/// intervals come from the matcher's own kernel `captures` array, so this
+/// shared adapter serves every admitted literal; a `-1/-1` pair publishes
+/// `undefined`. Every cross-allocation base is re-derived from its rooted box:
+/// the element String may collect and move, so the Array base used by
+/// `array_put` is taken from the answer box only after the publisher returns.
+/// The global state write happens last, after both defines succeeded.
 #[allow(clippy::too_many_arguments)]
 fn append_exec_success(
     e: &mut obj::Emit<'_, '_>,
@@ -2041,10 +2044,6 @@ fn append_exec_success(
     let l = e.line;
     let heap = e.lower.heap_ref(e.span)?.helpers;
     let array_proto = e.lower.intrinsics.expect("intrinsics").array_proto;
-    let decode = e.lower.helper_decode.ok_or_else(|| {
-        e.lower
-            .error(e.span, "RegExp exec requires the installed exact decoder")
-    })?;
     let publish = e.lower.utf16_publish_helper().ok_or_else(|| {
         e.lower
             .error(e.span, "RegExp exec requires the installed UTF-16 bridge")
@@ -2056,13 +2055,7 @@ fn append_exec_success(
     )?;
     let base = e.integer()?;
     let proto = e.boxed()?;
-    let from = e.temp(T::Number, E::Float(0.0))?;
-    let to = e.temp(T::Number, E::Float(0.0))?;
-    let begin = e.integer()?;
-    let end = e.integer()?;
     let cursor = e.integer()?;
-    let chars = e.lower.slot(e.span)?;
-    let element = e.boxed()?;
     let sink = e.temp(T::Null, E::Null)?;
     let desc = e.temp(obj::descriptor_schema(), obj::empty_descriptor())?;
     let bools = obj::result_schema(T::Bool);
@@ -2073,18 +2066,43 @@ fn append_exec_success(
     let okb = e.boolean()?;
     let errb = e.boxed()?;
     let rb = e.integer()?;
+    // Capture publication. The kernel always fills `2 * (captures + 1)` cells
+    // on a match: group zero first, then every group as start/end or -1/-1.
+    // The adapter is shared by every admitted literal, so the group count is
+    // read from the kernel's own captures array, never fixed per literal.
+    let groups = e.integer()?;
+    let group = e.integer()?;
+    let cap_at = e.integer()?;
+    let cap_units = e.lower.slot(e.span)?;
+    let cap_start = e.integer()?;
+    let cap_end = e.integer()?;
+    let cap_cursor = e.integer()?;
+    let grp_chars = e.lower.slot(e.span)?;
+    let grp_element = e.boxed()?;
     let mut body = vec![
-        // The pending Array node is filled inside the allocation-free group:
-        // `array_proto` is a permanent rooted prototype read and the header
-        // writes allocate or collect nothing. Exactly 13 payload cells hold
-        // one tagged entry (`present` encoded as `1 + 1`).
+        S::Let {
+            index: cap_units,
+            declared_schema: Some(T::Array(Box::new(T::Int))),
+            expr: obj::field(obj::var(kernel), "captures"),
+            line: l,
+        },
+        S::Let {
+            index: groups,
+            declared_schema: Some(T::Int),
+            expr: E::Div(Box::new(len(cap_units)), Box::new(obj::int(2))),
+            line: l,
+        },
+        // `groups` tagged entries, `present` = length + 1, plus the header.
         obj::assign(
             alloc,
             obj::call(
                 heap.node_begin,
                 vec![
                     obj::var(c),
-                    obj::int(layout::ARRAY_HEADER_CELLS + layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
+                    obj::add(
+                        obj::int(layout::ARRAY_HEADER_CELLS),
+                        obj::mul(obj::int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY), obj::var(groups)),
+                    ),
                     obj::int(layout::KIND_TAGGED_ARRAY),
                 ],
             ),
@@ -2094,10 +2112,10 @@ fn append_exec_success(
         obj::assign(proto, obj::call(array_proto, vec![obj::var(c)]), l),
     ];
     for (cell, payload) in [
-        (2, obj::int(1)),
+        (2, obj::var(groups)),
         (3, obj::num(obj::field(obj::var(proto), "ref_slot"))),
         (4, obj::num(obj::field(obj::var(proto), "generation"))),
-        (layout::ARRAY_PRESENT_OFFSET, obj::int(2)),
+        (layout::ARRAY_PRESENT_OFFSET, obj::add(obj::var(groups), obj::int(1))),
     ] {
         body.push(e.write(obj::add(obj::var(base), obj::int(cell)), payload)?);
     }
@@ -2105,7 +2123,7 @@ fn append_exec_success(
     body.push(S::While {
         condition: obj::lt(
             obj::var(cursor),
-            obj::int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY),
+            obj::mul(obj::int(layout::ARRAY_TAGGED_CELLS_PER_ENTRY), obj::var(groups)),
         ),
         body: vec![
             e.write(
@@ -2135,68 +2153,117 @@ fn append_exec_success(
             ),
             l,
         ),
-        // The UTF-16 interval comes from the matcher's own kernel record. The
-        // raw end/start cells are exact decodes, never public Numbers.
-        obj::assign(from, obj::num(obj::field(obj::var(kernel), "start")), l),
-        obj::assign(to, obj::num(obj::field(obj::var(kernel), "end")), l),
-        obj::assign(begin, obj::call(decode, vec![obj::var(from)]), l),
-        obj::assign(end, obj::call(decode, vec![obj::var(to)]), l),
-        S::Let {
-            index: chars,
-            declared_schema: Some(T::Array(Box::new(T::Int))),
-            expr: obj::call(B::ArrayNew.call_index(), vec![]),
-            line: l,
-        },
-        obj::assign(cursor, obj::var(begin), l),
+        // The UTF-16 interval of each group comes from the matcher's own
+        // kernel record. Group zero is the full match; a group cell pair of
+        // -1/-1 publishes `undefined`, exactly the ES5 non-participating
+        // group value. Every substring is built from the subject units and
+        // published through the existing managed bridge before `array_put`.
+        obj::assign(group, obj::int(0), l),
+        obj::assign(cap_at, obj::int(0), l),
         S::While {
-            condition: obj::lt(obj::var(cursor), obj::var(end)),
+            condition: obj::lt(obj::var(cap_at), len(cap_units)),
             body: vec![
                 obj::assign(
-                    chars,
+                    cap_start,
                     obj::call(
-                        B::ArrayPush.call_index(),
+                        B::Get.call_index(),
+                        vec![E::Borrow(Box::new(obj::var(cap_units))), obj::var(cap_at)],
+                    ),
+                    l,
+                ),
+                obj::assign(
+                    cap_end,
+                    obj::call(
+                        B::Get.call_index(),
                         vec![
-                            E::MoveVar(chars),
-                            obj::call(
-                                B::Get.call_index(),
-                                vec![E::Borrow(Box::new(obj::var(units))), obj::var(cursor)],
-                            ),
+                            E::Borrow(Box::new(obj::var(cap_units))),
+                            obj::add(obj::var(cap_at), obj::int(1)),
                         ],
                     ),
                     l,
                 ),
-                obj::assign(cursor, obj::add(obj::var(cursor), obj::int(1)), l),
+                obj::branch(
+                    obj::lt(obj::var(cap_start), obj::int(0)),
+                    vec![obj::assign(grp_element, value::undefined(), l)],
+                    vec![
+                        S::Let {
+                            index: grp_chars,
+                            declared_schema: Some(T::Array(Box::new(T::Int))),
+                            expr: obj::call(B::ArrayNew.call_index(), vec![]),
+                            line: l,
+                        },
+                        obj::assign(cap_cursor, obj::var(cap_start), l),
+                        S::While {
+                            condition: obj::lt(obj::var(cap_cursor), obj::var(cap_end)),
+                            body: vec![
+                                obj::assign(
+                                    grp_chars,
+                                    obj::call(
+                                        B::ArrayPush.call_index(),
+                                        vec![
+                                            E::MoveVar(grp_chars),
+                                            obj::call(
+                                                B::Get.call_index(),
+                                                vec![
+                                                    E::Borrow(Box::new(obj::var(units))),
+                                                    obj::var(cap_cursor),
+                                                ],
+                                            ),
+                                        ],
+                                    ),
+                                    l,
+                                ),
+                                obj::assign(
+                                    cap_cursor,
+                                    obj::add(obj::var(cap_cursor), obj::int(1)),
+                                    l,
+                                ),
+                            ],
+                            line: l,
+                        },
+                        // The publisher roots the String at entry 5 and may
+                        // collect/move; the element box is the only live
+                        // handle on the substring afterwards.
+                        obj::assign(
+                            grp_element,
+                            obj::call(
+                                publish,
+                                vec![
+                                    obj::var(c),
+                                    E::MoveVar(grp_chars),
+                                    obj::var(frame),
+                                    obj::int(5),
+                                ],
+                            ),
+                            l,
+                        ),
+                    ],
+                    l,
+                ),
+                // Fresh Array base from the rooted answer after the element
+                // publisher, exactly like group zero's old single-element
+                // path. No allocating call sits between this and `array_put`.
+                obj::assign(base, e.base(obj::var(answer)), l),
+                obj::assign(
+                    sink,
+                    obj::call(
+                        heap.array_put,
+                        vec![
+                            obj::var(c),
+                            obj::var(base),
+                            obj::var(group),
+                            obj::var(grp_element),
+                            obj::field(obj::var(answer), "ref_slot"),
+                            obj::field(obj::var(answer), "generation"),
+                        ],
+                    ),
+                    l,
+                ),
+                obj::assign(group, obj::add(obj::var(group), obj::int(1)), l),
+                obj::assign(cap_at, obj::add(obj::var(cap_at), obj::int(2)), l),
             ],
             line: l,
         },
-        // The publisher roots the String at entry 5 and may collect/move. The
-        // element box is the only live handle on the substring.
-        obj::assign(
-            element,
-            obj::call(
-                publish,
-                vec![obj::var(c), E::MoveVar(chars), obj::var(frame), obj::int(5)],
-            ),
-            l,
-        ),
-        // Fresh Array base from the rooted answer AFTER the element
-        // publisher. No allocating call sits between this and `array_put`.
-        obj::assign(base, e.base(obj::var(answer)), l),
-        obj::assign(
-            sink,
-            obj::call(
-                heap.array_put,
-                vec![
-                    obj::var(c),
-                    obj::var(base),
-                    obj::int(0),
-                    obj::var(element),
-                    obj::field(obj::var(answer), "ref_slot"),
-                    obj::field(obj::var(answer), "generation"),
-                ],
-            ),
-            l,
-        ),
     ]);
     // `index` is defined before `input`; the key String may collect, but the
     // result Array is rooted at entry 4 and the element is in its payload.
@@ -2716,8 +2783,8 @@ pub(crate) fn append_flagged_value(
     Ok(index)
 }
 
-/// Publish an extra single-character regexp literal beyond `/a/` with its
-/// unique marker in `REGEXP_GLOBAL_OFFSET`.
+/// Publish an extra admitted regexp literal beyond the shared `/a/`
+/// specialization with its unique marker in `REGEXP_GLOBAL_OFFSET`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_extra_value(
     lower: &mut Lowerer<'_>,
@@ -2726,14 +2793,21 @@ pub(crate) fn append_extra_value(
     span: swc_common::Span,
     stmts: &mut Vec<S>,
     idx: usize,
-    ch: char,
-    flags: &str,
+    literal: &RegexpLiteral,
     marker: i64,
 ) -> Result<u16, ParseError> {
     let name = format!("__compat_es5_regexp_extra_value_{idx}");
-    let source = ch.to_string();
-    if flags == "g" {
-        append_global_value_with(lower, ir, carrier_schema, span, stmts, &name, &source, marker)
+    if literal.flags == "g" {
+        append_global_value_with(
+            lower,
+            ir,
+            carrier_schema,
+            span,
+            stmts,
+            &name,
+            &literal.source,
+            marker,
+        )
     } else {
         let index = super::heap::fresh_index(lower, ir, span)?;
         append_test_value(
@@ -2744,8 +2818,8 @@ pub(crate) fn append_extra_value(
             stmts,
             index,
             &name,
-            &source,
-            flags,
+            &literal.source,
+            literal.flags,
             marker,
         )?;
         Ok(index)

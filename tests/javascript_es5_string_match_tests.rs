@@ -358,16 +358,15 @@ fn micro_string_match_function_body_update_gate_installs_row() {
     assert_boolean(source, true);
 }
 
-/// Patterns outside the admitted single-character literal domain stay refused
-/// at the existing admission boundary: `/ab/` is not a literal this frontend
-/// publishes at all, so it is refused before the realm is built. This is the
-/// same refusal every multi-character regexp takes, not a `match`-specific
-/// branch.
+/// A pattern the kernel compiler rejects stays refused at the existing
+/// admission boundary: `/[z-a]/` has a descending class range, so the literal
+/// never reaches the realm. This is the same refusal every uncompilable
+/// regexp takes, not a `match`-specific branch.
 #[test]
 fn micro_string_match_other_patterns_stay_outside_the_domain() {
-    let source = "\"abc\".match(/ab/);";
+    let source = "\"abc\".match(/[z-a]/);";
     match pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source(source) {
-        Ok(_) => panic!("only admitted single-character literals may reach String.prototype.match"),
+        Ok(_) => panic!("an uncompilable regexp literal may not reach String.prototype.match"),
         Err(error) => assert!(
             format!("{error:?}")
                 .contains("unsupported JavaScript ES5 P0 primitive expression"),
