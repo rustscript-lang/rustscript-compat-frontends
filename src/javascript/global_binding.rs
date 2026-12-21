@@ -94,7 +94,7 @@ fn canonical(g: &ScopeGraph, mut scope: ScopeId, name: &str) -> Option<u8> {
 /// every level their prefixes share: a longer chain extends the call that
 /// contains it, and the first differing element names an earlier or later site
 /// within one body.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct CallOrder {
     path: Vec<u32>,
     /// The site can execute more than once: it sits in a loop body, or the call
@@ -145,14 +145,32 @@ impl CallOrder {
         self.path > earlier.path || self.repeat
     }
 
-    /// Fold another observation of the same call context into this position.
-    /// The later path and either repetition observation are the conservative
-    /// choices: they can only widen the set of effects propagated here.
-    fn merge(&mut self, other: &CallOrder) {
-        if other.path > self.path {
-            self.path.clone_from(&other.path);
+    /// Whether a creation observed at `self` may start executing before one
+    /// observed at `other`, ignoring repetition.
+    ///
+    /// Distinct call sites must stay distinct: folding an earlier site into a
+    /// later one would move a creation observation after calls that really
+    /// observe it. Keeping the earliest observation only ever propagates
+    /// effects to more contexts, never fewer.
+    fn may_execute_before(&self, other: &CallOrder) -> bool {
+        if self.path == other.path {
+            return false;
         }
-        self.repeat |= other.repeat;
+        if self.path.starts_with(&other.path) {
+            // `self` runs inside the call at `other`, so it starts later.
+            return false;
+        }
+        if other.path.starts_with(&self.path) {
+            return true;
+        }
+        self.path < other.path
+    }
+
+    /// Whether the two sites are one call repeated through itself: one path
+    /// extends the other, so the function is re-entered from its own body
+    /// (possibly mutually). Such observations fold to the enclosing site.
+    fn same_recursion(&self, other: &CallOrder) -> bool {
+        self.path.starts_with(&other.path) || other.path.starts_with(&self.path)
     }
 }
 
@@ -170,13 +188,18 @@ struct Scan<'a> {
     reassigned_fn_bindings: HashSet<BindingId>,
     any_script_fn_reassigned: bool,
     called_functions: HashSet<usize>,
-    /// Queued call contexts keyed by their distinct live alias set, with the
-    /// latest program-order site observed for the context. Comparing sites
-    /// before propagating keeps effects created later out of earlier calls.
-    queued_calls: HashMap<(usize, Vec<BindingId>), CallOrder>,
-    call_worklist: VecDeque<(usize, Vec<BindingId>)>,
-    /// Outer aliases created by a function body, with the program-order site of
-    /// the call that created them.
+    /// Queued call contexts keyed by their distinct live alias set. Each
+    /// context keeps every distinct program-order site observed for it: two
+    /// sibling sites must be scanned separately, because folding the earlier
+    /// one into the later one would let effects created at the later site
+    /// escape calls that execute in between. Recursive re-entry through the
+    /// same context folds back to its enclosing site with `repeat` set, so
+    /// the set stays finite.
+    queued_calls: HashMap<(usize, Vec<BindingId>), Vec<CallOrder>>,
+    call_worklist: VecDeque<(usize, Vec<BindingId>, CallOrder)>,
+    /// Outer aliases created by a function body, with the earliest
+    /// program-order site at which a call created them. A later observation
+    /// never moves this forward, and an earlier one replaces it and repropagates.
     fn_created_outer_aliases: HashMap<BindingId, CallOrder>,
     /// Program-order position of the call chain currently being scanned.
     order: CallOrder,
@@ -591,21 +614,58 @@ impl<'a> Scan<'a> {
     fn enqueue_fn(&mut self, fn_idx: usize, aliases: Vec<BindingId>, order: CallOrder) {
         self.called_functions.insert(fn_idx);
         let key = (fn_idx, aliases);
-        match self.queued_calls.get_mut(&key) {
-            Some(queued) => {
-                let repeated = queued.repeat;
-                queued.merge(&order);
-                if queued.repeat && !repeated {
-                    // The same live set is now known to run in a repeating
-                    // context. Rescan once so body sites inherit that, which
-                    // lets later-created effects reach them on the back edge.
-                    self.call_worklist.push_back(key);
-                }
+        let orders = self.queued_calls.entry(key.clone()).or_default();
+        if orders.contains(&order) {
+            // Exact (function, live set, position) observation: already queued
+            // or scanned, so scheduling it again cannot add information.
+            return;
+        }
+        if let Some(index) = orders.iter().position(|queued| queued.path == order.path) {
+            // Same site and live set, but now known to run more than once.
+            // Rescan once so body sites inherit the repetition, which lets
+            // later-created effects reach them on the back edge.
+            if order.repeat && !orders[index].repeat {
+                orders[index].repeat = true;
+                let order = orders[index].clone();
+                self.call_worklist.push_back((key.0, key.1, order));
             }
-            None => {
-                self.queued_calls.insert(key.clone(), order);
-                self.call_worklist.push_back(key);
+            return;
+        }
+        let mut related = Vec::new();
+        let mut kept = Vec::new();
+        for queued in std::mem::take(orders) {
+            if queued.same_recursion(&order) {
+                related.push(queued);
+            } else {
+                kept.push(queued);
             }
+        }
+        if related.is_empty() {
+            kept.push(order.clone());
+            *orders = kept;
+            self.call_worklist.push_back((key.0, key.1, order));
+            return;
+        }
+        // The function was re-entered through one of its own (or a mutual)
+        // call sites. Fold the chain to its shortest site and mark it
+        // repeating: every body site may then observe every iteration's
+        // effects. Keeping one entry per enclosing site keeps this finite.
+        let mut folded = CallOrder {
+            path: order.path,
+            repeat: true,
+        };
+        let mut prior_repeat = false;
+        for queued in &related {
+            prior_repeat |= queued.repeat;
+            if queued.path.len() < folded.path.len() {
+                folded.path.clone_from(&queued.path);
+            }
+        }
+        let changed = related.len() > 1 || related[0].path != folded.path || !prior_repeat;
+        kept.push(folded.clone());
+        *orders = kept;
+        if changed {
+            self.call_worklist.push_back((key.0, key.1, folded));
         }
     }
 
@@ -675,12 +735,16 @@ impl<'a> Scan<'a> {
     }
 
     fn run_call_worklist(&mut self) {
-        while let Some((idx, aliases)) = self.call_worklist.pop_front() {
-            let order = self
+        while let Some((idx, aliases, order)) = self.call_worklist.pop_front() {
+            // Folded recursion chains and replaced observations can leave
+            // stale entries behind; only exact queued observations are scanned.
+            if !self
                 .queued_calls
                 .get(&(idx, aliases.clone()))
-                .cloned()
-                .unwrap_or_default();
+                .is_some_and(|orders| orders.contains(&order))
+            {
+                continue;
+            }
             let f = self.deferred_functions[idx];
             if let Some(&s) = self.g.function_scopes.get(&(f.span.lo.0, f.span.hi.0))
                 && let Some(b) = &f.body
@@ -689,19 +753,26 @@ impl<'a> Scan<'a> {
                 self.loop_depth = 0;
                 self.global_this_aliases = aliases.iter().copied().collect();
                 self.list(&b.stmts, s, false);
-                let mut added_outer = false;
+                let mut propagate = false;
                 for &id in &self.global_this_aliases {
-                    if !aliases.contains(&id)
-                        && self.is_ancestor_scope(self.g.binding(id).scope, s)
-                        && self
-                            .fn_created_outer_aliases
-                            .insert(id, order.clone())
-                            .is_none()
+                    if aliases.contains(&id) || !self.is_ancestor_scope(self.g.binding(id).scope, s)
                     {
-                        added_outer = true;
+                        continue;
+                    }
+                    // Record creation at its earliest observed site. A later
+                    // observation keeps the stored order; an earlier one
+                    // replaces it, because calls between the two sites really
+                    // do observe the alias.
+                    let replace = match self.fn_created_outer_aliases.get(&id) {
+                        Some(prev) => order.may_execute_before(prev),
+                        None => true,
+                    };
+                    if replace {
+                        self.fn_created_outer_aliases.insert(id, order.clone());
+                        propagate = true;
                     }
                 }
-                if added_outer {
+                if propagate {
                     let created: Vec<(BindingId, CallOrder)> = self
                         .fn_created_outer_aliases
                         .iter()
@@ -710,7 +781,9 @@ impl<'a> Scan<'a> {
                     let existing: Vec<((usize, Vec<BindingId>), CallOrder)> = self
                         .queued_calls
                         .iter()
-                        .map(|(key, at)| (key.clone(), at.clone()))
+                        .flat_map(|(key, orders)| {
+                            orders.iter().map(move |at| (key.clone(), at.clone()))
+                        })
                         .collect();
                     for ((prev_idx, mut prev_aliases), prev_order) in existing {
                         let mut grew = false;
@@ -1519,5 +1592,131 @@ g = {};";
                 "{source}"
             );
         }
+    }
+
+    /// Luna repro: `outer()` creates the globalThis alias before `drop()`
+    /// executes, while a later top-level `setG()` is a distinct call site with
+    /// the same (function, alias set). Folding the nested site into the later
+    /// one made `drop()` see a non-alias and miss the delete.
+    #[test]
+    fn nested_alias_creation_before_later_sibling_site_is_detected() {
+        let repro = "\
+function setG(){ g = globalThis; }
+function outer(){ setG(); }
+function drop(){ delete g.parseInt; }
+var g = {};
+outer();
+drop();
+setG();";
+        let (script, base) = crate::javascript::parser::parse_script(repro, 0).unwrap();
+        let mut graph = crate::javascript::scope::build(&script, repro, 0, base).unwrap();
+        let plan = prepare(&mut graph, &script);
+        assert_eq!(
+            (plan.mutated, plan.initial & plan.mutated, plan.shared),
+            (1u16 << 2, 1u16 << 2, true),
+            "alias created by outer() before drop() must reach the earlier call"
+        );
+        assert_eq!(
+            plan.initial & (0b1111 << 2),
+            1 << 2,
+            "parseInt must be the only numeric builtin demanded"
+        );
+        assert!(
+            plan.contains(2),
+            "delete through the early alias must mutate parseInt"
+        );
+
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::compiler::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let ir = vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, repro, &context)
+            .expect("repro compiles");
+        assert!(
+            ir.functions.iter().any(|f| matches!(
+                f.name.as_str(),
+                "__compat_es5_global_env_get"
+                    | "__compat_es5_global_env_set"
+                    | "__compat_es5_numeric_call"
+            )),
+            "mutated delete must install the shared/numeric global path"
+        );
+
+        // Control: no alias creation executes before drop(), so no mutation
+        // is planned at the earlier call even though the same functions exist.
+        let control = "\
+function setG(){ g = globalThis; }
+function outer(){ setG(); }
+function drop(){ delete g.parseInt; }
+var g = {};
+drop();
+setG();";
+        let (script, base) = crate::javascript::parser::parse_script(control, 0).unwrap();
+        let mut graph = crate::javascript::scope::build(&script, control, 0, base).unwrap();
+        let plan = prepare(&mut graph, &script);
+        assert_eq!(
+            (plan.mutated, plan.initial & plan.mutated, plan.shared),
+            (0, 0, false),
+            "alias created after drop() must not taint the earlier call"
+        );
+        assert_eq!(
+            plan.initial & (0b1111 << 2),
+            0,
+            "control must not demand any numeric builtin"
+        );
+        let ir = vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, control, &context)
+            .expect("control compiles");
+        assert!(
+            !ir.functions.iter().any(|f| matches!(
+                f.name.as_str(),
+                "__compat_es5_global_env_get"
+                    | "__compat_es5_global_env_set"
+                    | "__compat_es5_numeric_call"
+            )),
+            "control must keep the unmutated fast path"
+        );
+
+        // The same shape with the top-level alias creator removed entirely:
+        // drop() still runs before outer(), so no mutation is planned.
+        let control = "\
+function setG(){ g = globalThis; }
+function outer(){ setG(); }
+function drop(){ delete g.parseInt; }
+var g = {};
+drop();";
+        let (script, base) = crate::javascript::parser::parse_script(control, 0).unwrap();
+        let mut graph = crate::javascript::scope::build(&script, control, 0, base).unwrap();
+        let plan = prepare(&mut graph, &script);
+        assert_eq!(
+            (plan.mutated, plan.initial & plan.mutated, plan.shared),
+            (0, 0, false),
+            "drop() before any alias-creating call must stay unmutated"
+        );
+
+        // The earlier CEW-52 overcharge repro must still plan no mutation.
+        let overcharge = "\
+function drop(){ delete g.parseInt; }
+function setG(){ g = globalThis; }
+var g = {};
+drop();
+setG();
+g = {};";
+        let (script, base) = crate::javascript::parser::parse_script(overcharge, 0).unwrap();
+        let mut graph = crate::javascript::scope::build(&script, overcharge, 0, base).unwrap();
+        let plan = prepare(&mut graph, &script);
+        assert_eq!(
+            (plan.mutated, plan.initial & plan.mutated, plan.shared),
+            (0, 0, false),
+            "CEW-52 overcharge repro must stay unmutated"
+        );
+        assert_eq!(
+            plan.initial & (0b1111 << 2),
+            0,
+            "CEW-52 overcharge repro must not demand any numeric builtin"
+        );
     }
 }
