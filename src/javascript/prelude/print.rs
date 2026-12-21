@@ -6,13 +6,16 @@
 //! There is no guest loop.
 //!
 //! Each admitted argument is rendered by tag without a guest loop: tag 0 as
-//! `undefined`, tag 1 as `null`, tag 2 as `true` or `false` from `flag`, and
-//! tag 3 (plus the existing fallback for tags 4 and 5) via a straight-line
-//! number formatter matching pinned MicroQuickJS `6d4d7eb6` (decimal notation
-//! inside `[1e-6, 1e21)`, exponent notation outside it, `-0` rendered as `-0`,
-//! `Infinity`/`-Infinity`/`NaN`), which does not scan UTF-16 units. Pieces
-//! are joined with one space. Zero arguments still call `println` with an empty
-//! string, so the host writes a blank line. The helper returns undefined.
+//! `undefined`, tag 1 as `null`, tag 2 as `true` or `false` from `flag`, tag 3
+//! via a straight-line number formatter matching pinned MicroQuickJS
+//! `6d4d7eb6` (decimal notation inside `[1e-6, 1e21)`, exponent notation
+//! outside it, `-0` rendered as `-0`, `Infinity`/`-Infinity`/`NaN`), and tag 4
+//! by reading the managed string's UTF-16 units through the private
+//! `__compat_es5_managed_to_units` bridge and converting them with the
+//! compiler-private `__compat_units_to_text` host builtin. The number
+//! formatter does not scan UTF-16 units. Pieces are joined with one space.
+//! Zero arguments still call `println` with an empty string, so the host
+//! writes a blank line. The helper returns undefined.
 //!
 //! The host call is one discarded call of the existing `println` import, the
 //! same statement shape as the `gc` wrap.
@@ -44,6 +47,11 @@ pub(crate) fn append(
     span: swc_common::Span,
     stmts: &mut Vec<S>,
 ) -> Result<u16, ParseError> {
+    // Tag-4 formatting needs the realm's managed UTF-16 bridge. Print is
+    // installed before source lowering, so it can be the first string user;
+    // append the bridge before reserving any print helper index because the
+    // bridge allocates fresh indices above every declared function.
+    let managed_to_units = lower.ensure_print_managed_to_units(ir, span)?;
     let reserved = ir
         .functions
         .iter()
@@ -51,8 +59,6 @@ pub(crate) fn append(
         .max()
         .unwrap_or(0);
     let println = fresh_index_above(lower, ir, span, reserved)?;
-    let number_text = fresh_index_above(lower, ir, span, println)?;
-    let api = fresh_index_above(lower, ir, span, number_text)?;
     // Same declaration shape as `install_host_function`: no schema, unknown
     // return. A typed `println` import is what the compiler failed to finish.
     ir.functions.push(FunctionDecl {
@@ -67,6 +73,12 @@ pub(crate) fn append(
         return_type: ValueType::Unknown,
         symbol: None,
     });
+    // The units converter is a compiler-private Core builtin, dispatched by
+    // its special-call index. It is not a bindable host import name, so the
+    // print helper calls the builtin directly (same shape as `Len`/`Get`).
+    let units_to_text = B::CompatUnitsToText.call_index();
+    let number_text = fresh_index_above(lower, ir, span, println)?;
+    let api = fresh_index_above(lower, ir, span, number_text)?;
     append_number_formatter(lower, ir, span, stmts, number_text)?;
 
     let carrier = lower.slot(span)?;
@@ -86,7 +98,17 @@ pub(crate) fn append(
     for index in 0..ARG_CAP {
         body.push(branch(
             lt(int(index), var(argc)),
-            format_slot(&e, out, value, part, args, index, number_text),
+            format_slot(
+                &e,
+                out,
+                value,
+                part,
+                args,
+                index,
+                number_text,
+                managed_to_units,
+                units_to_text,
+            ),
             Vec::new(),
             line,
         ));
@@ -116,6 +138,7 @@ pub(crate) fn append(
     Ok(api)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_slot(
     e: &Emit<'_, '_>,
     out: u16,
@@ -124,6 +147,8 @@ fn format_slot(
     args: u16,
     index: i64,
     number_text: u16,
+    managed_to_units: u16,
+    units_to_text: u16,
 ) -> Vec<S> {
     let line = e.line;
     let mut slot = Vec::new();
@@ -149,6 +174,17 @@ fn format_slot(
         call(number_text, vec![num(field(var(value), "number"))]),
         line,
     )];
+    // Tag 4: read the managed string's UTF-16 units through the existing
+    // bridge helper, then decode them with the compiler-private Core builtin.
+    // No guest loop scans units here.
+    let string_branch = vec![assign(
+        part,
+        call(
+            units_to_text,
+            vec![call(managed_to_units, vec![var(e.carrier), var(value)])],
+        ),
+        line,
+    )];
     let boolean_branch = vec![branch(
         field(var(value), "flag"),
         vec![assign(part, E::String("true".to_string()), line)],
@@ -164,7 +200,12 @@ fn format_slot(
             vec![branch(
                 tag_is(var(value), value::BOOLEAN),
                 boolean_branch,
-                fallback_number,
+                vec![branch(
+                    tag_is(var(value), value::STRING),
+                    string_branch,
+                    fallback_number,
+                    line,
+                )],
                 line,
             )],
             line,

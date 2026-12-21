@@ -524,6 +524,23 @@ impl Lowerer<'_> {
             .map(|entries| entries.units_to_managed)
     }
 
+    /// Ensure the private managed UTF-16 bridge this realm needs for string
+    /// formatting and return its exact String -> units helper index. Print
+    /// can install before any source string operation requests the bridge.
+    /// Appending it stores the entries on the lowering session itself.
+    pub(super) fn ensure_print_managed_to_units(
+        &mut self,
+        ir: &mut FrontendIr,
+        span: swc_common::Span,
+    ) -> Result<u16, ParseError> {
+        self.ensure_utf16_bridge(ir, span)?;
+        Ok(self
+            .utf16_bridge
+            .as_ref()
+            .expect("ensured managed UTF-16 bridge")
+            .managed_to_units)
+    }
+
     /// Publish the current local-slot high-water mark before a private
     /// completed-IR helper appends its own locals, then adopt the new total.
     /// Completed-IR appenders reserve from `ir.locals`, so both bounds must

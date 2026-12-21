@@ -337,3 +337,37 @@ fn print_number_specials_and_negative_small_values() {
         "NaN Infinity -Infinity\n-1e-7 -5e-324 -1.7976931348623157e+308\n"
     );
 }
+
+/// Pinned MicroQuickJS `6d4d7eb6` oracle, captured with the pinned binary:
+/// `mqjs tmp/cew44-print-string-20261222/oracle_cases.js` stdout bytes are
+/// `68 69 0a` (hi),
+/// `61 20 31 20 62 0a` (a 1 b),
+/// `f0 9f 98 80 0a` (one emoji),
+/// `0a` (blank line for the empty string),
+/// `68 69 0a` (console.log hi),
+/// `61 20 31 20 62 0a` (console.log a 1 b),
+/// `78 20 74 72 75 65 20 6e 75 6c 6c 20 75 6e 64 65 66 69 6e 65 64 20 79 0a`
+/// (mixed primitives and strings),
+/// `74 61 62 09 6e 65 77 0a 6c 69 6e 65 0a` (embedded tab and newline),
+/// `c3 a9 0a` (é), and
+/// `f0 9f 98 80 0a` (`\uD83D\uDE00` surrogate pair).
+const PINNED_STRING_PRINT_OUTPUT: &str = "hi\na 1 b\n\u{1F600}\n\nhi\na 1 b\n\
+     x true null undefined y\ntab\tnew\nline\n\u{e9}\n\u{1F600}\n";
+
+#[test]
+fn print_string_matches_pinned_mqjs() {
+    // One combined program: every string/console/mixed case shares one guest
+    // compilation, which is deliberately slow with the UTF-16 bridge.
+    let source = "\
+print('hi');
+print('a', 1, 'b');
+print('\\u{1F600}');
+print('');
+console.log('hi');
+console.log('a', 1, 'b');
+print('x', true, null, undefined, 'y');
+print(\"tab\\tnew\\nline\");
+print('\\u00e9');
+print('\\uD83D\\uDE00');";
+    assert_eq!(printed(source), PINNED_STRING_PRINT_OUTPUT);
+}
