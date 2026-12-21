@@ -104,10 +104,16 @@ struct CallOrder {
 }
 
 impl CallOrder {
-    /// Position of a site inside the body currently being scanned.
+    /// Position of a call site inside the body currently being scanned.
+    ///
+    /// The position is the end of the call expression, not its start: the
+    /// callee expression and every argument are evaluated before the callee
+    /// body runs, so an effect an argument call creates is live when the
+    /// enclosing call's body starts. Anchoring at the start instead would
+    /// order an enclosing call before the argument effects its body observes.
     fn at(&self, span: Span, in_loop: bool) -> CallOrder {
         let mut path = self.path.clone();
-        path.push(span.lo.0);
+        path.push(span.hi.0);
         CallOrder {
             path,
             repeat: self.repeat || in_loop,
@@ -1225,6 +1231,9 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn has_helper(ir: &vm::FrontendIr, name: &str) -> bool {
+        ir.functions.iter().any(|function| function.name == name)
+    }
     #[test]
     fn full_uri123_upper_owner_masks() {
         assert_eq!(
@@ -1636,15 +1645,16 @@ setG();";
         };
         let ir = vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, repro, &context)
             .expect("repro compiles");
-        assert!(
-            ir.functions.iter().any(|f| matches!(
-                f.name.as_str(),
-                "__compat_es5_global_env_get"
-                    | "__compat_es5_global_env_set"
-                    | "__compat_es5_numeric_call"
-            )),
-            "mutated delete must install the shared/numeric global path"
-        );
+        for helper in [
+            "__compat_es5_global_env_get",
+            "__compat_es5_global_env_set",
+            "__compat_es5_numeric_call",
+        ] {
+            assert!(
+                has_helper(&ir, helper),
+                "mutated delete must independently install {helper}"
+            );
+        }
 
         // Control: no alias creation executes before drop(), so no mutation
         // is planned at the earlier call even though the same functions exist.
@@ -1670,15 +1680,16 @@ setG();";
         );
         let ir = vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, control, &context)
             .expect("control compiles");
-        assert!(
-            !ir.functions.iter().any(|f| matches!(
-                f.name.as_str(),
-                "__compat_es5_global_env_get"
-                    | "__compat_es5_global_env_set"
-                    | "__compat_es5_numeric_call"
-            )),
-            "control must keep the unmutated fast path"
-        );
+        for helper in [
+            "__compat_es5_global_env_get",
+            "__compat_es5_global_env_set",
+            "__compat_es5_numeric_call",
+        ] {
+            assert!(
+                !has_helper(&ir, helper),
+                "control must not install {helper}"
+            );
+        }
 
         // The same shape with the top-level alias creator removed entirely:
         // drop() still runs before outer(), so no mutation is planned.
@@ -1718,5 +1729,81 @@ g = {};";
             0,
             "CEW-52 overcharge repro must not demand any numeric builtin"
         );
+    }
+
+    /// Luna repro: JavaScript evaluates `setG()` before running drop's body, so
+    /// the alias exists when `delete g.parseInt` executes even though drop's
+    /// call expression starts at an earlier source offset than the argument.
+    #[test]
+    fn argument_call_alias_creation_reaches_enclosing_call_body() {
+        let repro = "\
+function setG(){ g = globalThis; }
+function drop(){ delete g.parseInt; }
+var g = {};
+drop(setG());";
+        let (script, base) = crate::javascript::parser::parse_script(repro, 0).unwrap();
+        let mut graph = crate::javascript::scope::build(&script, repro, 0, base).unwrap();
+        let plan = prepare(&mut graph, &script);
+        assert_eq!(
+            (plan.mutated, plan.initial & plan.mutated, plan.shared),
+            (1u16 << 2, 1u16 << 2, true),
+            "alias created by drop's argument must reach drop's body"
+        );
+        assert!(
+            plan.contains(2),
+            "delete through the argument-created alias must mutate parseInt"
+        );
+
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::compiler::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let ir = vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, repro, &context)
+            .expect("repro compiles");
+        for helper in [
+            "__compat_es5_global_env_get",
+            "__compat_es5_global_env_set",
+            "__compat_es5_numeric_call",
+        ] {
+            assert!(has_helper(&ir, helper), "repro must install {helper}");
+        }
+
+        // Control: setG() is a later sibling statement, not an argument, so it
+        // runs after drop() returns and drop() still sees `g = {}`.
+        let control = "\
+function setG(){ g = globalThis; }
+function drop(){ delete g.parseInt; }
+var g = {};
+drop();
+setG();";
+        let (script, base) = crate::javascript::parser::parse_script(control, 0).unwrap();
+        let mut graph = crate::javascript::scope::build(&script, control, 0, base).unwrap();
+        let plan = prepare(&mut graph, &script);
+        assert_eq!(
+            (plan.mutated, plan.initial & plan.mutated, plan.shared),
+            (0, 0, false),
+            "alias created after drop() must not taint its body"
+        );
+        assert_eq!(
+            plan.initial & (0b1111 << 2),
+            0,
+            "control must not demand any numeric builtin"
+        );
+        let ir = vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, control, &context)
+            .expect("control compiles");
+        for helper in [
+            "__compat_es5_global_env_get",
+            "__compat_es5_global_env_set",
+            "__compat_es5_numeric_call",
+        ] {
+            assert!(
+                !has_helper(&ir, helper),
+                "control must not install {helper}"
+            );
+        }
     }
 }
