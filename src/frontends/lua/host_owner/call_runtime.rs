@@ -62,6 +62,15 @@ pub(crate) const XP_FINISH: &str = "lua_call::xp_finish";
 pub(crate) const GUEST_SET_META: &str = "lua_call::guest_set_meta";
 pub(crate) const GUEST_GET_META: &str = "lua_call::guest_get_meta";
 pub(crate) const GUEST_COLLECT: &str = "lua_call::guest_collect";
+pub(crate) const STDLIB_CALL: &str = "lua_call::stdlib_call";
+pub(crate) const META_FIELD: &str = "lua_call::meta_field";
+pub(crate) const IS_NIL: &str = "lua_call::is_nil";
+pub(crate) const AS_INT: &str = "lua_call::as_int";
+pub(crate) const INT_VALUE: &str = "lua_call::int_value";
+pub(crate) const COMPLETION_LEN: &str = "lua_call::completion_len";
+pub(crate) const COMPLETION_AT: &str = "lua_call::completion_at";
+pub(crate) const SET_STRING_LIB: &str = "lua_call::set_string_lib";
+pub(crate) const SELECT_VALUE: &str = "lua_call::select_value";
 
 const PACK_KEY: &str = "lua.pack";
 const COMPLETION_KEY: &str = "lua.completion";
@@ -244,6 +253,15 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
             HostTypeSchema::Null,
         ),
         HostFunctionSchema::with_return(OK_EMPTY, Vec::new(), completion.clone()),
+        HostFunctionSchema::with_return(
+            SELECT_VALUE,
+            vec![
+                HostParamSchema::value("condition", HostTypeSchema::Bool),
+                borrowed("when_true", value.clone()),
+                borrowed("when_false", value.clone()),
+            ],
+            value.clone(),
+        ),
         HostFunctionSchema::with_return(
             OK_ONE,
             vec![borrowed("value", value.clone())],
@@ -470,8 +488,57 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
         ),
         HostFunctionSchema::with_return(
             GUEST_COLLECT,
-            vec![borrowed("pack", pack)],
-            completion,
+            vec![borrowed("pack", pack.clone())],
+            completion.clone(),
+        ),
+        HostFunctionSchema::with_return(
+            STDLIB_CALL,
+            vec![
+                HostParamSchema::value("op", HostTypeSchema::Int),
+                borrowed("pack", pack),
+            ],
+            completion.clone(),
+        ),
+        HostFunctionSchema::with_return(
+            META_FIELD,
+            vec![
+                borrowed("value", value_carrier::resource_schema()),
+                HostParamSchema::value("field", HostTypeSchema::Bytes),
+            ],
+            value_carrier::resource_schema(),
+        ),
+        HostFunctionSchema::with_return(
+            IS_NIL,
+            vec![borrowed("value", value_carrier::resource_schema())],
+            HostTypeSchema::Bool,
+        ),
+        HostFunctionSchema::with_return(
+            AS_INT,
+            vec![borrowed("value", value_carrier::resource_schema())],
+            HostTypeSchema::Int,
+        ),
+        HostFunctionSchema::with_return(
+            INT_VALUE,
+            vec![HostParamSchema::value("value", HostTypeSchema::Int)],
+            value_carrier::resource_schema(),
+        ),
+        HostFunctionSchema::with_return(
+            COMPLETION_LEN,
+            vec![borrowed("completion", completion.clone())],
+            HostTypeSchema::Int,
+        ),
+        HostFunctionSchema::with_return(
+            COMPLETION_AT,
+            vec![
+                borrowed("completion", completion.clone()),
+                HostParamSchema::value("index", HostTypeSchema::Int),
+            ],
+            value_carrier::resource_schema(),
+        ),
+        HostFunctionSchema::with_return(
+            SET_STRING_LIB,
+            vec![borrowed("value", value_carrier::resource_schema())],
+            HostTypeSchema::Null,
         ),
     ]
 }
@@ -587,6 +654,18 @@ fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> 
         GUEST_SET_META => Ok(Value::Int(guest_set_meta(call)?)),
         GUEST_GET_META => Ok(Value::Int(guest_get_meta(call)?)),
         GUEST_COLLECT => Ok(Value::Int(guest_collect(call)?)),
+        STDLIB_CALL => Ok(Value::Int(stdlib_call(call)?)),
+        META_FIELD => Ok(Value::Int(meta_field(call)?)),
+        SELECT_VALUE => Ok(Value::Int(select_value(call)?)),
+        IS_NIL => Ok(Value::Bool(is_nil_value(call)?)),
+        AS_INT => Ok(Value::Int(as_int_value(call)?)),
+        INT_VALUE => Ok(Value::Int(int_to_value(call)?)),
+        COMPLETION_LEN => Ok(Value::Int(completion_len(call)?)),
+        COMPLETION_AT => Ok(Value::Int(completion_at(call)?)),
+        SET_STRING_LIB => {
+            set_string_lib(call)?;
+            Ok(Value::Null)
+        }
         _ => Err(super::fault(format!("unknown call host {name}"))),
     }
 }
@@ -1551,6 +1630,9 @@ fn guest_bin(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let opcode = wide_int(call, 0)?;
     let left = value_carrier::borrow_payload(call, 1).map_err(super::fault)?;
     let right = value_carrier::borrow_payload(call, 2).map_err(super::fault)?;
+    if opcode == 14 || opcode == 15 {
+        return compare_dispatch(call, &left, &right, opcode == 15);
+    }
     let result = match opcode {
         0 => value_carrier::eval_binary(value_carrier::ADD, &left, &right),
         1 => value_carrier::eval_binary(value_carrier::SUB, &left, &right),
@@ -1565,12 +1647,88 @@ fn guest_bin(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
         10 => value_carrier::eval_binary(value_carrier::SHL, &left, &right),
         11 => value_carrier::eval_binary(value_carrier::SHR, &left, &right),
         12 => value_carrier::eval_binary(value_carrier::SAR, &left, &right),
-        13 => value_carrier::eval_compare(value_carrier::EQ, &left, &right).map(Payload::Bool),
-        14 => value_carrier::eval_compare(value_carrier::LT, &left, &right).map(Payload::Bool),
-        15 => value_carrier::eval_compare(value_carrier::LE, &left, &right).map(Payload::Bool),
+        13 => {
+            let eq = value_carrier::eval_compare(value_carrier::EQ, &left, &right);
+            if matches!(eq, Ok(false))
+                && matches!(left, Payload::Table { .. })
+                && matches!(right, Payload::Table { .. })
+            {
+                let mm1 = table_runtime::metatable_field_unretained(call.vm(), &left, b"__eq")?;
+                let mm2 = table_runtime::metatable_field_unretained(call.vm(), &right, b"__eq")?;
+                if let (Some(m1), Some(m2)) = (mm1, mm2) {
+                    if !matches!(m1, Payload::Nil) && value_carrier::eq_payload(&m1, &m2) {
+                        return ok_values(call, vec![m1, Payload::Bool(false)]);
+                    }
+                }
+            }
+            eq.map(Payload::Bool)
+        }
         _ => return Err(super::fault("unknown guest binary opcode")),
     };
     finish_semantic(call, result)
+}
+
+/// Ordering comparison for `<` and `<=`.
+///
+/// Numbers and strings compare directly. Anything else consults `__lt` / `__le`
+/// on the left then the right operand and returns the callable plus its two
+/// arguments, so the lowering performs an ordinary guest call. `<=` falls back
+/// to a swapped `__lt` with a negated result, matching the pinned interpreter.
+fn compare_dispatch(
+    call: &mut OwnedHostCall<'_>,
+    left: &Payload,
+    right: &Payload,
+    inclusive: bool,
+) -> Result<i64, VmError> {
+    let both_numbers = matches!((left, right), (Payload::Number(_), Payload::Number(_)));
+    let both_strings = matches!((left, right), (Payload::Bytes(_), Payload::Bytes(_)));
+    if both_numbers || both_strings {
+        let name = if inclusive {
+            value_carrier::LE
+        } else {
+            value_carrier::LT
+        };
+        let result = value_carrier::eval_compare(name, left, right);
+        return finish_semantic(call, result.map(Payload::Bool));
+    }
+    let event: &[u8] = if inclusive { b"__le" } else { b"__lt" };
+    for payload in [left, right] {
+        if let Some(mm) = table_runtime::metatable_field_unretained(call.vm(), payload, event)? {
+            if !matches!(mm, Payload::Nil) {
+                return ok_values(
+                    call,
+                    vec![mm, left.clone(), right.clone(), Payload::Bool(false)],
+                );
+            }
+        }
+    }
+    if inclusive {
+        for payload in [right, left] {
+            if let Some(mm) =
+                table_runtime::metatable_field_unretained(call.vm(), payload, b"__lt")?
+            {
+                if !matches!(mm, Payload::Nil) {
+                    return ok_values(
+                        call,
+                        vec![mm, right.clone(), left.clone(), Payload::Bool(true)],
+                    );
+                }
+            }
+        }
+    }
+    let message = if value_carrier::type_label(left) == value_carrier::type_label(right) {
+        format!(
+            "attempt to compare two {} values",
+            value_carrier::type_label(left)
+        )
+    } else {
+        format!(
+            "attempt to compare {} with {}",
+            value_carrier::type_label(left),
+            value_carrier::type_label(right)
+        )
+    };
+    finish_semantic(call, Err(message))
 }
 
 fn guest_truthy(payload: &Payload) -> bool {
@@ -1609,6 +1767,9 @@ fn guest_get(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let key = value_carrier::borrow_payload(call, 1).map_err(super::fault)?;
     match table_runtime::semantic_get(call.vm(), &receiver, &key)? {
         table_runtime::SemanticAccess::Value(payload) => ok_payload(call, payload, true),
+        table_runtime::SemanticAccess::MetaCall { method, receiver } => {
+            ok_values(call, vec![method, receiver])
+        }
         table_runtime::SemanticAccess::Guest(message) => fail_message(call, message.to_string()),
     }
 }
@@ -1621,8 +1782,52 @@ fn guest_set(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
         table_runtime::SemanticAccess::Value(_) => {
             issue_completion(call, CompletionKind::Ok(Vec::new()), Vec::new())
         }
+        table_runtime::SemanticAccess::MetaCall { method, receiver } => {
+            ok_values(call, vec![method, receiver])
+        }
         table_runtime::SemanticAccess::Guest(message) => fail_message(call, message.to_string()),
     }
+}
+
+fn completion_len(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    let handle = handle_arg(call, 0)?;
+    let key = CompletionCarrier::key();
+    let host = call.vm().host_context();
+    let borrowed = host
+        .borrow_resource_with_key::<CompletionCarrier>(handle, &key)
+        .map_err(|error| super::fault(error.to_string()))?;
+    let len = match &*borrowed.get().kind.borrow() {
+        CompletionKind::Ok(values) => values.len() as i64,
+        CompletionKind::Err(_) => 0,
+    };
+    Ok(len)
+}
+
+fn completion_at(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    let handle = handle_arg(call, 0)?;
+    let index = wide_int(call, 1)?;
+    let key = CompletionCarrier::key();
+    let payload = {
+        let host = call.vm().host_context();
+        let borrowed = host
+            .borrow_resource_with_key::<CompletionCarrier>(handle, &key)
+            .map_err(|error| super::fault(error.to_string()))?;
+        match &*borrowed.get().kind.borrow() {
+            CompletionKind::Ok(values) if index >= 0 => {
+                values.get(index as usize).cloned().unwrap_or(Payload::Nil)
+            }
+            _ => Payload::Nil,
+        }
+    };
+    issue_copy(call, payload)
+}
+
+fn set_string_lib(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
+    let payload = value_carrier::borrow_payload(call, 0).map_err(super::fault)?;
+    if let Payload::Table { table, .. } = payload {
+        table_runtime::set_string_lib(call.vm(), table)?;
+    }
+    Ok(())
 }
 
 fn table_spill(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
@@ -1632,6 +1837,9 @@ fn table_spill(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     match table_runtime::spill_list(call.vm(), &receiver, &values, start)? {
         table_runtime::SemanticAccess::Value(_) => {
             issue_completion(call, CompletionKind::Ok(Vec::new()), Vec::new())
+        }
+        table_runtime::SemanticAccess::MetaCall { .. } => {
+            Err(super::fault("unexpected metacall from spill_list"))
         }
         table_runtime::SemanticAccess::Guest(message) => fail_message(call, message.to_string()),
     }
@@ -1704,6 +1912,9 @@ fn guest_set_meta(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let meta = values.get(1).unwrap_or(&Payload::Nil);
     match table_runtime::semantic_set_meta(call.vm(), owner, meta, values.len() >= 2)? {
         table_runtime::SemanticAccess::Value(payload) => ok_payload(call, payload, true),
+        table_runtime::SemanticAccess::MetaCall { .. } => {
+            Err(super::fault("unexpected metacall from set_meta"))
+        }
         table_runtime::SemanticAccess::Guest(message) => fail_message(call, message.to_string()),
     }
 }
@@ -1713,6 +1924,9 @@ fn guest_get_meta(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let value = values.first().unwrap_or(&Payload::Nil);
     match table_runtime::semantic_get_meta(call.vm(), value)? {
         table_runtime::SemanticAccess::Value(payload) => ok_payload(call, payload, true),
+        table_runtime::SemanticAccess::MetaCall { .. } => {
+            Err(super::fault("unexpected metacall from get_meta"))
+        }
         table_runtime::SemanticAccess::Guest(message) => fail_message(call, message.to_string()),
     }
 }
@@ -1722,8 +1936,67 @@ fn guest_collect(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let option = values.first().unwrap_or(&Payload::Nil);
     match table_runtime::semantic_collect(call.vm(), option)? {
         table_runtime::SemanticAccess::Value(payload) => ok_payload(call, payload, false),
+        table_runtime::SemanticAccess::MetaCall { .. } => {
+            Err(super::fault("unexpected metacall from collect"))
+        }
         table_runtime::SemanticAccess::Guest(message) => fail_message(call, message.to_string()),
     }
+}
+
+fn stdlib_call(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    let op = wide_int(call, 0)?;
+    let values = cloned_pack(call, 1)?;
+    match super::stdlib_runtime::dispatch(call.vm(), op, &values)? {
+        super::stdlib_runtime::StdlibResult::Ok(out) => ok_values(call, out),
+        super::stdlib_runtime::StdlibResult::OkHeld(payload) => ok_payload(call, payload, true),
+        super::stdlib_runtime::StdlibResult::Err(message) => fail_message(call, message),
+    }
+}
+
+fn meta_field(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    let value = value_carrier::borrow_payload(call, 0).map_err(super::fault)?;
+    let field = match call.args().get(1) {
+        Some(Value::Bytes(bytes)) => bytes.as_slice().to_vec(),
+        _ => return Err(super::fault("meta_field name is not bytes")),
+    };
+    let payload = table_runtime::metatable_field_unretained(call.vm(), &value, &field)?
+        .unwrap_or(Payload::Nil);
+    issue_copy(call, payload)
+}
+
+fn is_nil_value(call: &mut OwnedHostCall<'_>) -> Result<bool, VmError> {
+    let value = value_carrier::borrow_payload(call, 0).map_err(super::fault)?;
+    Ok(matches!(value, Payload::Nil))
+}
+
+/// Returns one of two borrowed values as an owned copy. Used where the lowering
+/// must pick a callable without an install/transfer shell (shared prototypes).
+fn select_value(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    let condition = match call.arg(0) {
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(super::fault("lua select_value condition is not a bool")),
+    };
+    let chosen = if condition {
+        value_carrier::borrow_payload(call, 1).map_err(super::fault)?
+    } else {
+        value_carrier::borrow_payload(call, 2).map_err(super::fault)?
+    };
+    issue_copy(call, chosen)
+}
+
+fn as_int_value(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    match value_carrier::borrow_payload(call, 0).map_err(super::fault)? {
+        Payload::Number(bits) => Ok(f64::from_bits(bits).trunc() as i64),
+        _ => Ok(0),
+    }
+}
+
+fn int_to_value(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
+    let n = match call.args().first() {
+        Some(Value::Int(v)) => *v,
+        _ => return Err(super::fault("int_value argument is not an int")),
+    };
+    value_carrier::issue_shell(call, Payload::Number((n as f64).to_bits()))
 }
 
 fn call_message(payload: &Payload, label: &Payload) -> String {

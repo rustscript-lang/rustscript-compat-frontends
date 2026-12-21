@@ -162,9 +162,9 @@ impl SourcePlugin for StrictLuaPlugin {
     fn parse_module_imports(
         &self,
         source: &str,
-        _path: &Path,
+        path: &Path,
     ) -> Result<Vec<ModuleImport>, SourcePathError> {
-        lua::strict_module_imports(source)
+        lua::strict_module_imports_at_path(source, path)
     }
 }
 

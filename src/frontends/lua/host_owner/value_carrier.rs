@@ -442,7 +442,7 @@ pub(crate) fn type_label(payload: &Payload) -> &'static str {
     }
 }
 
-fn eq_payload(left: &Payload, right: &Payload) -> bool {
+pub(crate) fn eq_payload(left: &Payload, right: &Payload) -> bool {
     match (left, right) {
         (Payload::Nil, Payload::Nil) => true,
         (Payload::Bool(left), Payload::Bool(right)) => left == right,
@@ -487,7 +487,7 @@ fn string_bytes(value: &Payload) -> Vec<u8> {
     }
 }
 
-fn number_to_bytes(value: f64) -> Vec<u8> {
+pub(crate) fn number_to_bytes(value: f64) -> Vec<u8> {
     if value.is_nan() {
         return b"nan".to_vec();
     }

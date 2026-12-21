@@ -43,6 +43,7 @@ struct TableLedger {
     anchor: Option<TableRef>,
     frame: Option<heap::RootFrameId>,
     leases: Vec<Lease>,
+    string_table: Option<TableRef>,
 }
 
 pub(crate) fn specs() -> Vec<HostFunctionSchema> {
@@ -139,6 +140,144 @@ pub(crate) fn length(vm: &mut Vm, table: TableRef) -> Result<Payload, VmError> {
     let mut host = vm.host_context();
     let border = heap::with_heap(&mut host, |heap| heap.raw_border(table)).map_err(fault)?;
     Ok(Payload::Number(border.to_bits()))
+}
+
+pub(crate) fn raw_border_len(vm: &mut Vm, table: TableRef) -> Result<f64, VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    heap::with_heap(&mut host, |heap| heap.raw_border(table)).map_err(fault)
+}
+
+pub(crate) fn new_table_untracked(vm: &mut Vm) -> Result<Payload, VmError> {
+    let mut host = vm.host_context();
+    alloc_with_gc_retry(&mut host, |host| {
+        let (table, token) = heap::publish_table(host).map_err(fault)?;
+        if let Err(error) = retain_host(host, table, false) {
+            let _ = heap::abandon_published_table(host, table, token);
+            return Err(error);
+        }
+        Ok(Payload::Table { table, token })
+    })
+}
+
+pub(crate) fn raw_get_unretained(
+    vm: &mut Vm,
+    table: TableRef,
+    key_payload: &Payload,
+) -> Result<Payload, VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    heap::with_heap(&mut host, |heap| heap.require_live(table)).map_err(fault)?;
+    if invalid_read_key(key_payload) {
+        return Ok(Payload::Nil);
+    }
+    let key = guest_key(key_payload)?;
+    let stored = heap::with_heap(&mut host, |heap| heap.read_guest(table, &key)).map_err(fault)?;
+    stored_to_payload_unretained(&mut host, stored)
+}
+
+pub(crate) fn raw_set_checked(
+    vm: &mut Vm,
+    table: TableRef,
+    key_payload: &Payload,
+    value_payload: &Payload,
+) -> Result<Result<(), &'static str>, VmError> {
+    if matches!(key_payload, Payload::Nil) {
+        return Ok(Err("table index is nil"));
+    }
+    if matches!(key_payload, Payload::Number(bits) if f64::from_bits(*bits).is_nan()) {
+        return Ok(Err("table index is NaN"));
+    }
+    write_table(vm, table, key_payload, value_payload)?;
+    Ok(Ok(()))
+}
+
+pub(crate) fn metatable_field_unretained(
+    vm: &mut Vm,
+    value: &Payload,
+    field: &[u8],
+) -> Result<Option<Payload>, VmError> {
+    let Payload::Table { table, .. } = value else {
+        return Ok(None);
+    };
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    let Some(meta) = heap::with_heap(&mut host, |heap| heap.metatable(*table)).map_err(fault)? else {
+        return Ok(None);
+    };
+    let key = GuestKey::Bytes(field.to_vec());
+    let stored = heap::with_heap(&mut host, |heap| heap.read_guest(meta, &key)).map_err(fault)?;
+    match stored {
+        StoredField::Absent => Ok(None),
+        other => Ok(Some(stored_to_payload_unretained(&mut host, other)?)),
+    }
+}
+
+pub(crate) fn next_entry_unretained(
+    vm: &mut Vm,
+    table: TableRef,
+    cursor: &Payload,
+) -> Result<Result<Option<(Payload, Payload)>, String>, VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    let key_cursor = match cursor {
+        Payload::Nil => None,
+        Payload::Number(bits) if f64::from_bits(*bits).is_nan() => {
+            return Ok(Err("invalid key to 'next'".to_string()));
+        }
+        other => Some(guest_key(other)?),
+    };
+    let result = heap::with_heap(&mut host, |heap| {
+        heap.next_guest_field(table, key_cursor.as_ref())
+    });
+    match result {
+        Ok(None) => Ok(Ok(None)),
+        Ok(Some((key, field))) => {
+            let k_payload = guest_key_to_payload_unretained(&mut host, key)?;
+            let v_payload = stored_to_payload_unretained(&mut host, field)?;
+            Ok(Ok(Some((k_payload, v_payload))))
+        }
+        Err(heap::HeapError::NextCursorMissing) => Ok(Err("invalid key to 'next'".to_string())),
+        Err(error) => Err(fault(error)),
+    }
+}
+
+fn stored_to_payload_unretained(
+    host: &mut HostContext,
+    stored: StoredField,
+) -> Result<Payload, VmError> {
+    match stored {
+        StoredField::Absent => Ok(Payload::Nil),
+        StoredField::Scalar(value) => scalar_payload(value),
+        StoredField::Table(found) => {
+            let raw = heap::with_heap(host, |heap| heap.bound_token(found)).map_err(fault)?;
+            let token = i64::try_from(raw)
+                .map_err(|_| fault("table token does not fit a product value"))?;
+            Ok(Payload::Table {
+                table: found,
+                token,
+            })
+        }
+        StoredField::Closure(closure) => Ok(Payload::Closure { closure }),
+    }
+}
+
+fn guest_key_to_payload_unretained(
+    host: &mut HostContext,
+    key: GuestKey,
+) -> Result<Payload, VmError> {
+    match key {
+        GuestKey::Bool(value) => Ok(Payload::Bool(value)),
+        GuestKey::Number(number) => Ok(Payload::Number(number.to_bits())),
+        GuestKey::Bytes(bytes) => Ok(Payload::Bytes(bytes)),
+        GuestKey::Object(table) => {
+            let raw = heap::with_heap(host, |heap| heap.bound_token(table)).map_err(fault)?;
+            let token = i64::try_from(raw)
+                .map_err(|_| fault("table token does not fit a product value"))?;
+            Ok(Payload::Table { table, token })
+        }
+        GuestKey::Closure(closure) => Ok(Payload::Closure { closure }),
+    }
 }
 
 /// Drops the anchor frame after every external shell has been closed.
@@ -760,7 +899,24 @@ pub(crate) fn has_pending_issue(vm: &mut Vm) -> bool {
 
 pub(crate) enum SemanticAccess {
     Value(Payload),
+    MetaCall { method: Payload, receiver: Payload },
     Guest(&'static str),
+}
+
+pub(crate) fn set_string_lib(vm: &mut Vm, table: TableRef) -> Result<(), VmError> {
+    let mut host = vm.host_context();
+    boot(&mut host)?;
+    let prev = host
+        .scope_state::<TableLedger>()
+        .and_then(|ledger| ledger.string_table);
+    if prev == Some(table) {
+        return Ok(());
+    }
+    retain_host(&mut host, table, false)?;
+    if let Some(ledger) = host.scope_state_mut::<TableLedger>() {
+        ledger.string_table = Some(table);
+    }
+    Ok(())
 }
 
 pub(crate) fn semantic_set_meta(
@@ -827,16 +983,53 @@ pub(crate) fn semantic_get(
     receiver: &Payload,
     key: &Payload,
 ) -> Result<SemanticAccess, VmError> {
+    if matches!(receiver, Payload::Bytes(_)) {
+        let string_table = vm
+            .host_context()
+            .scope_state::<TableLedger>()
+            .and_then(|ledger| ledger.string_table);
+        if let Some(table) = string_table {
+            return read_table(vm, table, key);
+        }
+        return Ok(SemanticAccess::Guest("attempt to index a non-table value"));
+    }
     let Payload::Table { table, .. } = receiver else {
         return Ok(SemanticAccess::Guest("attempt to index a non-table value"));
     };
-    if matches!(key, Payload::Nil) {
-        return Ok(SemanticAccess::Guest("table index is nil"));
+    let mut cur = *table;
+    for _ in 0..100 {
+        let present = {
+            let mut host = vm.host_context();
+            boot(&mut host)?;
+            heap::with_heap(&mut host, |heap| heap.require_live(cur)).map_err(fault)?;
+            if invalid_read_key(key) {
+                StoredField::Absent
+            } else {
+                let gkey = guest_key(key)?;
+                heap::with_heap(&mut host, |heap| heap.read_guest(cur, &gkey)).map_err(fault)?
+            }
+        };
+        if !matches!(present, StoredField::Absent) {
+            return read_table(vm, cur, key);
+        }
+        let cur_payload = {
+            let mut host = vm.host_context();
+            stored_to_payload_unretained(&mut host, StoredField::Table(cur))?
+        };
+        match metatable_field_unretained(vm, &cur_payload, b"__index")? {
+            None | Some(Payload::Nil) => return Ok(SemanticAccess::Value(Payload::Nil)),
+            Some(Payload::Table { table: next, .. }) => {
+                cur = next;
+            }
+            Some(method) => {
+                return Ok(SemanticAccess::MetaCall {
+                    method,
+                    receiver: cur_payload,
+                });
+            }
+        }
     }
-    if matches!(key, Payload::Number(bits) if f64::from_bits(*bits).is_nan()) {
-        return Ok(SemanticAccess::Guest("table index is NaN"));
-    }
-    read_table(vm, *table, key)
+    Ok(SemanticAccess::Guest("loop in gettable"))
 }
 
 pub(crate) fn semantic_set(
@@ -854,8 +1047,40 @@ pub(crate) fn semantic_set(
     if matches!(key, Payload::Number(bits) if f64::from_bits(*bits).is_nan()) {
         return Ok(SemanticAccess::Guest("table index is NaN"));
     }
-    write_table(vm, *table, key, value)?;
-    Ok(SemanticAccess::Value(Payload::Nil))
+    let mut cur = *table;
+    for _ in 0..100 {
+        let present = {
+            let mut host = vm.host_context();
+            boot(&mut host)?;
+            heap::with_heap(&mut host, |heap| heap.require_live(cur)).map_err(fault)?;
+            let gkey = guest_key(key)?;
+            heap::with_heap(&mut host, |heap| heap.read_guest(cur, &gkey)).map_err(fault)?
+        };
+        if !matches!(present, StoredField::Absent) {
+            write_table(vm, cur, key, value)?;
+            return Ok(SemanticAccess::Value(Payload::Nil));
+        }
+        let cur_payload = {
+            let mut host = vm.host_context();
+            stored_to_payload_unretained(&mut host, StoredField::Table(cur))?
+        };
+        match metatable_field_unretained(vm, &cur_payload, b"__newindex")? {
+            None | Some(Payload::Nil) => {
+                write_table(vm, cur, key, value)?;
+                return Ok(SemanticAccess::Value(Payload::Nil));
+            }
+            Some(Payload::Table { table: next, .. }) => {
+                cur = next;
+            }
+            Some(method) => {
+                return Ok(SemanticAccess::MetaCall {
+                    method,
+                    receiver: cur_payload,
+                });
+            }
+        }
+    }
+    Ok(SemanticAccess::Guest("loop in settable"))
 }
 
 pub(crate) fn spill_list(

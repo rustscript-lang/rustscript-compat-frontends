@@ -9627,6 +9627,79 @@ impl LuaHeap {
             .ok_or_else(|| HeapError::Scope("table has no issued token".to_string()))
     }
 
+    /// Production `next(table, cursor)` over all guest keys (including booleans,
+    /// raw byte strings, tables, and closures) without allocating another table.
+    pub fn next_guest_field(
+        &self,
+        from: TableRef,
+        cursor: Option<&GuestKey>,
+    ) -> Result<Option<(GuestKey, StoredField)>, HeapError> {
+        self.require_live(from)?;
+        let cursor_edge = match cursor {
+            Some(key) => Some(key.edge()?),
+            None => None,
+        };
+        let mut passed = cursor_edge.is_none();
+        let mut index = self
+            .slots
+            .get(from.slot() as usize)
+            .and_then(|owner| owner.edge_head);
+        while let Some(current) = index {
+            let record = &self.edge_slots[current as usize];
+            let edge = record
+                .edge
+                .as_ref()
+                .expect("owner chain holds an occupied record");
+            index = record.next;
+            if !passed {
+                if cursor_edge.as_ref().is_some_and(|want| *want == edge.key) {
+                    passed = true;
+                }
+                continue;
+            }
+            if edge.value.is_cursor_gap() {
+                continue;
+            }
+            let key = match &edge.key {
+                EdgeKey::Field(field) if *field == Self::MODE_FIELD => {
+                    GuestKey::Bytes(b"__mode".to_vec())
+                }
+                EdgeKey::Field(_) => continue,
+                EdgeKey::Utf8(text) => GuestKey::Bytes(text.as_bytes().to_vec()),
+                EdgeKey::Bytes(bytes) => GuestKey::Bytes(bytes.clone()),
+                EdgeKey::Bool(value) => GuestKey::Bool(*value),
+                EdgeKey::Number(bits) => GuestKey::Number(f64::from_bits(*bits)),
+                EdgeKey::Object {
+                    slot,
+                    generation,
+                    kind: HandleKind::Table,
+                } => GuestKey::Object(TableRef::table(self.domain, *slot, *generation)),
+                EdgeKey::Object {
+                    slot,
+                    generation,
+                    kind: HandleKind::Closure,
+                } => GuestKey::Closure(ClosureRef::closure(self.domain, *slot, *generation)),
+                EdgeKey::Object { .. } => continue,
+            };
+            let value = match &edge.value {
+                EdgeValue::Scalar(Value::Null) => continue,
+                EdgeValue::Scalar(value) => StoredField::Scalar(value.clone()),
+                EdgeValue::Table { slot, generation } => {
+                    StoredField::Table(TableRef::table(self.domain, *slot, *generation))
+                }
+                EdgeValue::Closure { slot, generation } => {
+                    StoredField::Closure(ClosureRef::closure(self.domain, *slot, *generation))
+                }
+                _ => continue,
+            };
+            return Ok(Some((key, value)));
+        }
+        if !passed {
+            return Err(HeapError::NextCursorMissing);
+        }
+        Ok(None)
+    }
+
     /// Raw sequence border. The first missing integer key at or after 1.
     ///
     /// This is not a metamethod. A table whose sequence exceeds the edge

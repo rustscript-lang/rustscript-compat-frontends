@@ -45,10 +45,11 @@ pub(super) fn lower_strict(source: &str) -> Result<FrontendIr, ParseError> {
 }
 
 #[cfg(not(test))]
-pub(super) fn strict_module_imports(
+pub(super) fn strict_module_imports_at_path(
     source: &str,
+    path: &std::path::Path,
 ) -> Result<Vec<vm::ModuleImport>, vm::SourcePathError> {
-    execute::admit(source)
+    execute::admit_at_path(source, path)
         .map_err(|error| vm::SourcePathError::Source(vm::SourceError::Parse(error)))?;
     Ok(Vec::new())
 }

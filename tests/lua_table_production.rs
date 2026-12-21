@@ -561,21 +561,32 @@ fn disabled_collection_does_not_absorb_the_allocation_loop() {
 fn table_final_returned_table_keeps_canonical_token() {
     let value_key = key("lua.value");
     let table_key = key("lua.table");
+    let completion_key = key("lua.completion");
     let mut vm = open_chunk("return-table.lua", "return {7}\n");
     let status = LuaCollection::run_vm(&mut vm, None).expect("return table");
     assert_eq!(status, VmStatus::Halted);
-    let shell = raw_of(&vm.stack()[0]);
+    // Current completion protocol: the halted stack carries one lua.completion
+    // transport, and product projection expands it to the canonical token.
+    let transport = raw_of(&vm.stack()[0]);
     assert!(
-        live_key(&mut vm, shell, &value_key),
-        "halt stack must keep the lua.value shell"
+        live_key(&mut vm, transport, &completion_key),
+        "halt stack must keep the completion transport"
     );
     assert!(
-        !live_key(&mut vm, shell, &table_key),
-        "the stack shell is not the canonical table token"
+        !live_key(&mut vm, transport, &value_key),
+        "the completion transport is not a lua.value shell"
+    );
+    assert!(
+        !live_key(&mut vm, transport, &table_key),
+        "the completion transport is not the canonical table token"
     );
     let first = LuaCollection::product_values(&mut vm).expect("project table");
+    assert_eq!(first.len(), 1, "one returned value");
     let token = raw_of(&first[0]);
-    assert_ne!(token, shell, "canonical token must be distinct from the shell");
+    assert_ne!(
+        token, transport,
+        "canonical token must be distinct from the completion transport"
+    );
     assert!(
         live_key(&mut vm, token, &table_key),
         "product must be the canonical lua.table token"
@@ -586,13 +597,18 @@ fn table_final_returned_table_keeps_canonical_token() {
     );
     let second = LuaCollection::product_values(&mut vm).expect("repeat projection");
     assert_eq!(second, first, "repeated projection must keep the same token");
-    assert!(live_key(&mut vm, shell, &value_key), "projection must not consume the shell");
+    assert!(
+        live_key(&mut vm, transport, &completion_key),
+        "projection must not consume the completion transport"
+    );
+    assert!(live_key(&mut vm, token, &table_key), "projection keeps the canonical token live");
 }
 
 #[test]
 fn table_final_fuel_keeps_live_table_identity_and_content() {
     let value_key = key("lua.value");
     let table_key = key("lua.table");
+    let completion_key = key("lua.completion");
     let mut content = open_chunk(
         "fuel-content.lua",
         "local t = {0}\nlocal i = 0\nwhile i < 24 do\n  t[1] = t[1] + 1\n  i = i + 1\nend\nreturn t[1]\n",
@@ -651,43 +667,45 @@ fn table_final_fuel_keeps_live_table_identity_and_content() {
         seen_pauses.values().any(|count| *count >= 2),
         "one live shell must keep its raw across fuel pauses, got {seen_pauses:?}"
     );
-    let shell = raw_of(&identity.stack()[0]);
+    let transport = raw_of(&identity.stack()[0]);
     let token = raw_of(&LuaCollection::product_values(&mut identity).expect("identity")[0]);
     let again = raw_of(&LuaCollection::product_values(&mut identity).expect("repeat")[0]);
     assert_eq!(again, token);
     assert!(live_key(&mut identity, token, &table_key));
-    assert!(live_key(&mut identity, shell, &value_key));
-    assert_ne!(token, shell);
+    assert!(live_key(&mut identity, transport, &completion_key));
+    assert!(!live_key(&mut identity, transport, &value_key));
+    assert!(!live_key(&mut identity, transport, &table_key));
+    assert_ne!(token, transport);
 }
 
 #[test]
 fn table_final_close_and_reset_invalidate_both_token_kinds() {
-    let value_key = key("lua.value");
     let table_key = key("lua.table");
+    let completion_key = key("lua.completion");
     let mut origin = open_chunk("close-table.lua", "return {1}\n");
     assert_eq!(
         LuaCollection::run_vm(&mut origin, None).expect("halt"),
         VmStatus::Halted
     );
-    let shell = raw_of(&origin.stack()[0]);
+    let transport = raw_of(&origin.stack()[0]);
     let token = raw_of(&LuaCollection::product_values(&mut origin).expect("token")[0]);
-    assert!(live_key(&mut origin, shell, &value_key));
+    assert!(live_key(&mut origin, transport, &completion_key));
     assert!(live_key(&mut origin, token, &table_key));
 
     let mut other = open_chunk("other-vm.lua", "return 0\n");
     assert!(
-        !live_key(&mut other, shell, &value_key),
-        "second VM must reject the saved shell"
+        !live_key(&mut other, transport, &completion_key),
+        "second VM must reject the saved completion transport"
     );
     assert!(
         !live_key(&mut other, token, &table_key),
         "second VM must reject the saved table token"
     );
-    assert!(live_key(&mut origin, shell, &value_key), "origin shell stays valid");
+    assert!(live_key(&mut origin, transport, &completion_key), "origin transport stays valid");
     assert!(live_key(&mut origin, token, &table_key), "origin token stays valid");
 
     close_scope(&mut origin);
-    assert!(!live_key(&mut origin, shell, &value_key), "close drops the shell");
+    assert!(!live_key(&mut origin, transport, &completion_key), "close drops the completion transport");
     assert!(!live_key(&mut origin, token, &table_key), "close drops the table token");
 
     let mut reset_vm = open_chunk("reset-table.lua", "return {1}\n");
@@ -695,12 +713,12 @@ fn table_final_close_and_reset_invalidate_both_token_kinds() {
         LuaCollection::run_vm(&mut reset_vm, None).expect("halt"),
         VmStatus::Halted
     );
-    let reset_shell = raw_of(&reset_vm.stack()[0]);
+    let reset_transport = raw_of(&reset_vm.stack()[0]);
     let reset_token = raw_of(&LuaCollection::product_values(&mut reset_vm).expect("token")[0]);
-    assert!(live_key(&mut reset_vm, reset_shell, &value_key));
+    assert!(live_key(&mut reset_vm, reset_transport, &completion_key));
     assert!(live_key(&mut reset_vm, reset_token, &table_key));
     finish_reset(&mut reset_vm);
-    assert!(!live_key(&mut reset_vm, reset_shell, &value_key));
+    assert!(!live_key(&mut reset_vm, reset_transport, &completion_key));
     assert!(!live_key(&mut reset_vm, reset_token, &table_key));
 }
 
@@ -708,7 +726,13 @@ fn table_final_close_and_reset_invalidate_both_token_kinds() {
 fn table_final_guest_fault_keeps_original_error_without_scalar_count() {
     let mut vm = open_chunk("guest-table.lua", "local t = {}\nreturn t + 1\n");
     let before = vm.execution_scope().resources().len();
-    let error = LuaCollection::run_vm(&mut vm, None).expect_err("table arithmetic");
+    // Completion protocol: a guest fault halts the VM on an Err completion and
+    // product projection raises the original guest message. No scalar count is
+    // synthesized for the fault.
+    let status = LuaCollection::run_vm(&mut vm, None).expect("table arithmetic run");
+    assert_eq!(status, VmStatus::Halted, "the fault travels in the completion transport");
+    let error = LuaCollection::product_values(&mut vm)
+        .expect_err("a fault completion must not project a scalar value");
     let text = error.to_string();
     assert_eq!(LuaCollection::fault_class(&error), "guest", "{text}");
     assert!(

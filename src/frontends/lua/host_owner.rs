@@ -31,6 +31,8 @@ pub(crate) mod table_length;
 pub(crate) mod table_runtime;
 #[path = "host_owner/call_runtime.rs"]
 pub(crate) mod call_runtime;
+#[path = "host_owner/stdlib_runtime.rs"]
+pub(crate) mod stdlib_runtime;
 #[cfg(test)]
 #[path = "host_owner/call_final_acceptance.rs"]
 mod call_final_acceptance;
