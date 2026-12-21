@@ -85,6 +85,77 @@ fn canonical(g: &ScopeGraph, mut scope: ScopeId, name: &str) -> Option<u8> {
         scope = parent;
     }
 }
+/// Program-order position of a call site.
+///
+/// `path` is the chain of source offsets that reaches the site: the first
+/// element names the call site in the script body, the second the call site in
+/// the body that call entered, and so on. Lexicographic comparison of chains is
+/// program order, because both sides of a comparison name the same body at
+/// every level their prefixes share: a longer chain extends the call that
+/// contains it, and the first differing element names an earlier or later site
+/// within one body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CallOrder {
+    path: Vec<u32>,
+    /// The site can execute more than once: it sits in a loop body, or the call
+    /// chain reaching it does. Earlier sites in the same body can then run
+    /// again after it, on the loop back edge.
+    repeat: bool,
+}
+
+impl CallOrder {
+    /// Position of a site inside the body currently being scanned.
+    fn at(&self, span: Span, in_loop: bool) -> CallOrder {
+        let mut path = self.path.clone();
+        path.push(span.lo.0);
+        CallOrder {
+            path,
+            repeat: self.repeat || in_loop,
+        }
+    }
+
+    /// Position of a function that the script never calls: it may run only
+    /// after the whole script body, so no earlier site can observe effects it
+    /// creates.
+    fn script_exit() -> CallOrder {
+        CallOrder {
+            path: vec![u32::MAX],
+            repeat: false,
+        }
+    }
+
+    /// Whether an effect created at `earlier` can be live at `self`.
+    fn may_execute_after(&self, earlier: &CallOrder) -> bool {
+        if self.path == earlier.path {
+            return true;
+        }
+        if earlier.path.is_empty() {
+            return true;
+        }
+        if self.path.starts_with(&earlier.path) {
+            return true;
+        }
+        if earlier.path.starts_with(&self.path) {
+            // The creating call runs inside this call, so the remainder of this
+            // body and the outer aliases it derives there follow the effect.
+            // Re-deriving those rescans sites that precede the nested call too;
+            // that is the conservative half of this otherwise-ordered rule.
+            return true;
+        }
+        self.path > earlier.path || self.repeat
+    }
+
+    /// Fold another observation of the same call context into this position.
+    /// The later path and either repetition observation are the conservative
+    /// choices: they can only widen the set of effects propagated here.
+    fn merge(&mut self, other: &CallOrder) {
+        if other.path > self.path {
+            self.path.clone_from(&other.path);
+        }
+        self.repeat |= other.repeat;
+    }
+}
+
 struct Scan<'a> {
     g: &'a ScopeGraph,
     plan: Plan,
@@ -99,9 +170,18 @@ struct Scan<'a> {
     reassigned_fn_bindings: HashSet<BindingId>,
     any_script_fn_reassigned: bool,
     called_functions: HashSet<usize>,
-    queued_calls: HashSet<(usize, Vec<BindingId>)>,
+    /// Queued call contexts keyed by their distinct live alias set, with the
+    /// latest program-order site observed for the context. Comparing sites
+    /// before propagating keeps effects created later out of earlier calls.
+    queued_calls: HashMap<(usize, Vec<BindingId>), CallOrder>,
     call_worklist: VecDeque<(usize, Vec<BindingId>)>,
-    fn_created_outer_aliases: HashSet<BindingId>,
+    /// Outer aliases created by a function body, with the program-order site of
+    /// the call that created them.
+    fn_created_outer_aliases: HashMap<BindingId, CallOrder>,
+    /// Program-order position of the call chain currently being scanned.
+    order: CallOrder,
+    /// Syntactic loop nesting of the body currently being scanned.
+    loop_depth: u32,
     source_property_writes: HashSet<BindingId>,
 }
 impl<'a> Scan<'a> {
@@ -499,8 +579,8 @@ impl<'a> Scan<'a> {
 
     fn alias_snapshot(&self) -> Vec<BindingId> {
         let mut ids: Vec<BindingId> = self.global_this_aliases.iter().copied().collect();
-        for &id in &self.fn_created_outer_aliases {
-            if !self.global_this_aliases.contains(&id) {
+        for (&id, created) in &self.fn_created_outer_aliases {
+            if !self.global_this_aliases.contains(&id) && self.order.may_execute_after(created) {
                 ids.push(id);
             }
         }
@@ -508,15 +588,30 @@ impl<'a> Scan<'a> {
         ids
     }
 
-    fn enqueue_fn(&mut self, fn_idx: usize, aliases: Vec<BindingId>) {
+    fn enqueue_fn(&mut self, fn_idx: usize, aliases: Vec<BindingId>, order: CallOrder) {
         self.called_functions.insert(fn_idx);
-        if self.queued_calls.insert((fn_idx, aliases.clone())) {
-            self.call_worklist.push_back((fn_idx, aliases));
+        let key = (fn_idx, aliases);
+        match self.queued_calls.get_mut(&key) {
+            Some(queued) => {
+                let repeated = queued.repeat;
+                queued.merge(&order);
+                if queued.repeat && !repeated {
+                    // The same live set is now known to run in a repeating
+                    // context. Rescan once so body sites inherit that, which
+                    // lets later-created effects reach them on the back edge.
+                    self.call_worklist.push_back(key);
+                }
+            }
+            None => {
+                self.queued_calls.insert(key.clone(), order);
+                self.call_worklist.push_back(key);
+            }
         }
     }
 
-    fn record_call(&mut self, callee: Option<&a::Expr>, s: ScopeId) {
+    fn record_call(&mut self, callee: Option<&a::Expr>, s: ScopeId, span: Span) {
         let aliases = self.alias_snapshot();
+        let order = self.order.at(span, self.loop_depth > 0);
         if let Some(mut expr) = callee {
             while let a::Expr::Paren(p) = expr {
                 expr = &p.expr;
@@ -527,7 +622,7 @@ impl<'a> Scan<'a> {
                         .fn_indices
                         .get(&(&*f.function as *const a::Function as usize))
                     {
-                        self.enqueue_fn(idx, aliases);
+                        self.enqueue_fn(idx, aliases, order);
                         return;
                     }
                 }
@@ -537,7 +632,7 @@ impl<'a> Scan<'a> {
                         && let Some(targets) = self.fn_decls.get(&id).cloned()
                     {
                         for idx in targets {
-                            self.enqueue_fn(idx, aliases.clone());
+                            self.enqueue_fn(idx, aliases.clone(), order.clone());
                         }
                         return;
                     }
@@ -546,48 +641,88 @@ impl<'a> Scan<'a> {
             }
         }
         for idx in 0..self.deferred_functions.len() {
-            self.enqueue_fn(idx, aliases.clone());
+            self.enqueue_fn(idx, aliases.clone(), order.clone());
         }
     }
 
     fn scan_deferred_functions(&mut self) {
+        // Top-level statement scanning has finished; this is the alias set the
+        // script body exits with.
         let script_exit_aliases = self.alias_snapshot();
-        for idx in 0..self.deferred_functions.len() {
-            if !self.called_functions.contains(&idx)
-                && self.queued_calls.insert((idx, script_exit_aliases.clone()))
-            {
-                self.call_worklist
-                    .push_back((idx, script_exit_aliases.clone()));
+        self.run_call_worklist();
+        // A function the script never calls can still be entered from outside.
+        // Scan it at the script-exit position: effects created earlier reach it
+        // there, and effects it creates never reach a real call site that
+        // precedes them.
+        let pending: Vec<usize> = (0..self.deferred_functions.len())
+            .filter(|idx| !self.called_functions.contains(idx))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let mut aliases = script_exit_aliases;
+        for &id in self.fn_created_outer_aliases.keys() {
+            if !aliases.contains(&id) {
+                aliases.push(id);
             }
         }
+        aliases.sort_unstable_by_key(|id| id.0);
+        let order = CallOrder::script_exit();
+        for idx in pending {
+            self.enqueue_fn(idx, aliases.clone(), order.clone());
+        }
+        self.run_call_worklist();
+    }
+
+    fn run_call_worklist(&mut self) {
         while let Some((idx, aliases)) = self.call_worklist.pop_front() {
+            let order = self
+                .queued_calls
+                .get(&(idx, aliases.clone()))
+                .cloned()
+                .unwrap_or_default();
             let f = self.deferred_functions[idx];
             if let Some(&s) = self.g.function_scopes.get(&(f.span.lo.0, f.span.hi.0))
                 && let Some(b) = &f.body
             {
+                self.order = order.clone();
+                self.loop_depth = 0;
                 self.global_this_aliases = aliases.iter().copied().collect();
                 self.list(&b.stmts, s, false);
                 let mut added_outer = false;
                 for &id in &self.global_this_aliases {
                     if !aliases.contains(&id)
                         && self.is_ancestor_scope(self.g.binding(id).scope, s)
-                        && self.fn_created_outer_aliases.insert(id)
+                        && self
+                            .fn_created_outer_aliases
+                            .insert(id, order.clone())
+                            .is_none()
                     {
                         added_outer = true;
                     }
                 }
                 if added_outer {
-                    let existing: Vec<(usize, Vec<BindingId>)> =
-                        self.queued_calls.iter().cloned().collect();
-                    for (prev_idx, mut prev_aliases) in existing {
-                        for &id in &self.fn_created_outer_aliases {
-                            if !prev_aliases.contains(&id) {
-                                prev_aliases.push(id);
+                    let created: Vec<(BindingId, CallOrder)> = self
+                        .fn_created_outer_aliases
+                        .iter()
+                        .map(|(id, at)| (*id, at.clone()))
+                        .collect();
+                    let existing: Vec<((usize, Vec<BindingId>), CallOrder)> = self
+                        .queued_calls
+                        .iter()
+                        .map(|(key, at)| (key.clone(), at.clone()))
+                        .collect();
+                    for ((prev_idx, mut prev_aliases), prev_order) in existing {
+                        let mut grew = false;
+                        for (id, at) in &created {
+                            if !prev_aliases.contains(id) && prev_order.may_execute_after(at) {
+                                prev_aliases.push(*id);
+                                grew = true;
                             }
                         }
-                        prev_aliases.sort_unstable_by_key(|id| id.0);
-                        if self.queued_calls.insert((prev_idx, prev_aliases.clone())) {
-                            self.call_worklist.push_back((prev_idx, prev_aliases));
+                        if grew {
+                            prev_aliases.sort_unstable_by_key(|id| id.0);
+                            self.enqueue_fn(prev_idx, prev_aliases, prev_order);
                         }
                     }
                 }
@@ -645,6 +780,7 @@ impl<'a> Scan<'a> {
             }
             a::Stmt::While(l) => {
                 let aliases_before = self.global_this_aliases.clone();
+                self.loop_depth += 1;
                 loop {
                     let iter_start = self.global_this_aliases.clone();
                     self.expr(&l.test, s, false);
@@ -657,9 +793,11 @@ impl<'a> Scan<'a> {
                     }
                     self.global_this_aliases = next;
                 }
+                self.loop_depth -= 1;
                 self.global_this_aliases.extend(aliases_before);
             }
             a::Stmt::DoWhile(l) => {
+                self.loop_depth += 1;
                 loop {
                     let iter_start = self.global_this_aliases.clone();
                     self.stmt(&l.body, s, false);
@@ -672,8 +810,10 @@ impl<'a> Scan<'a> {
                     }
                     self.global_this_aliases = next;
                 }
+                self.loop_depth -= 1;
             }
             a::Stmt::For(l) => {
+                self.loop_depth += 1;
                 if let Some(i) = &l.init {
                     match i {
                         a::VarDeclOrExpr::VarDecl(d) => self.var(d, s, false),
@@ -698,11 +838,13 @@ impl<'a> Scan<'a> {
                     }
                     self.global_this_aliases = next;
                 }
+                self.loop_depth -= 1;
                 self.global_this_aliases.extend(aliases_before);
             }
             a::Stmt::ForOf(l) => {
                 self.expr(&l.right, s, false);
                 let aliases_before = self.global_this_aliases.clone();
+                self.loop_depth += 1;
                 loop {
                     let iter_start = self.global_this_aliases.clone();
                     match &l.left {
@@ -743,6 +885,7 @@ impl<'a> Scan<'a> {
                     }
                     self.global_this_aliases = next;
                 }
+                self.loop_depth -= 1;
                 self.global_this_aliases.extend(aliases_before);
             }
             a::Stmt::Labeled(l) => self.stmt(&l.body, s, false),
@@ -843,7 +986,7 @@ impl<'a> Scan<'a> {
                 for arg in &c.args {
                     self.expr(&arg.expr, s, proof);
                 }
-                self.record_call(callee_expr, s);
+                self.record_call(callee_expr, s, c.span);
             }
             a::Expr::New(n) => {
                 self.expr(&n.callee, s, proof);
@@ -852,7 +995,7 @@ impl<'a> Scan<'a> {
                         self.expr(&arg.expr, s, proof);
                     }
                 }
-                self.record_call(Some(n.callee.as_ref()), s);
+                self.record_call(Some(n.callee.as_ref()), s, n.span);
             }
             a::Expr::Unary(u) => {
                 if u.op == a::UnaryOp::Delete {
@@ -953,9 +1096,11 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
         reassigned_fn_bindings: HashSet::new(),
         any_script_fn_reassigned: false,
         called_functions: HashSet::new(),
-        queued_calls: HashSet::new(),
+        queued_calls: HashMap::new(),
         call_worklist: VecDeque::new(),
-        fn_created_outer_aliases: HashSet::new(),
+        fn_created_outer_aliases: HashMap::new(),
+        order: CallOrder::default(),
+        loop_depth: 0,
         source_property_writes: HashSet::new(),
     };
     scan.collect_stmts(&script.body, g.script);
@@ -1276,6 +1421,93 @@ drop();";
                 0,
                 0,
                 false,
+            ),
+        ] {
+            let (script, base) = crate::javascript::parser::parse_script(source, 0).unwrap();
+            let mut graph = crate::javascript::scope::build(&script, source, 0, base).unwrap();
+            let plan = prepare(&mut graph, &script);
+            assert_eq!(
+                (plan.mutated, plan.initial & plan.mutated, plan.shared),
+                (mutated, initial, shared),
+                "{source}"
+            );
+        }
+    }
+
+    /// A call that creates an outer globalThis alias may only affect program
+    /// positions after it. The first `drop()` runs with `g = {}`, so the later
+    /// `setG()` must not be rescanned into it.
+    #[test]
+    fn ordered_alias_effects_never_reach_earlier_calls() {
+        let repro = "\
+function drop(){ delete g.parseInt; }
+function setG(){ g = globalThis; }
+var g = {};
+drop();
+setG();
+g = {};";
+        let (script, base) = crate::javascript::parser::parse_script(repro, 0).unwrap();
+        let mut graph = crate::javascript::scope::build(&script, repro, 0, base).unwrap();
+        let plan = prepare(&mut graph, &script);
+        assert_eq!(
+            (plan.mutated, plan.initial & plan.mutated, plan.shared),
+            (0, 0, false),
+            "alias created after drop() must not mark mutation at the earlier call"
+        );
+        assert_eq!(
+            plan.initial & (0b1111 << 2),
+            0,
+            "earlier drop() must not gain a numeric initial bit"
+        );
+        assert!(
+            plan.global_this_aliases.is_empty(),
+            "dead alias at the earlier drop() must not stay in plan.global_this_aliases"
+        );
+
+        let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
+        let context = vm::SourceFrontendContext {
+            source_id: 0,
+            original_path: None,
+            phase: vm::compiler::ParsePhase::Standalone,
+            host_api_catalog: Some(&catalog),
+            imports: &[],
+        };
+        let ir = vm::SourcePlugin::parse_source(&crate::JAVASCRIPT_ES5_PLUGIN, repro, &context)
+            .expect("repro compiles");
+        assert!(
+            !ir.functions.iter().any(|f| matches!(
+                f.name.as_str(),
+                "__compat_es5_global_env_get"
+                    | "__compat_es5_global_env_set"
+                    | "__compat_es5_numeric_call"
+            )),
+            "earlier drop() must not add shared global env or numeric intrinsic demand"
+        );
+
+        for (source, mutated, initial, shared) in [
+            (
+                "function setG(){ g = globalThis; } function drop(){ delete g.parseInt; } var g = {}; setG(); drop();",
+                1u16 << 2,
+                1u16 << 2,
+                true,
+            ),
+            (
+                "function drop(){ delete g.parseInt; } function wrap(){ drop(); } function setG(){ g = globalThis; } var g = {}; wrap(); setG();",
+                0,
+                0,
+                false,
+            ),
+            (
+                "function setG(){ g = globalThis; } function drop(){ delete g.parseInt; } var g = {}; while (false) { drop(); setG(); }",
+                1 << 2,
+                1 << 2,
+                true,
+            ),
+            (
+                "function setG(){ g = globalThis; } function setup(){ setG(); h = g; } function drop(){ delete h.parseInt; } var g = {}; var h; setup(); drop();",
+                1 << 2,
+                1 << 2,
+                true,
             ),
         ] {
             let (script, base) = crate::javascript::parser::parse_script(source, 0).unwrap();
