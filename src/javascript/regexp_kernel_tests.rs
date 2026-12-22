@@ -481,15 +481,18 @@ fn p9_resource_quota_is_distinct_from_no_match() {
     });
 }
 #[test]
-fn p9_capture_256_boundary_executes() {
+fn p9_capture_254_boundary_executes() {
     worker(|| {
         let (p, c) = compile(&"(a)".repeat(CAPTURE_LIMIT), "");
         let r = run(&p, &c, &vec![97; CAPTURE_LIMIT]);
         assert_eq!(integer(&r, "status"), 1);
         let caps = pairs(&r);
-        assert_eq!(caps.len(), 514);
-        assert_eq!(&caps[..2], &[0, 256]);
-        assert_eq!(&caps[512..], &[255, 256]);
+        assert_eq!(caps.len(), 2 * (CAPTURE_LIMIT + 1));
+        assert_eq!(&caps[..2], &[0, CAPTURE_LIMIT as i64]);
+        assert_eq!(
+            &caps[2 * CAPTURE_LIMIT..],
+            &[CAPTURE_LIMIT as i64 - 1, CAPTURE_LIMIT as i64]
+        );
     });
 }
 #[test]
@@ -589,8 +592,15 @@ fn p9_scratch_output_stays_inside_selected_limit() {
         let (cap0, state0, reserve0) = kernel_shape("a");
         assert_eq!((cap0, state0, reserve0), (2, 2, 4));
         let wide = "()".repeat(CAPTURE_LIMIT);
-        let (cap256, state256, reserve256) = kernel_shape(&wide);
-        assert_eq!((cap256, state256, reserve256), (514, 514, 1028));
+        let (cap254, state254, reserve254) = kernel_shape(&wide);
+        assert_eq!(
+            (cap254, state254, reserve254),
+            (
+                2 * (CAPTURE_LIMIT as i64 + 1),
+                2 * (CAPTURE_LIMIT as i64 + 1),
+                4 * (CAPTURE_LIMIT as i64 + 1)
+            )
+        );
         let mut unreserved = Vec::new();
         for (label, pattern, scratch) in [
             ("zero-scratch0", "a", 0i64),
@@ -599,8 +609,8 @@ fn p9_scratch_output_stays_inside_selected_limit() {
             ("zero-below-reserve", "a", reserve0 - 1),
             ("wide-scratch0", wide.as_str(), 0),
             ("wide-scratch1", wide.as_str(), 1),
-            ("wide-caplen-minus-1", wide.as_str(), cap256 - 1),
-            ("wide-below-reserve", wide.as_str(), reserve256 - 1),
+            ("wide-caplen-minus-1", wide.as_str(), cap254 - 1),
+            ("wide-below-reserve", wide.as_str(), reserve254 - 1),
         ] {
             let result = scratch_case(pattern, &[], 0, TRANSITION_LIMIT, scratch);
             let caps = pairs(&result);
@@ -660,7 +670,7 @@ fn p9_scratch_output_stays_inside_selected_limit() {
             assert_eq!(integer(&missed, "status"), 0, "scratch={scratch}");
             assert_eq!(pairs(&missed), vec![-1, -1], "scratch={scratch}");
         }
-        for scratch in [reserve256, reserve256 + 1] {
+        for scratch in [reserve254, reserve254 + 1] {
             let matched = scratch_case(&wide, &[], 0, TRANSITION_LIMIT, scratch);
             let caps = pairs(&matched);
             assert_eq!(
@@ -668,7 +678,7 @@ fn p9_scratch_output_stays_inside_selected_limit() {
                 1,
                 "scratch={scratch} caps={caps:?}"
             );
-            assert_eq!(caps.len(), cap256 as usize, "scratch={scratch}");
+            assert_eq!(caps.len(), cap254 as usize, "scratch={scratch}");
             assert!(caps.iter().all(|&cell| cell == 0), "scratch={scratch}");
         }
         let (mid_caplen, _, mid_reserve) = kernel_shape("(a|aa)*b");

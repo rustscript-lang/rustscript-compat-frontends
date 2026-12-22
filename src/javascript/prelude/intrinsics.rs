@@ -1433,8 +1433,89 @@ pub(crate) fn global_this_root(lower: &Lowerer<'_>) -> i64 {
     performance_root(lower) + i64::from(lower.performance_used.get())
 }
 
+/// The split capacity-refusal path uses one pre-built InternalError template
+/// so refusal never allocates under tight memory. When the source does not
+/// name `InternalError`, the fallback also reserves a private
+/// InternalError-shaped prototype and constructor (reachable from the error's
+/// prototype chain) so the caught value has the mqjs observable shape:
+/// inherited `name`, no own `name`/`message`, and a constructor whose
+/// prototype is the error's prototype.
+fn split_fallback_private_proto_live(lower: &Lowerer<'_>) -> bool {
+    lower.string_split_used.get() && !OptionalError::Internal.is_selected(lower)
+}
+
+pub(crate) fn split_fallback_proto_root(lower: &Lowerer<'_>) -> i64 {
+    if split_fallback_private_proto_live(lower) {
+        global_this_root(lower) + i64::from(lower.global_this_used.get())
+    } else {
+        -1
+    }
+}
+
+pub(crate) fn split_fallback_constructor_root(lower: &Lowerer<'_>) -> i64 {
+    if split_fallback_private_proto_live(lower) {
+        split_fallback_proto_root(lower) + 1
+    } else {
+        -1
+    }
+}
+
+pub(crate) fn split_fallback_template_root(lower: &Lowerer<'_>) -> i64 {
+    if !lower.string_split_used.get() {
+        return -1;
+    }
+    global_this_root(lower)
+        + i64::from(lower.global_this_used.get())
+        + if split_fallback_private_proto_live(lower) {
+            2
+        } else {
+            0
+        }
+}
+
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
-    global_this_root(lower) + i64::from(lower.global_this_used.get())
+    let base = global_this_root(lower) + i64::from(lower.global_this_used.get());
+    if !lower.string_split_used.get() {
+        base
+    } else {
+        base + 1 + if split_fallback_private_proto_live(lower) {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+/// Cells reserved at bootstrap for the split refusal template and, when
+/// `InternalError` is not selected, its private prototype and constructor.
+pub(crate) fn split_fallback_request_cells(lower: &Lowerer<'_>) -> u64 {
+    if !lower.string_split_used.get() {
+        return 0;
+    }
+    let names = lower.function_name_used.get() || lower.function_to_string_used.get();
+    let message = 6 + "out of memory".encode_utf16().count() as u64;
+    let template = layout::RAW_HEADER_CELLS as u64 + layout::ERROR_HEADER_CELLS as u64 + message;
+    if !split_fallback_private_proto_live(lower) {
+        return template;
+    }
+    let name_string = 6 + "InternalError".encode_utf16().count() as u64;
+    let proto =
+        layout::RAW_HEADER_CELLS as u64 + layout::OBJECT_HEADER_CELLS as u64 + 2 * layout::ROW_CELLS as u64;
+    let constructor = layout::RAW_HEADER_CELLS as u64
+        + layout::FUNCTION_CELLS as u64
+        + (2 + u64::from(names)) * layout::ROW_CELLS as u64;
+    template + name_string + proto + constructor
+}
+
+pub(crate) fn split_fallback_request_nodes(lower: &Lowerer<'_>) -> u64 {
+    if !lower.string_split_used.get() {
+        return 0;
+    }
+    2 + if split_fallback_private_proto_live(lower) {
+        3
+    } else {
+        0
+    }
 }
 
 fn global_this_property_capacity(lower: &Lowerer<'_>) -> i64 {
@@ -1639,6 +1720,7 @@ pub(crate) fn bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
     ) + gc_bootstrap_request_cells(lower)
         + print_bootstrap_request_cells(lower)
         + console_bootstrap_request_cells(lower)
+        + split_fallback_request_cells(lower)
 }
 
 pub(crate) fn bootstrap_request_cells_with_function_api(
@@ -2368,8 +2450,22 @@ pub(crate) fn append(
         // shell is brand 0 and only runtime-allocated Error instances carry
         // the legacy|instance brand.
         let header = decode_header(&mut e, base, &mut ordinary)?;
-        ordinary.push(assert_stmt(
-            and(not(var(header.error)), not(var(header.error_instance))),
+        // The pre-built split refusal template is the one permanent-root
+        // Object carrying the Error-instance brand; every other realm root is
+        // a plain prototype shell or constructor. Reading the template is
+        // allocation-free and must not fail the plain-root brand gate.
+        let template_root = if e.lower.string_split_used.get() {
+            eq(var(entry), int(split_fallback_template_root(e.lower)))
+        } else {
+            E::Bool(false)
+        };
+        ordinary.push(branch(
+            template_root,
+            Vec::new(),
+            vec![assert_stmt(
+                and(not(var(header.error)), not(var(header.error_instance))),
+                line,
+            )],
             line,
         ));
         body.push(branch(
@@ -5513,6 +5609,144 @@ pub(crate) fn append(
                 (true, false, true),
                 &mut body,
             )?;
+        }
+        if e.lower.string_split_used.get() {
+            // Reserve the split capacity-refusal error path up front. The
+            // refusal branch returns this rooted template without any further
+            // allocation, so a tight heap can never turn the managed
+            // InternalError into a host assertion. When `InternalError` is
+            // not selected by the source, build the private prototype and
+            // constructor pair too so the caught error still exposes the mqjs
+            // shape: inherited `name`, no own `name`/`message`, and a
+            // constructor whose `.prototype` is the error's prototype.
+            let private_proto = !OptionalError::Internal.is_selected(e.lower);
+            let proto = e.boxed()?;
+            let constructor_fn = e.boxed()?;
+            let template = e.boxed()?;
+            let name_text = if private_proto {
+                Some(string(&mut e, "InternalError", stage, 0, &mut body)?)
+            } else {
+                None
+            };
+            if private_proto {
+                let proto_root = split_fallback_proto_root(e.lower);
+                let constructor_root = split_fallback_constructor_root(e.lower);
+                body.push(assign(
+                    proto,
+                    call(
+                        allocate,
+                        vec![
+                            var(carrier),
+                            int(layout::KIND_OBJECT),
+                            var(objects[2]),
+                            int(2),
+                            int(0),
+                            int(0),
+                            int(0),
+                            var(permanent),
+                            int(proto_root),
+                            E::Float(0.0),
+                        ],
+                    ),
+                    line,
+                ));
+                let names = e.lower.function_name_used.get()
+                    || e.lower.function_to_string_used.get();
+                let constructor_rows = 2 + i64::from(names);
+                body.push(assign(
+                    constructor_fn,
+                    call(
+                        allocate,
+                        vec![
+                            var(carrier),
+                            int(layout::KIND_FUNCTION),
+                            var(objects[1]),
+                            int(constructor_rows),
+                            int(INTERNAL_ERROR_CODE),
+                            int(1),
+                            int(0),
+                            var(permanent),
+                            int(constructor_root),
+                            E::Float(0.0),
+                        ],
+                    ),
+                    line,
+                ));
+                let name_text = name_text.expect("private prototype name");
+                trusted_data(
+                    &mut e,
+                    var(proto),
+                    0,
+                    var(name),
+                    var(name_text),
+                    (true, true, true),
+                    &mut body,
+                )?;
+                trusted_data(
+                    &mut e,
+                    var(proto),
+                    1,
+                    var(constructor),
+                    var(constructor_fn),
+                    (true, true, true),
+                    &mut body,
+                )?;
+                trusted_data(
+                    &mut e,
+                    var(constructor_fn),
+                    0,
+                    var(length_key),
+                    value::number(E::Float(1.0)),
+                    (false, false, false),
+                    &mut body,
+                )?;
+                trusted_data(
+                    &mut e,
+                    var(constructor_fn),
+                    1,
+                    var(prototype),
+                    var(proto),
+                    (false, false, false),
+                    &mut body,
+                )?;
+                if names {
+                    trusted_data(
+                        &mut e,
+                        var(constructor_fn),
+                        2,
+                        var(name),
+                        var(name_text),
+                        (false, false, false),
+                        &mut body,
+                    )?;
+                }
+            } else {
+                let ctor_root = OptionalError::Internal.constructor_root(e.lower);
+                let real_proto = checked_error_prototype(&mut e, root, ctor_root, &mut body)?;
+                body.push(assign(proto, var(real_proto), line));
+            }
+            let message = string(&mut e, "out of memory", stage, 0, &mut body)?;
+            let template_root = split_fallback_template_root(e.lower);
+            body.push(assign(
+                template,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_OBJECT),
+                        var(proto),
+                        int(0),
+                        int(0),
+                        int(0),
+                        int(layout::OBJECT_ERROR_INSTANCE_BRAND),
+                        var(permanent),
+                        int(template_root),
+                        E::Float(0.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_error_message(&mut e, template, message, &mut body)?;
         }
         body.push(e.effect(h.root_leave, vec![var(carrier), var(stage)])?);
         let body = e.finish(body);

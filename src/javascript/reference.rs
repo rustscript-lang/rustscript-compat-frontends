@@ -5557,6 +5557,17 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 lower.needs_ordinary_realm.set(true);
             }
             if let ast::MemberProp::Ident(prop) = &member.prop
+                && prop.sym.as_str() == super::prelude::intrinsics::STRING_SPLIT_NAME
+            {
+                lower.string_split_used.set(true);
+            }
+            if let ast::MemberProp::Computed(computed) = &member.prop
+                && let ast::Expr::Lit(ast::Lit::Str(literal)) = unwrap_parens(&computed.expr)
+                && literal.value == super::prelude::intrinsics::STRING_SPLIT_NAME
+            {
+                lower.string_split_used.set(true);
+            }
+            if let ast::MemberProp::Ident(prop) = &member.prop
                 && prop.sym.as_str() == super::prelude::intrinsics::STRING_REPEAT_NAME
             {
                 // Negative repeat throws guest RangeError. Naming the identifier
@@ -5695,6 +5706,9 @@ fn note_target_member_for_builtins(lower: &Lowerer<'_>, member: &ast::MemberExpr
         lower.string_match_used.set(true);
         lower.needs_ordinary_realm.set(true);
     }
+    if names(super::prelude::intrinsics::STRING_SPLIT_NAME) {
+        lower.string_split_used.set(true);
+    }
     if names(super::prelude::intrinsics::FUNCTION_PROTOTYPE_NAME)
         || names(super::prelude::intrinsics::CONSTRUCTOR_NAME)
     {
@@ -5799,6 +5813,17 @@ fn note_function_expr(
             {
                 lower.string_match_used.set(true);
                 lower.needs_ordinary_realm.set(true);
+            }
+            if let ast::MemberProp::Ident(prop) = &member.prop
+                && prop.sym.as_str() == super::prelude::intrinsics::STRING_SPLIT_NAME
+            {
+                lower.string_split_used.set(true);
+            }
+            if let ast::MemberProp::Computed(computed) = &member.prop
+                && let ast::Expr::Lit(ast::Lit::Str(literal)) = unwrap_parens(&computed.expr)
+                && literal.value == super::prelude::intrinsics::STRING_SPLIT_NAME
+            {
+                lower.string_split_used.set(true);
             }
             note_resolved_from_code_point(lower, member, scope);
             Ok(())

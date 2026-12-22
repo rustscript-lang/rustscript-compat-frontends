@@ -8018,6 +8018,20 @@ fn append_string_char_code_at(
     let split_copy = e.integer()?;
     let split_item = e.integer()?;
     let split_cells = e.integer()?;
+    let split_need = e.integer()?;
+    let split_heap_end = e.integer()?;
+    let split_since = e.integer()?;
+    let split_free_head = e.integer()?;
+    let split_slot_next = e.integer()?;
+    let split_page = e.integer()?;
+    let split_page_ptr = e.integer()?;
+    let split_page_missing = e.integer()?;
+    let split_slot_ok = e.integer()?;
+    let split_free_addr = e.integer()?;
+    let split_free_size = e.integer()?;
+    let split_free_fit = e.integer()?;
+    let split_capacity_ok = e.integer()?;
+    let split_collect_sink = e.integer()?;
     let split_base = e.integer()?;
     let split_proto = e.boxed()?;
     let split_piece = e.boxed()?;
@@ -8464,27 +8478,210 @@ fn append_string_char_code_at(
     // The result Array is one tagged node: eight header cells plus five cells
     // per element. The single physical backing has 65,536 cells, so a
     // capture-heavy split can legitimately count past the old 65,536 fixed
-    // cap while no legal Array node can ever fit it. Refuse the allocation
-    // before `node_begin` when the current heap high-water plus the node's
-    // extent, raw header and a possible directory page cannot fit the
-    // physical ceiling, and deliver the refusal through the adapter's managed
-    // result path instead of an uncatchable host assertion. MicroQuickJS
-    // raises the same catchable InternalError("out of memory") shape when its
-    // own heap cannot hold the split result.
-    let split_capacity_ok = not(lt(
-        int(layout::PHYSICAL_CEILING),
-        add(
-            add(e.decoded(int(layout::HDR_HEAP_END)), var(split_cells)),
-            int(layout::RAW_HEADER_CELLS + layout::DIR_PAGE_CELLS),
+    // cap while no legal Array node can ever fit it. Preflight the same real
+    // allocator state `node_begin` will use: collection intervals/pressure,
+    // slot availability, whether a fresh slot needs a directory page, and the
+    // reusable raw free-list extents in addition to high-water growth. A
+    // split that fits only by reusing a freed extent therefore succeeds; one
+    // that cannot fit is refused through the reserved managed error template
+    // instead of an uncatchable host assertion. MicroQuickJS raises the same
+    // catchable InternalError("out of memory") shape when its own heap cannot
+    // hold the split result.
+    let mut split_capacity_preflight = Vec::new();
+    let emit_capacity_fit = |e: &Emit<'_, '_>, body: &mut Vec<S>| {
+        body.push(assign(split_slot_ok, int(1), l));
+        body.push(assign(split_page_missing, int(0), l));
+        body.push(assign(
+            split_free_head,
+            e.decoded(int(layout::HDR_FREE_SLOT_HEAD_PLUS_ONE)),
+            l,
+        ));
+        body.push(assign(
+            split_slot_next,
+            e.decoded(int(layout::HDR_NEXT_SLOT)),
+            l,
+        ));
+        body.push(branch(
+            eq(var(split_free_head), int(0)),
+            vec![branch(
+                not(lt(var(split_slot_next), int(layout::MAX_SLOTS))),
+                vec![assign(split_slot_ok, int(0), l)],
+                vec![
+                    assign(
+                        split_page,
+                        E::Div(
+                            Box::new(var(split_slot_next)),
+                            Box::new(int(layout::PAGE_ROWS)),
+                        ),
+                        l,
+                    ),
+                    assign(
+                        split_page_ptr,
+                        e.decoded(add(int(layout::HEADER_CELLS), var(split_page))),
+                        l,
+                    ),
+                    assign(
+                        split_page_missing,
+                        choose(eq(var(split_page_ptr), int(0)), int(1), int(0)),
+                        l,
+                    ),
+                ],
+                l,
+            )],
+            vec![],
+            l,
+        ));
+        body.push(branch(
+            eq(var(split_slot_ok), int(1)),
+            vec![branch(
+                eq(var(split_page_missing), int(1)),
+                vec![assign(
+                    split_capacity_ok,
+                    choose(
+                        not(lt(
+                            int(layout::PHYSICAL_CEILING),
+                            add(
+                                add(var(split_heap_end), int(layout::DIR_PAGE_CELLS)),
+                                var(split_need),
+                            ),
+                        )),
+                        int(1),
+                        int(0),
+                    ),
+                    l,
+                )],
+                vec![
+                    assign(split_free_fit, int(0), l),
+                    assign(
+                        split_free_addr,
+                        e.decoded(int(layout::HDR_RAW_FREE_HEAD)),
+                        l,
+                    ),
+                    S::While {
+                        condition: and(
+                            not(eq(var(split_free_addr), int(0))),
+                            eq(var(split_free_fit), int(0)),
+                        ),
+                        body: vec![
+                            assign(
+                                split_free_size,
+                                e.decoded(var(split_free_addr)),
+                                l,
+                            ),
+                            branch(
+                                not(lt(var(split_free_size), var(split_need))),
+                                vec![assign(split_free_fit, int(1), l)],
+                                vec![assign(
+                                    split_free_addr,
+                                    e.decoded(add(
+                                        var(split_free_addr),
+                                        int(layout::RAW_FREE_NEXT),
+                                    )),
+                                    l,
+                                )],
+                                l,
+                            ),
+                        ],
+                        line: l,
+                    },
+                    assign(
+                        split_capacity_ok,
+                        choose(
+                            or(
+                                eq(var(split_free_fit), int(1)),
+                                not(lt(
+                                    int(layout::PHYSICAL_CEILING),
+                                    add(var(split_heap_end), var(split_need)),
+                                )),
+                            ),
+                            int(1),
+                            int(0),
+                        ),
+                        l,
+                    ),
+                ],
+                l,
+            )],
+            vec![assign(split_capacity_ok, int(0), l)],
+            l,
+        ));
+    };
+    split_capacity_preflight.extend([
+        assign(
+            split_cells,
+            add(int(layout::ARRAY_HEADER_CELLS), mul(int(5), var(split_count))),
+            l,
         ),
+        assign(
+            split_need,
+            add(var(split_cells), int(layout::RAW_HEADER_CELLS)),
+            l,
+        ),
+        assign(
+            split_heap_end,
+            e.decoded(int(layout::HDR_HEAP_END)),
+            l,
+        ),
+        assign(
+            split_since,
+            e.decoded(int(layout::HDR_ALLOCATIONS_SINCE_GC)),
+            l,
+        ),
+    ]);
+    emit_capacity_fit(&e, &mut split_capacity_preflight);
+    let split_capacity_pressure = or(
+        not(lt(var(split_since), int(layout::GC_INTERVAL_ALLOCATIONS))),
+        lt(
+            int(layout::PHYSICAL_CEILING),
+            add(
+                add(var(split_heap_end), var(split_need)),
+                int(layout::DIR_PAGE_CELLS),
+            ),
+        ),
+    );
+    split_capacity_preflight.push(branch(
+        and(eq(var(split_capacity_ok), int(0)), split_capacity_pressure.clone()),
+        vec![
+            assign(
+                split_collect_sink,
+                call(heap.heap_collect, vec![var(c)]),
+                l,
+            ),
+            assign(
+                split_heap_end,
+                e.decoded(int(layout::HDR_HEAP_END)),
+                l,
+            ),
+        ],
+        vec![],
+        l,
+    ));
+    // Re-evaluate after the collection (the slot/free lists may have changed).
+    let mut split_capacity_retry = Vec::new();
+    emit_capacity_fit(&e, &mut split_capacity_retry);
+    split_capacity_preflight.push(branch(
+        and(eq(var(split_capacity_ok), int(0)), split_capacity_pressure),
+        split_capacity_retry,
+        vec![],
+        l,
     ));
     let split_capacity_fail = {
         let mut fail_steps = Vec::new();
         let intrinsics = e.lower.intrinsics.expect("intrinsics");
-        if super::intrinsics::OptionalError::Internal.is_selected(e.lower) {
-            // The source names InternalError, so the realm installed the
-            // public prototype. Build a real InternalError instance so its
-            // prototype identity matches MicroQuickJS.
+        if e.lower.string_split_used.get() {
+            // The bootstrap reserved this rooted InternalError template
+            // before user code could exhaust the heap. Returning it performs
+            // no node allocation, so refusal is always a catchable managed
+            // error rather than a host assertion.
+            let template_root = super::intrinsics::split_fallback_template_root(e.lower);
+            fail_steps.push(assign(
+                err,
+                call(intrinsics.root, vec![var(c), int(template_root)]),
+                l,
+            ));
+        } else if super::intrinsics::OptionalError::Internal.is_selected(e.lower) {
+            // Dynamic split spelling without the static reservation: keep the
+            // realm prototype identity for the selected constructor.
             let constructor =
                 super::intrinsics::OptionalError::Internal.constructor_root(e.lower);
             let message = super::intrinsics::string(
@@ -8504,22 +8701,59 @@ fn append_string_char_code_at(
                 &mut fail_steps,
             )?;
         } else {
-            // No public InternalError binding exists in this realm. Publish
-            // the same Error-branded instance shape on Error.prototype with
-            // own non-enumerable `name` and private message edge, matching
-            // the MicroQuickJS error fields (`name`, `message`, `toString`,
-            // `[object Error]`) without adding a realm constructor.
+            // Dynamic split spelling without the static reservation and no
+            // public InternalError binding: allocate the same private
+            // InternalError-shaped prototype/constructor pair the bootstrap
+            // reserves, so the fallback shape still matches mqjs (inherited
+            // name/message, no own name, constructor identity). Frame entries
+            // 2/3/4/7 are free on the split refusal path; entry 5 publishes
+            // the error itself.
+            let fallback_proto = e.boxed()?;
+            let fallback_ctor = e.boxed()?;
+            let fallback_name = e.boxed()?;
             let key = e.boxed()?;
-            let name = e.boxed()?;
             let message = e.boxed()?;
-            let name_key = super::intrinsics::string(
-                &mut e,
-                "name",
-                frame,
-                3,
-                &mut fail_steps,
-            )?;
-            fail_steps.push(assign(key, var(name_key), l));
+            fail_steps.push(assign(
+                fallback_proto,
+                call(
+                    intrinsics.allocate,
+                    vec![
+                        var(c),
+                        int(layout::KIND_OBJECT),
+                        call(intrinsics.root, vec![var(c), int(2)]),
+                        int(2),
+                        int(0),
+                        int(0),
+                        int(0),
+                        var(frame),
+                        int(2),
+                        E::Float(0.0),
+                    ],
+                ),
+                l,
+            ));
+            let names = e.lower.function_name_used.get()
+                || e.lower.function_to_string_used.get();
+            let constructor_rows = 2 + i64::from(names);
+            fail_steps.push(assign(
+                fallback_ctor,
+                call(
+                    intrinsics.allocate,
+                    vec![
+                        var(c),
+                        int(layout::KIND_FUNCTION),
+                        call(intrinsics.root, vec![var(c), int(1)]),
+                        int(constructor_rows),
+                        int(super::intrinsics::INTERNAL_ERROR_CODE),
+                        int(1),
+                        int(0),
+                        var(frame),
+                        int(3),
+                        E::Float(0.0),
+                    ],
+                ),
+                l,
+            ));
             let name_text = super::intrinsics::string(
                 &mut e,
                 "InternalError",
@@ -8527,7 +8761,74 @@ fn append_string_char_code_at(
                 4,
                 &mut fail_steps,
             )?;
-            fail_steps.push(assign(name, var(name_text), l));
+            fail_steps.push(assign(fallback_name, var(name_text), l));
+            let write_key = |key_text: &str,
+                             key: u16,
+                             fail_steps: &mut Vec<S>,
+                             e: &mut Emit<'_, '_>|
+             -> Result<(), ParseError> {
+                let text = super::intrinsics::string(
+                    e,
+                    key_text,
+                    frame,
+                    7,
+                    fail_steps,
+                )?;
+                fail_steps.push(assign(key, var(text), l));
+                Ok(())
+            };
+            write_key("name", key, &mut fail_steps, &mut e)?;
+            super::intrinsics::trusted_data(
+                &mut e,
+                var(fallback_proto),
+                0,
+                var(key),
+                var(fallback_name),
+                (true, true, true),
+                &mut fail_steps,
+            )?;
+            write_key("constructor", key, &mut fail_steps, &mut e)?;
+            super::intrinsics::trusted_data(
+                &mut e,
+                var(fallback_proto),
+                1,
+                var(key),
+                var(fallback_ctor),
+                (true, true, true),
+                &mut fail_steps,
+            )?;
+            write_key("length", key, &mut fail_steps, &mut e)?;
+            super::intrinsics::trusted_data(
+                &mut e,
+                var(fallback_ctor),
+                0,
+                var(key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut fail_steps,
+            )?;
+            write_key("prototype", key, &mut fail_steps, &mut e)?;
+            super::intrinsics::trusted_data(
+                &mut e,
+                var(fallback_ctor),
+                1,
+                var(key),
+                var(fallback_proto),
+                (false, false, false),
+                &mut fail_steps,
+            )?;
+            if names {
+                write_key("name", key, &mut fail_steps, &mut e)?;
+                super::intrinsics::trusted_data(
+                    &mut e,
+                    var(fallback_ctor),
+                    2,
+                    var(key),
+                    var(fallback_name),
+                    (false, false, false),
+                    &mut fail_steps,
+                )?;
+            }
             fail_steps.push(assign(
                 err,
                 call(
@@ -8535,12 +8836,11 @@ fn append_string_char_code_at(
                     vec![
                         var(c),
                         int(layout::KIND_OBJECT),
-                        call(intrinsics.root, vec![var(c), int(2)]),
-                        int(1),
+                        var(fallback_proto),
                         int(0),
                         int(0),
-                        int(layout::OBJECT_LEGACY_ERROR_FLAG
-                            | layout::OBJECT_ERROR_INSTANCE_FLAG),
+                        int(0),
+                        int(layout::OBJECT_ERROR_INSTANCE_BRAND),
                         var(frame),
                         int(5),
                         E::Float(0.0),
@@ -8548,20 +8848,11 @@ fn append_string_char_code_at(
                 ),
                 l,
             ));
-            super::intrinsics::trusted_data(
-                &mut e,
-                var(err),
-                0,
-                var(key),
-                var(name),
-                (true, false, true),
-                &mut fail_steps,
-            )?;
             let message_text = super::intrinsics::string(
                 &mut e,
                 "out of memory",
                 frame,
-                3,
+                4,
                 &mut fail_steps,
             )?;
             fail_steps.push(assign(message, var(message_text), l));
@@ -8575,10 +8866,13 @@ fn append_string_char_code_at(
         fail_steps.push(assign(out, value::result_err(var(err), sp), l));
         fail_steps
     };
-    split_count_steps.extend([
-        assign(split_cells, add(int(layout::ARRAY_HEADER_CELLS), mul(int(5), var(split_count))), l),
-        branch(split_capacity_ok, split_success, split_capacity_fail, l),
-    ]);
+    split_count_steps.extend(split_capacity_preflight);
+    split_count_steps.push(branch(
+        eq(var(split_capacity_ok), int(1)),
+        split_success,
+        split_capacity_fail,
+        l,
+    ));
     let split_separator_steps = {
         // Brand gate before any separator ToString. The admitted separator
         // must be OBJECT-tagged, carry the private `KIND_REGEXP` (9) header,

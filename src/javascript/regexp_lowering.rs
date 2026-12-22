@@ -4,7 +4,10 @@
 use vm::{FrontendIr, ParseError};
 
 pub(super) const PATTERN_LIMIT: usize = 4096;
-pub(super) const CAPTURE_LIMIT: usize = 256;
+/// Pinned MicroQuickJS `6d4d7eb6` admits at most 254 capture groups; its
+/// `CAPTURE_COUNT_MAX` reserves the whole-match capture and rejects the 255th
+/// group at parse time with `SyntaxError: too many captures`.
+pub(super) const CAPTURE_LIMIT: usize = 254;
 pub(super) const TRANSITION_LIMIT: i64 = 1_000_000;
 pub(super) const SCRATCH_LIMIT: i64 = 65536;
 #[derive(Clone, Debug, PartialEq, Eq)]

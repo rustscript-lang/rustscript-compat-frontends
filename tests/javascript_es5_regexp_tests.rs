@@ -5,19 +5,55 @@
 
 use std::{fmt::Write, path::Path, process::Command};
 
-use pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_source;
+use pd_vm_compat_frontends::{
+    JAVASCRIPT_ES5_PLUGIN, javascript_es5_cli_compile_options,
+    javascript::cli::compile_javascript_es5_source,
+};
 use vm::{SourcePathError, Value, VmStatus};
 
 type Point = (&'static str, bool);
+
+/// The oracle binary must be the pinned bellard/mquickjs build, not merely an
+/// arbitrary executable at an absolute path. The pinned checkout carries its
+/// commit in `.git`; verify `HEAD` before trusting any live comparison.
+const PINNED_MICRO_REVISION: &str = "6d4d7eb6b99011d5aab6e88a9b99e8fd4d86c6e9";
+
+fn assert_pinned_mqjs(path: &Path) {
+    assert!(
+        path.is_absolute(),
+        "REGEXP_MICRO_MQJS must be an absolute path"
+    );
+    let checkout = path
+        .parent()
+        .expect("REGEXP_MICRO_MQJS must live inside the pinned mquickjs checkout");
+    let output = Command::new("git")
+        .args([
+            "-C",
+            checkout.to_str().expect("mqjs path must be UTF-8"),
+            "rev-parse",
+            "HEAD",
+        ])
+        .output()
+        .unwrap_or_else(|error| panic!("git rev-parse for pinned mqjs: {error}"));
+    assert!(
+        output.status.success(),
+        "REGEXP_MICRO_MQJS checkout revision probe failed: status={}, stderr={:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let revision = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        revision.trim(),
+        PINNED_MICRO_REVISION,
+        "REGEXP_MICRO_MQJS must be built from pinned mquickjs revision {PINNED_MICRO_REVISION}"
+    );
+}
 
 fn check_micro(script: &str, points: &[Point]) {
     let Some(mqjs) = std::env::var_os("REGEXP_MICRO_MQJS") else {
         return;
     };
-    assert!(
-        Path::new(&mqjs).is_absolute(),
-        "REGEXP_MICRO_MQJS must be an absolute path"
-    );
+    assert_pinned_mqjs(Path::new(&mqjs));
     // Indirect eval receives the original Script, including its completion
     // expression. Read the earlier globals from the straight-line batches
     // and the actual eval completion for the final observation.
@@ -2305,7 +2341,7 @@ overflowSource;
 /// Capture-heavy `split` through the kernel compiler. Thirty-two nested
 /// groups around `.` over a 64-character subject produce 2,113 elements
 /// (length and spot positions checked against pinned MicroQuickJS `6d4d7eb6`).
-/// The same source then parses the 256-group/256-character split (65,793
+/// The same source then parses the 254-group/258-character split (65,791
 /// elements): the host heap is a single 65,536-cell backing and a tagged
 /// Array element is five cells, so the adapter must refuse that result
 /// through its managed failure path instead of aborting on an internal
@@ -2315,7 +2351,9 @@ overflowSource;
 /// checks that MicroQuickJS returns the full 65,791-element Array for the
 /// 254-group/258-character capture-heavy split and stops at the same limit
 /// boundary. A small `limit` still truncates before the capacity check on the
-/// 256-group literal.
+/// 254-group literal. Pinned MicroQuickJS admits at most 254 capture groups,
+/// so a 255-group literal must be refused at admission (its parse-time
+/// SyntaxError is "too many captures").
 #[test]
 fn regexp_cew38_split_capture_heavy_capacity_oracle() {
     const FIT_GROUPS: usize = 32;
@@ -2325,7 +2363,7 @@ fn regexp_cew38_split_capture_heavy_capacity_oracle() {
     let last_char = subject.chars().last().expect("nonempty subject");
     let fit_pattern = format!("{}{}", "(".repeat(FIT_GROUPS), format!(".{}", ")".repeat(FIT_GROUPS)));
     let pattern254 = format!("{}{}", "(".repeat(254), format!(".{}", ")".repeat(254)));
-    let pattern256 = format!("{}{}", "(".repeat(256), format!(".{}", ")".repeat(256)));
+    let pattern255 = format!("{}{}", "(".repeat(255), format!(".{}", ")".repeat(255)));
     let fit_len = SUBJECT_UNITS * (FIT_GROUPS + 1) + 1;
     let second_at = FIT_GROUPS + 1;
     let last_at = (SUBJECT_UNITS - 1) * (FIT_GROUPS + 1);
@@ -2361,39 +2399,50 @@ var splitFitLast = splitFitParts[{last_at}] === "" && splitFitParts[{last_at_plu
     write!(
         script,
         r#"
-var splitSubject256 = "a".repeat(256);
-var splitCap256Refused = false;
+var splitSubject = "a".repeat(258);
+var splitCapRefused = false;
 try {{
-    var splitOversize256 = splitSubject256.split(/{pattern256}/);
-    splitCap256Refused = false;
-}} catch (splitError256) {{
-    splitCap256Refused = splitError256.name === "InternalError"
-        && splitError256.message === "out of memory"
-        && typeof splitError256 === "object"
-        && Object.prototype.toString.call(splitError256) === "[object Error]"
-        && splitError256.toString() === "InternalError: out of memory";
+    var splitOversize = splitSubject.split(/{pattern254}/);
+    splitCapRefused = false;
+}} catch (splitError) {{
+    splitCapRefused = splitError.name === "InternalError"
+        && splitError.message === "out of memory"
+        && typeof splitError === "object"
+        && Object.prototype.toString.call(splitError) === "[object Error]"
+        && splitError.toString() === "InternalError: out of memory";
 }}
-var splitCap256Limit = false;
+var splitCapLimit = false;
 try {{
-    var splitLimited256 = splitSubject256.split(/{pattern256}/, 100);
-    splitCap256Limit = splitLimited256.length === 100
-        && splitLimited256[0] === ""
-        && splitLimited256[1] === "a"
-        && splitLimited256[99] === "a";
-}} catch (splitLimitError256) {{
-    splitCap256Limit = false;
+    var splitLimited = splitSubject.split(/{pattern254}/, 100);
+    splitCapLimit = splitLimited.length === 100
+        && splitLimited[0] === ""
+        && splitLimited[1] === "a"
+        && splitLimited[99] === "a";
+}} catch (splitLimitError) {{
+    splitCapLimit = false;
 }}
-var splitCap256Expected = 256 * 257 + 1 === 65793;
+var splitCapExpected = 258 * 255 + 1 === 65791;
 var splitCaptureAll = splitFitLength && splitFitFirst && splitFitSecond && splitFitLast
-    && splitCap256Refused && splitCap256Limit && splitCap256Expected;
+    && splitCapRefused && splitCapLimit && splitCapExpected;
 splitCaptureAll;
 "#
     )
     .unwrap();
     check_compat_at_fuel(&script, &[("splitCaptureAll", true)], 1_000_000_000);
 
+    let over_limit = format!("var overLimit = /{pattern255}/;");
+    let Err(error) = compile_javascript_es5_source(&over_limit) else {
+        panic!("255 capture groups must be refused at admission");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported JavaScript ES5 P0 primitive expression"),
+        "255-group refusal: {error:?}"
+    );
+
     if let Some(mqjs) = std::env::var_os("REGEXP_MICRO_MQJS") {
-        assert!(Path::new(&mqjs).is_absolute(), "REGEXP_MICRO_MQJS must be an absolute path");
+        assert_pinned_mqjs(Path::new(&mqjs));
         // MicroQuickJS accepts the 254-group literal at default memory and
         // returns the full 65,791-element Array, with the limit=256 prefix
         // stopping at the same boundary this adapter uses.
@@ -2417,6 +2466,22 @@ microLimit;
             &micro254,
             &[("microLength", true), ("microSpots", true), ("microLimit", true)],
         );
+        let mut micro255 = String::new();
+        write!(
+            micro255,
+            r#"
+var overRejected = false;
+try {{
+    (1, eval)("/{pattern255}/");
+    overRejected = false;
+}} catch (overError) {{
+    overRejected = overError.name === "SyntaxError" && overError.message === "too many captures";
+}}
+overRejected;
+"#
+        )
+        .unwrap();
+        check_micro(&micro255, &[("overRejected", true)]);
         // The same source under a memory limit refuses inside split with a
         // catchable InternalError("out of memory"). The managed Compat error
         // above must carry that exact visible shape.
@@ -2485,4 +2550,479 @@ splitInternalBinding;
 "#,
         &[("splitInternalBinding", true)],
     );
+}
+
+/// A split whose result array cannot grow the high-water mark but fits a
+/// previously freed raw extent must succeed: the preflight models the
+/// allocator's reusable free-list capacity instead of rejecting on
+/// `heap_end + extent`. A 330-element split first allocates and frees a pool
+/// of slots and pages, then a 54,000-unit temporary raises the high-water
+/// mark and is collected; the 300-element result array and its piece strings
+/// reuse the freed slots and extent while `heap_end + split_cells` alone
+/// would exceed the ceiling.
+#[test]
+fn regexp_cew38_split_reuses_free_extent_capacity() {
+    check_compat_at_fuel(
+        r#"
+function splitReuseProbe() {
+    var splitReuseJunk = "x".repeat(330).split("");
+    splitReuseJunk = 0;
+    var splitReuseTemp = "x".repeat(54000);
+    splitReuseTemp = 0;
+    gc();
+    var splitReuseParts = "a".repeat(300).split("");
+    return splitReuseParts.length === 300
+        && splitReuseParts[0] === "a"
+        && splitReuseParts[149] === "a"
+        && splitReuseParts[299] === "a";
+}
+splitReuseProbe();
+"#,
+        &[("splitReuseOk", true)],
+        400_000_000,
+    );
+}
+
+/// Test-only plugin for the split capacity refusal under tight memory. On the
+/// split capacity fail branch it saves the real heap header cells, moves the
+/// heap watermark to one cell below the physical ceiling and empties the raw
+/// free list before the managed error is read, then restores the original
+/// cells so the catch can inspect the error with the normal backing. A
+/// `force_fail` mode instead flips the final capacity branch to the refusal
+/// arm for the shape-only check.
+const SPLIT_TIGHT_PLUGIN_ID: &str = "javascript-es5-regexp-split-tight-memory";
+const SPLIT_HELPER_NAME: &str = "__compat_es5_string_char_code_at";
+const SPLIT_READ_HELPER_NAME: &str = "__compat_ref_read";
+const SPLIT_WRITE_HELPER_NAME: &str = "__compat_ref_write";
+const SPLIT_ROOT_HELPER_NAME: &str = "__compat_es5_intrinsic_root";
+const SPLIT_TIGHT_HEAP_END: i64 = 65_535;
+
+fn split_tight_rejection(message: String) -> vm::ParseError {
+    vm::ParseError::at_span(vm::compiler::source_map::Span::new(0, 0, 0), message)
+}
+
+fn split_tight_helper_index(ir: &vm::FrontendIr, name: &str) -> Result<u16, vm::ParseError> {
+    ir.functions
+        .iter()
+        .find(|function| function.name == name)
+        .map(|function| function.index)
+        .ok_or_else(|| split_tight_rejection(format!("split tight fixture requires helper '{name}'")))
+}
+
+fn split_tight_header_write(carrier: u16, write: u16, offset: i64, value: f64) -> vm::Stmt {
+    vm::Stmt::Expr {
+        expr: vm::Expr::Call(
+            write,
+            Vec::new(),
+            vec![
+                vm::Expr::Var(carrier),
+                vm::Expr::Float(offset as f64),
+                vm::Expr::Float(value),
+            ],
+            None,
+            None,
+        ),
+        line: 1,
+    }
+}
+
+fn split_tight_fresh_slot(locals: &mut usize) -> Result<u16, vm::ParseError> {
+    let slot = u16::try_from(*locals)
+        .map_err(|_| split_tight_rejection("split tight fixture slot space exhausted".to_owned()))?;
+    *locals += 1;
+    Ok(slot)
+}
+
+fn split_tight_read(carrier: u16, read: u16, offset: i64) -> vm::Expr {
+    vm::Expr::Call(
+        read,
+        Vec::new(),
+        vec![
+            vm::Expr::Var(carrier),
+            vm::Expr::Float(offset as f64),
+        ],
+        None,
+        None,
+    )
+}
+
+fn is_split_template_read(stmt: &vm::Stmt, root_helper: u16) -> bool {
+    matches!(
+        stmt,
+        vm::Stmt::Assign {
+            expr: vm::Expr::Call(target, _, args, _, _),
+            ..
+        } if *target == root_helper
+            && args.len() == 2
+            && matches!(args.get(1), Some(vm::Expr::Int(_)))
+    )
+}
+
+fn inject_fail_branch_expr(
+    expr: &mut vm::Expr,
+    root_helper: u16,
+    carrier: u16,
+    read: u16,
+    write: u16,
+    locals: &mut usize,
+    force_fail: bool,
+) -> Result<bool, vm::ParseError> {
+    match expr {
+        vm::Expr::Block { stmts, expr } => {
+            let a = inject_fail_branch(stmts, root_helper, carrier, read, write, locals, force_fail)?;
+            let b = inject_fail_branch_expr(expr, root_helper, carrier, read, write, locals, force_fail)?;
+            Ok(a || b)
+        }
+        vm::Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            let a = inject_fail_branch_expr(condition, root_helper, carrier, read, write, locals, force_fail)?;
+            let b = inject_fail_branch_expr(then_expr, root_helper, carrier, read, write, locals, force_fail)?;
+            let c = inject_fail_branch_expr(else_expr, root_helper, carrier, read, write, locals, force_fail)?;
+            Ok(a || b || c)
+        }
+        vm::Expr::ResultMatch {
+            value,
+            ok_expr,
+            err_expr,
+            ..
+        } => {
+            let a = inject_fail_branch_expr(value, root_helper, carrier, read, write, locals, force_fail)?;
+            let b = inject_fail_branch_expr(ok_expr, root_helper, carrier, read, write, locals, force_fail)?;
+            let c = inject_fail_branch_expr(err_expr, root_helper, carrier, read, write, locals, force_fail)?;
+            Ok(a || b || c)
+        }
+        vm::Expr::ResultTry { value, .. } => {
+            inject_fail_branch_expr(value, root_helper, carrier, read, write, locals, force_fail)
+        }
+        vm::Expr::Call(_, _, args, _, _)
+        | vm::Expr::LocalCall(_, _, args, _)
+        | vm::Expr::ModuleCall(_, _, args, _) => {
+            let mut found = false;
+            for arg in args {
+                found |= inject_fail_branch_expr(arg, root_helper, carrier, read, write, locals, force_fail)?;
+            }
+            Ok(found)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn inject_fail_branch(
+    stmts: &mut Vec<vm::Stmt>,
+    root_helper: u16,
+    carrier: u16,
+    read: u16,
+    write: u16,
+    locals: &mut usize,
+    force_fail: bool,
+) -> Result<bool, vm::ParseError> {
+    let mut found = false;
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            vm::Stmt::IfElse {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if else_branch
+                    .iter()
+                    .any(|inner| is_split_template_read(inner, root_helper))
+                {
+                    if force_fail {
+                        *condition = vm::Expr::Bool(false);
+                        found = true;
+                    } else {
+                    let saved_end = split_tight_fresh_slot(locals)?;
+                    let saved_free = split_tight_fresh_slot(locals)?;
+                    let prefix = [
+                        vm::Stmt::Let {
+                            index: saved_end,
+                            declared_schema: Some(vm::TypeSchema::Number),
+                            expr: split_tight_read(carrier, read, 1),
+                            line: 1,
+                        },
+                        vm::Stmt::Let {
+                            index: saved_free,
+                            declared_schema: Some(vm::TypeSchema::Number),
+                            expr: split_tight_read(carrier, read, 2),
+                            line: 1,
+                        },
+                        split_tight_header_write(
+                            carrier,
+                            write,
+                            1,
+                            SPLIT_TIGHT_HEAP_END as f64,
+                        ),
+                        split_tight_header_write(carrier, write, 2, 0.0),
+                    ];
+                    else_branch.splice(0..0, prefix);
+                    else_branch.push(vm::Stmt::Expr {
+                        expr: vm::Expr::Call(
+                            write,
+                            Vec::new(),
+                            vec![
+                                vm::Expr::Var(carrier),
+                                vm::Expr::Float(1.0),
+                                vm::Expr::Var(saved_end),
+                            ],
+                            None,
+                            None,
+                        ),
+                        line: 1,
+                    });
+                    else_branch.push(vm::Stmt::Expr {
+                        expr: vm::Expr::Call(
+                            write,
+                            Vec::new(),
+                            vec![
+                                vm::Expr::Var(carrier),
+                                vm::Expr::Float(2.0),
+                                vm::Expr::Var(saved_free),
+                            ],
+                            None,
+                            None,
+                        ),
+                        line: 1,
+                    });
+                    found = true;
+                    }
+                }
+                found |= inject_fail_branch(
+                    then_branch,
+                    root_helper,
+                    carrier,
+                    read,
+                    write,
+                    locals,
+                    force_fail,
+                )?;
+                found |= inject_fail_branch(
+                    else_branch,
+                    root_helper,
+                    carrier,
+                    read,
+                    write,
+                    locals,
+                    force_fail,
+                )?;
+            }
+            vm::Stmt::Let { expr, .. }
+            | vm::Stmt::Assign { expr, .. }
+            | vm::Stmt::Expr { expr, .. } => {
+                found |= inject_fail_branch_expr(
+                    expr,
+                    root_helper,
+                    carrier,
+                    read,
+                    write,
+                    locals,
+                    force_fail,
+                )?;
+            }
+            vm::Stmt::While { body, .. } => {
+                found |= inject_fail_branch(body, root_helper, carrier, read, write, locals, force_fail)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+struct SplitTightMemoryPlugin {
+    force_fail: bool,
+}
+
+impl vm::SourcePlugin for SplitTightMemoryPlugin {
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        let mut descriptor = vm::SourcePlugin::descriptor(&JAVASCRIPT_ES5_PLUGIN);
+        descriptor.id = vm::FrontendId::new(SPLIT_TIGHT_PLUGIN_ID);
+        descriptor
+    }
+
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<vm::FrontendIr, vm::ParseError> {
+        let mut ir = vm::SourcePlugin::parse_source(&JAVASCRIPT_ES5_PLUGIN, source, context)?;
+        let read = split_tight_helper_index(&ir, SPLIT_READ_HELPER_NAME)?;
+        let write = split_tight_helper_index(&ir, SPLIT_WRITE_HELPER_NAME)?;
+        let root_helper = split_tight_helper_index(&ir, SPLIT_ROOT_HELPER_NAME)?;
+        let helper = split_tight_helper_index(&ir, SPLIT_HELPER_NAME)?;
+        let (mut body, carrier) = {
+            let implementation = ir
+                .function_impls
+                .get_mut(&helper)
+                .ok_or_else(|| split_tight_rejection("split helper implementation missing".to_owned()))?;
+            (
+                std::mem::take(&mut implementation.body_stmts),
+                implementation.param_slots[0],
+            )
+        };
+        let mut locals = ir.locals;
+        let found = inject_fail_branch(
+            &mut body,
+            root_helper,
+            carrier,
+            read,
+            write,
+            &mut locals,
+            self.force_fail,
+        )?;
+        ir.locals = locals;
+        ir.function_impls
+            .get_mut(&helper)
+            .expect("split helper implementation")
+            .body_stmts = body;
+        if !found {
+            return Err(split_tight_rejection(
+                "split capacity fail branch not found".to_owned(),
+            ));
+        }
+        Ok(ir)
+    }
+}
+
+fn install_split_tight_cli(machine: &mut vm::Vm) {
+    let catalog = pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog();
+    let mut registry = vm::HostFunctionRegistry::new();
+    pd_vm_compat_frontends::runtime::array::typescript_array_host_module()
+        .install_from_catalog(&mut registry, &catalog)
+        .expect("array host module");
+    pd_vm_compat_frontends::runtime::array::typescript_owned_array_host_module()
+        .install_from_catalog(&mut registry, &catalog)
+        .expect("owned array host module");
+    pd_vm_compat_frontends::runtime::array::typescript_array_snapshot_host_module()
+        .install_from_catalog(&mut registry, &catalog)
+        .expect("array snapshot host module");
+    pd_vm_compat_frontends::runtime::scalar_math::typescript_scalar_math_host_module()
+        .install_from_catalog(&mut registry, &catalog)
+        .expect("scalar math host module");
+    pd_vm_compat_frontends::runtime::scalar_error::typescript_error_host_module()
+        .install_from_catalog(&mut registry, &catalog)
+        .expect("scalar error host module");
+    registry
+        .bind_vm_cached(machine)
+        .expect("public CLI registry should bind");
+    machine.set_jit_config(vm::JitConfig {
+        enabled: false,
+        ..*machine.jit_config()
+    });
+    pd_vm_compat_frontends::runtime::array::initialize_typescript_owned_arrays(
+        machine,
+        pd_vm_compat_frontends::runtime::array::OwnedArrayLimits::default(),
+    )
+    .expect("owned array initialization");
+    machine.set_fuel(20_000_000);
+}
+
+fn run_split_tight_source(source: &str, force_fail: bool) -> bool {
+    let plugin: &'static SplitTightMemoryPlugin =
+        Box::leak(Box::new(SplitTightMemoryPlugin { force_fail }));
+    let options = javascript_es5_cli_compile_options().with_source_plugin(plugin);
+    let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
+        source,
+        vm::SourceFlavor::Plugin(vm::FrontendId::new(SPLIT_TIGHT_PLUGIN_ID)),
+        options,
+    )
+    .expect("tight-memory split compilation");
+    let mut machine = issued.into_vm().expect("tight-memory split VM");
+    install_split_tight_cli(&mut machine);
+    match machine.run() {
+        Ok(VmStatus::Halted) => {}
+        Ok(other) => panic!("tight-memory split did not halt: {other:?}"),
+        Err(error) => panic!(
+            "tight-memory split refused through host error instead of managed error: {error:?} ip={} stack={:?}",
+            machine.ip(),
+            machine.stack()
+        ),
+    }
+    assert_eq!(machine.aot_exec_count(), 0);
+    assert_eq!(machine.jit_native_exec_count(), 0);
+    let last = machine.stack().last().expect("tight-memory split result");
+    let Value::Map(fields) = last else {
+        panic!("tight-memory split result is not boxed: {last:?}");
+    };
+    assert_eq!(
+        fields.get(&Value::string("tag")),
+        Some(&Value::Int(2)),
+        "tight-memory split Boolean tag"
+    );
+    match fields.get(&Value::string("flag")) {
+        Some(Value::Bool(flag)) => *flag,
+        other => panic!("tight-memory split flag: {other:?}"),
+    }
+}
+
+/// Over-capacity split under a nearly full live heap. The managed refusal
+/// must return the reserved InternalError template instead of calling
+/// `node_begin` on the error path and hitting a host assertion. The test-only
+/// plugin moves the heap watermark to one cell below the physical ceiling and
+/// empties the raw free list at the start of the refusal arm, so the error
+/// path itself runs with no allocatable space. The catch performs no
+/// allocation, so the managed error must still arrive.
+#[test]
+fn regexp_cew38_split_tight_memory_managed_error() {
+    let pattern254 = format!("{}{}", "(".repeat(254), format!(".{}", ")".repeat(254)));
+    let subject = "a".repeat(52);
+    let script = format!(
+        r#"
+var splitTightCaught = false;
+try {{
+    "{subject}".split(/{pattern254}/);
+}} catch (splitTightError) {{
+    splitTightCaught = true;
+}}
+splitTightCaught;
+"#
+    );
+    let caught = run_split_tight_source(&script, false);
+    assert!(
+        caught,
+        "tight-memory split must return the managed catchable error"
+    );
+}
+
+/// Non-bound InternalError fallback shape: the source never names
+/// `InternalError`, yet the caught error must still expose the mqjs
+/// observable shape: inherited `name`/`message`, no own `name`, a prototype
+/// distinct from `Error.prototype` with its own `name`, and a constructor
+/// whose `.prototype` is that prototype.
+#[test]
+fn regexp_cew38_split_unbound_internal_error_shape() {
+    let ok = run_split_tight_source(
+        r#"
+var splitShapeOk = false;
+try {
+    "abcdefghij".split("");
+    splitShapeOk = false;
+} catch (splitShapeError) {
+    var splitShapeProto = Object.getPrototypeOf(splitShapeError);
+    var splitShapeCtor = splitShapeError.constructor;
+    splitShapeOk = true;
+    if (splitShapeError.name !== "InternalError") splitShapeOk = false;
+    if (splitShapeError.message !== "out of memory") splitShapeOk = false;
+    if (typeof splitShapeError !== "object") splitShapeOk = false;
+    if (Object.prototype.toString.call(splitShapeError) !== "[object Error]") splitShapeOk = false;
+    if (splitShapeError.toString() !== "InternalError: out of memory") splitShapeOk = false;
+    if (splitShapeError.hasOwnProperty("name") !== false) splitShapeOk = false;
+    if (splitShapeError.hasOwnProperty("message") !== false) splitShapeOk = false;
+    if (splitShapeProto === Object.getPrototypeOf(TypeError.prototype)) splitShapeOk = false;
+    if (splitShapeProto.name !== "InternalError") splitShapeOk = false;
+    if (splitShapeProto.hasOwnProperty("name") !== true) splitShapeOk = false;
+    if (splitShapeProto.hasOwnProperty("constructor") !== true) splitShapeOk = false;
+    if (splitShapeProto.constructor !== splitShapeCtor) splitShapeOk = false;
+    if (typeof splitShapeCtor !== "function") splitShapeOk = false;
+    if (splitShapeCtor.name !== "InternalError") splitShapeOk = false;
+    if (splitShapeCtor.prototype !== splitShapeProto) splitShapeOk = false;
+}
+splitShapeOk;
+"#,
+        true,
+    );
+    assert!(ok, "non-bound InternalError fallback shape must match mqjs");
 }

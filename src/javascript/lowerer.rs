@@ -270,6 +270,11 @@ pub(super) struct Lowerer<'a> {
     /// `match` pays the row, its function node and its five-unit key String;
     /// the adapter reuses the realm's existing `/a/` matcher kernel pair.
     pub(super) string_match_used: std::cell::Cell<bool>,
+    /// `String.prototype.split` is installed on every String prototype, but
+    /// only a source that can name `split` reserves the private InternalError
+    /// fallback prototype/constructor/template used by the managed
+    /// capacity-refusal path.
+    pub(super) string_split_used: std::cell::Cell<bool>,
     /// Optional function-shaped `String` carrier. A shadowed spelling does not select it.
     pub(super) string_namespace_used: std::cell::Cell<bool>,
     pub(super) array_namespace_used: std::cell::Cell<bool>,
@@ -7782,6 +7787,7 @@ helper_construct: None,
         string_replace_all_used: std::cell::Cell::new(false),
         string_search_used: std::cell::Cell::new(false),
         string_match_used: std::cell::Cell::new(false),
+        string_split_used: std::cell::Cell::new(false),
         string_namespace_used: std::cell::Cell::new(false),
         array_namespace_used: std::cell::Cell::new(false),
         array_constructor_used: std::cell::Cell::new(false),
@@ -8329,6 +8335,7 @@ helper_construct: None,
         string_replace_all_used: std::cell::Cell::new(false),
         string_search_used: std::cell::Cell::new(false),
         string_match_used: std::cell::Cell::new(false),
+        string_split_used: std::cell::Cell::new(false),
         string_namespace_used: std::cell::Cell::new(false),
         array_namespace_used: std::cell::Cell::new(false),
         array_constructor_used: std::cell::Cell::new(false),
@@ -8740,7 +8747,8 @@ helper_construct: None,
                         0
                     }
                     + super::prelude::intrinsics::print_bootstrap_nodes(&lower)
-                    + super::prelude::intrinsics::console_bootstrap_nodes(&lower),
+                    + super::prelude::intrinsics::console_bootstrap_nodes(&lower)
+                    + super::prelude::intrinsics::split_fallback_request_nodes(&lower),
             )
             .ok_or_else(|| lower.error(probe_span, "intrinsic node budget overflow"))?;
         // The intrinsic request already owns the first directory page; the
