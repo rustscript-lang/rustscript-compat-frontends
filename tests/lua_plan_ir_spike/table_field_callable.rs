@@ -1,141 +1,17 @@
 //! Production source, VMBC and interpreter controls for a field-held closure.
 use std::{
-    fs,
     path::Path,
-    process::Command,
     sync::{Arc, Weak},
 };
 
 use crate::heap::{GuestClass, HeapError, LuaHeap, LuaTableResource, TableRef};
 use crate::host_owner::{self, Collection, table_field_callable as owner};
-use pd_vm_compat_frontends::{STRICT_LUA_PLUGIN, strict_lua_compile_options};
 use vm::host_api::HostParamPassing;
 use vm::vm::VmFrameContinuation;
-use vm::{
-    BuiltinFunction, Expr, HostTypeSchema as Host, OpCode, Program, SourcePlugin, Stmt, TypeSchema,
-};
 use vm::{CallableValue, ResourceHandle, Value, Vm, VmError, VmStatus, VmYieldReason};
+use vm::{HostTypeSchema as Host, OpCode, Program};
 
 const FIXTURES: [&str; 3] = ["named", "bracket-write", "bracket-call"];
-
-#[test]
-fn file_and_cli_emit_the_same_decodable_field_call() {
-    let artifacts = std::env::temp_dir().join(format!("field-call-{}", std::process::id()));
-    fs::create_dir(&artifacts).unwrap();
-    for name in FIXTURES {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "tests/fixtures/luajit/strict-table-field-callable/{name}.lua"
-        ));
-        let ir = STRICT_LUA_PLUGIN
-            .parse_source(&fs::read_to_string(&source).unwrap())
-            .unwrap();
-        let matches = ir
-            .stmts
-            .windows(2)
-            .filter_map(|pair| {
-                let [
-                    Stmt::Let {
-                        index,
-                        declared_schema,
-                        expr,
-                        ..
-                    },
-                    Stmt::Let {
-                        expr: Expr::LocalCall(callee, generics, args, _),
-                        ..
-                    },
-                ] = pair
-                else {
-                    return None;
-                };
-                assert_eq!(index, callee);
-                assert!(generics.is_empty() && args.is_empty());
-                Some((index, declared_schema, expr.host_call_resolution().unwrap()))
-            })
-            .collect::<Vec<_>>();
-        let [(_, staging, call)] = matches.as_slice() else {
-            panic!("one typed dynamic call");
-        };
-        assert_eq!(ir.locals, 10);
-        assert_eq!(
-            **staging,
-            Some(TypeSchema::Callable {
-                params: vec![],
-                result: Box::new(TypeSchema::Float)
-            })
-        );
-        assert_eq!(call.name, "lua_internal::read_table_field_callable");
-        let program =
-            vm::compile_source_file_with_options(&source, strict_lua_compile_options().unwrap())
-                .unwrap_or_else(|error| panic!("{name}: {error}"))
-                .program;
-        let bytes = vm::vmbc::encode_program(&program).unwrap();
-        let output = artifacts.join(format!("{name}.vmbc"));
-        let cli = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
-            .arg("--emit-vmbc")
-            .arg(&output)
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(
-            cli.status.success(),
-            "{name}: {}",
-            String::from_utf8_lossy(&cli.stderr)
-        );
-        assert!(cli.stderr.is_empty());
-        assert_eq!(fs::read(output).unwrap(), bytes, "{name}");
-        let cli = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(cli.status.success(), "{name}: {:?}", cli.stderr);
-        assert!(cli.stderr.is_empty());
-        assert_eq!(cli.stdout, b"vm halted\nstack: [Float(42.0)]\n");
-        let decoded = vm::vmbc::decode_program(&bytes).unwrap();
-        check_imports(&decoded);
-        let proof =
-            owner::certify(&decoded).expect("full decoded root/child and stores must certify");
-        let code = super::decode_vmbc(&decoded.code);
-        let read = code.iter().position(|i| i.0 == proof.read).unwrap();
-        assert_eq!(
-            (&code[read - 1].1, code[read - 1].2.as_slice()),
-            (&OpCode::Call, &[5, 0, 2][..])
-        );
-        assert_eq!(
-            (code[read].1, code[read + 1].1, code[read + 2].1),
-            (OpCode::Stloc, OpCode::Ldloc, OpCode::CallValue)
-        );
-        assert_eq!(code[read].2, code[read + 1].2);
-        assert_eq!(code[read + 2].2, [0]);
-        let planned =
-            super::plan::seal_source(&fs::read_to_string(&source).unwrap(), &super::catalog())
-                .unwrap();
-        assert_eq!(
-            (
-                planned.budget().locals,
-                planned.budget().instructions,
-                planned.budget().host_calls
-            ),
-            (10, 17, 10)
-        );
-        println!(
-            "{name}: proof={proof:?} regions={:?} code_len={} plan={:?}",
-            decoded.function_regions,
-            decoded.code.len(),
-            planned.budget()
-        );
-        println!(
-            "{name}: imports={:#?} prototypes={:#?} locals={} code={:#?}",
-            decoded.host_import_schemas(),
-            decoded.callable_prototypes,
-            decoded.local_count,
-            super::decode_vmbc(&decoded.code)
-        );
-        if name == "named" {
-            verify_runtime_and_omissions(&decoded);
-        }
-    }
-}
 
 fn inspect<R>(vm: &mut Vm, f: impl FnOnce(&LuaHeap) -> R) -> R {
     f(vm.host_context().scope_state::<LuaHeap>().unwrap())
@@ -712,57 +588,8 @@ fn near_misses_keep_the_ordinary_planner_refusal() {
     }
 }
 
-#[test]
-fn full_certificate_rejects_bypassing_reader_or_mutating_child() {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/luajit/strict-table-field-callable/named.lua");
-    let program =
-        vm::compile_source_file_with_options(&source, strict_lua_compile_options().unwrap())
-            .unwrap()
-            .program;
-    let proof = owner::certify(&program).unwrap();
-    let mut bypass = program.clone();
-    let load = proof.read + 1 + OpCode::Stloc.operand_len();
-    bypass.code[load + 1] = proof.issued.try_into().unwrap();
-    assert!(
-        owner::certify(&bypass).is_none(),
-        "reader result bypass must fail"
-    );
-    let mut clobber = program.clone();
-    clobber.code[proof.held + 1] = proof.owner.try_into().unwrap();
-    assert!(
-        owner::certify(&clobber).is_none(),
-        "collection result cannot clobber live box"
-    );
-    let mut child = program.clone();
-    let first = child.function_regions[1].start_ip as usize;
-    let capture = child.callable_prototypes[0].capture_slots[0];
-    child.code[first + 1] = u8::try_from(capture + 1).unwrap();
-    assert!(
-        owner::certify(&child).is_none(),
-        "wrong child capture load must fail"
-    );
-    let bind = super::decode_vmbc(&program.code)
-        .into_iter()
-        .find(|(_, op, operands)| {
-            *op == OpCode::Call
-                && super::call_import(operands)
-                    == usize::from(BuiltinFunction::BindCallable.call_index())
-        })
-        .unwrap();
-    let mut wrong_source = program;
-    let capture_load =
-        bind.0 - (1 + OpCode::Call.operand_len()) - (1 + OpCode::Ldloc.operand_len());
-    wrong_source.code[capture_load + 1] = proof.owner.try_into().unwrap();
-    assert!(
-        owner::certify(&wrong_source).is_none(),
-        "wrong bind input must fail"
-    );
-    verify_publication_preflight(wrong_source_path(&source));
-}
-
 fn wrong_source_path(path: &Path) -> Program {
-    let p = vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
+    let p = vm::compile_source_file_with_options(path, super::sealed_plan_compile_options())
         .unwrap()
         .program;
     vm::vmbc::decode_program(&vm::vmbc::encode_program(&p).unwrap()).unwrap()

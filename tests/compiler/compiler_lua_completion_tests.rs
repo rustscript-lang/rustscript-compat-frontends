@@ -56,21 +56,6 @@ use vm::{
 const FUEL_BUDGET: u64 = 1_000_000;
 const FUEL_CHECK_INTERVAL: u32 = 1;
 
-const DEFAULT_ENTRY_FIXTURES: &[&str] = &[
-    "argument-order.lua",
-    "dynamic-error.lua",
-    "dynamic-success.lua",
-    "dynamic-false-table.lua",
-    "host-return-false.lua",
-    "ordinary-zero.lua",
-    "ordinary-one-nil.lua",
-    "protected-zero.lua",
-    "protected-one-nil.lua",
-    "scalar-zero.lua",
-    "host-fault.lua",
-    "uncaught-error.lua",
-];
-
 struct CompletionLuaPlugin;
 
 static COMPLETION_LUA_PLUGIN: CompletionLuaPlugin = CompletionLuaPlugin;
@@ -170,58 +155,6 @@ fn fixture_path(name: &str) -> PathBuf {
         .join("luajit")
         .join("completion")
         .join(name)
-}
-
-fn legacy_lua_compile_options() -> CompileSourceFileOptions {
-    static LEGACY_LUA_PLUGIN: pd_vm_compat_frontends::LuaPlugin = pd_vm_compat_frontends::LuaPlugin;
-    CompileSourceFileOptions::new()
-        .with_source_plugin(&pd_vm_compat_frontends::JAVASCRIPT_PLUGIN)
-        .with_source_plugin(&LEGACY_LUA_PLUGIN)
-}
-
-/// Records the first layer at which the legacy dialect entry refuses each real
-/// input.
-///
-/// The public `compile_options()` entry no longer serves Lua, so the file
-/// loader refuses a `.lua` path before any frontend runs. This harness entry
-/// keeps the legacy lowerer reachable and records the layer it actually fails
-/// at. The assertion is only that the legacy entry refuses the file; the
-/// message text is printed, never matched, so this control does not freeze a
-/// legacy diagnostic.
-#[test]
-fn legacy_entry_records_first_unsupported_layer() {
-    for name in DEFAULT_ENTRY_FIXTURES {
-        let path = fixture_path(name);
-        let result = vm::compile_source_file_with_options(&path, legacy_lua_compile_options());
-        match result {
-            Ok(_) => panic!("legacy dialect entry must not support the completion fixture {name}"),
-            Err(error) => {
-                let layer = default_entry_layer(&error);
-                assert_eq!(
-                    layer, "parse",
-                    "the legacy dialect entry must refuse these chunks in its own lowerer, not at the loader, for {name}: {error:?}"
-                );
-                eprintln!(
-                    "LUA_COMPLETION legacy-entry fixture={name} first-layer={layer} error={error:?}"
-                );
-            }
-        }
-    }
-}
-
-/// Coarse first-layer label: parse and compile failures are distinct variants.
-/// This is a label, not a text match, and no variant is treated as a
-/// behavioral result.
-fn default_entry_layer(error: &SourcePathError) -> &'static str {
-    match error {
-        SourcePathError::Source(vm::SourceError::Parse(_)) => "parse",
-        SourcePathError::Source(vm::SourceError::Compile(_)) => "compile",
-        SourcePathError::SourceWithMap { error, .. } => match error {
-            vm::SourceError::Parse(_) => "parse",
-            vm::SourceError::Compile(_) => "compile",
-        },
-        _ => "loader",
-    }
 }
 
 #[derive(Clone, Debug)]

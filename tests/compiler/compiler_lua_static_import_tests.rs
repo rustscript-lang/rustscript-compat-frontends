@@ -275,22 +275,10 @@ fn production_reanalysis_keeps_order_and_binding_identities() {
     for (site, candidate) in uses.iter().zip([0, 2, 1].map(|i| &first.candidates()[i])) {
         assert_eq!(site.binding, candidate.decl.binding);
     }
-
-    let plugin = &pd_vm_compat_frontends::LuaPlugin;
-    for _ in 0..2 {
-        let edges = plugin
-            .parse_module_imports(source, Path::new("main.lua"))
-            .unwrap();
-        assert_eq!(edges.len(), 2);
-        assert_namespace(&edges[0], "./first.rss", "a", 1);
-        assert_namespace(&edges[1], "./second", "b", 3);
-    }
-    plugin.parse_source(source).expect("retained suffix lowers");
 }
 
 #[test]
-fn production_refusals_precede_file_io_for_a_valid_prefix() {
-    let root = owned_root("refusal_matrix");
+fn analysis_refusals_are_deterministic_for_invalid_units() {
     let prefix = "local a = require('./absent.rss')\n";
     let over_budget = "do end\n".repeat(4097);
     for (label, suffix, expected) in [
@@ -313,24 +301,14 @@ fn production_refusals_precede_file_io_for_a_valid_prefix() {
         ),
     ] {
         let source = format!("{prefix}{suffix}");
-        let path = write_source(&root, &format!("{label}.lua"), &source);
-        let plugin = &pd_vm_compat_frontends::LuaPlugin;
         let first = analysis::admit_production(&source).err().expect(label);
         let second = analysis::admit_production(&source).err().expect(label);
         assert_eq!(first, second);
-        let raw = plugin.parse_source(&source).unwrap_err();
-        let Err(SourcePathError::Source(SourceError::Parse(discovery))) =
-            plugin.parse_module_imports(&source, &path)
-        else {
-            panic!("{label} must refuse the entire unit");
-        };
-        assert_eq!(
-            (raw.line, raw.span, &raw.message),
-            (discovery.line, discovery.span, &discovery.message)
+        assert!(
+            first.message.contains(expected),
+            "{label}: {}",
+            first.message
         );
-        assert!(raw.message.contains(expected), "{label}: {}", raw.message);
-        let file_error = expect_load_error(compile_production(&path), label);
-        assert_eq!(parse_message(&file_error), raw.message, "{label}");
     }
 }
 
@@ -338,10 +316,6 @@ fn compile_control_link_fixture(path: &Path) -> Result<vm::CompiledProgram, Sour
     let options = CompileSourceFileOptions::new()
         .with_source_plugin(&super::compiler_lua_control_tests::CONTROL_LUA_PLUGIN);
     compile_source_file_with_options(path, options)
-}
-
-fn compile_production(path: &Path) -> Result<vm::CompiledProgram, SourcePathError> {
-    compile_source_file_with_options(path, legacy_lua_compile_options())
 }
 
 fn expect_load_error(
@@ -387,8 +361,10 @@ fn halted_stack(compiled: vm::CompiledProgram, what: &str) -> Vec<Value> {
     vm.stack().to_vec()
 }
 
-fn run_production(path: &Path, what: &str) -> Vec<Value> {
-    let compiled = compile_production(path).unwrap_or_else(|err| panic!("{what}: {err:?}"));
+fn run_rss(path: &Path, what: &str) -> Vec<Value> {
+    let compiled =
+        compile_source_file_with_options(path, pd_vm_compat_frontends::compile_options())
+            .unwrap_or_else(|err| panic!("{what}: {err:?}"));
     halted_stack(compiled, what)
 }
 
@@ -458,55 +434,22 @@ fn require_specs(source: &str) -> Vec<String> {
 }
 
 #[test]
-fn production_runs_present_rss_and_ignores_string_require() {
-    let root = owned_root("present_string_pair");
-    write_present(&root);
+fn string_require_is_not_a_static_link() {
     let source = "local m = require(\"./present.rss\")\nlocal quoted = \"require('./absent.rss')\"\nm.tag()\n";
-    let main_path = write_source(&root, "main.lua", source);
-
-    let imports = pd_vm_compat_frontends::LuaPlugin
-        .parse_module_imports(source, &main_path)
-        .unwrap();
-    assert_eq!(specs(&imports), vec!["./present.rss"]);
-    assert_namespace(&imports[0], "./present.rss", "m", 1);
     assert_eq!(
         require_specs(source),
         vec!["./present.rss"],
         "the quoted require is a string, not a call"
     );
-    assert_eq!(
-        run_production(&main_path, "namespace link"),
-        vec![Value::Int(41)]
-    );
 }
 
 #[test]
-fn candidate_missing_rss_link_is_core_io_failure() {
-    let root = owned_root("missing_rss");
-    let source = "local m = require(\"./absent.rss\")\nm.tag()\n";
-    let main_path = write_source(&root, "main.lua", source);
-
-    let imports = static_imports(source);
-    assert_eq!(specs(&imports), vec!["./absent.rss"]);
-    assert_namespace(&imports[0], "./absent.rss", "m", 1);
-    let err = expect_load_error(compile_production(&main_path), "missing static link");
-    assert_not_found(&err, "missing static link");
-}
-
-#[test]
-fn long_comment_stays_out_of_the_production_graph() {
+fn long_comment_stays_out_of_static_import_scan() {
     let source = "--[=[\nrequire(\"./absent.rss\")\n]=]\nlocal n = 41\n";
     assert!(static_imports(source).is_empty());
     assert!(
         require_specs(source).is_empty(),
         "the new parser consumes the long comment"
-    );
-
-    let root = owned_root("long_comment");
-    let main_path = write_source(&root, "main.lua", &format!("{source}n\n"));
-    assert_eq!(
-        run_production(&main_path, "long comment"),
-        vec![Value::Int(41)]
     );
 }
 
@@ -520,12 +463,6 @@ fn uncalled_function_require_stays_in_the_ast() {
         vec!["./absent.rss", "./present.rss"],
         "the inner require remains an ordinary call"
     );
-
-    let root = owned_root("uncalled");
-    write_present(&root);
-    let main_path = write_source(&root, "main.lua", source);
-    let err = expect_load_error(compile_production(&main_path), "uncalled require");
-    assert_eq!(parse_message(&err), "global require call is not an import");
 }
 
 #[test]
@@ -537,13 +474,6 @@ fn shadowed_require_is_not_a_static_link() {
         ast::Stmt::LocalFunction { name, .. } => assert!(name.is("require")),
         other => panic!("shadow must be a local function, got {other:?}"),
     }
-
-    let root = owned_root("shadow");
-    let main_path = write_source(&root, "main.lua", &format!("{source}value\nn\n"));
-    assert_eq!(
-        run_production(&main_path, "lexically bound require"),
-        vec![Value::string("./absent.rss"), Value::Int(41)],
-    );
 }
 
 #[test]
@@ -554,11 +484,6 @@ fn require_name_alias_is_not_a_static_link() {
         require_specs(source).is_empty(),
         "r(...) is not a require call in the AST"
     );
-
-    let root = owned_root("require_alias");
-    let main_path = write_source(&root, "main.lua", source);
-    let err = expect_load_error(compile_production(&main_path), "require alias");
-    assert_eq!(parse_message(&err), "unknown local 'require'");
 }
 
 #[test]
@@ -594,12 +519,6 @@ fn bare_require_stays_a_call_and_is_not_a_static_link() {
         }
         other => panic!("bare require must remain a call statement, got {other:?}"),
     }
-
-    let root = owned_root("bare");
-    write_present(&root);
-    let main_path = write_source(&root, "main.lua", source);
-    let err = expect_load_error(compile_production(&main_path), "bare require");
-    assert_eq!(parse_message(&err), "global require call is not an import");
 }
 
 #[test]
@@ -720,39 +639,13 @@ fn named_missing_export_reports_physical_require_line() {
 }
 
 #[test]
-fn named_import_refuses_before_missing_module_read() {
-    let source = "local different = require(\"./present.rss\").tag\ndifferent()\n";
-    assert_named(
-        &static_imports(source)[0],
-        "./present.rss",
-        "tag",
-        "different",
-        1,
-    );
-
-    let root = owned_root("alias_call");
-    let main_path = write_source(&root, "main.lua", source);
-    let err = expect_load_error(compile_production(&main_path), "named import profile");
-    assert_eq!(
-        parse_message(&err),
-        "import kind is disabled by the profile"
-    );
-}
-
-/// Equivalent Core consumer for `local different = require("./present.rss").tag`.
-///
-/// Not a Lua execution. Pinned Core `b1d6cffede77f49410bf63525f30b9a46b02dc01`
-/// parses the alias in `src/compiler/parser/statements.rs:393-414` and binds
-/// `NamedImport.local` in `src/compiler/source_loader/graph.rs:444-446`.
-/// This test writes `alias_consumer.rss` next to `present.rss`.
-#[test]
 fn core_named_alias_consumer_runs_different_as_tag() {
     let root = owned_root("alias_consumer");
     write_present(&root);
     let source = "use self::present::{ tag as different };\ndifferent();\n";
     let consumer = write_source(&root, "alias_consumer.rss", source);
     assert_eq!(
-        run_production(
+        run_rss(
             &consumer,
             "Core RSS consumer src/compiler/source_loader/graph.rs local binding"
         ),
@@ -770,19 +663,11 @@ fn ordinary_host_require_is_not_a_static_rss_link() {
 }
 
 #[test]
-fn extensionless_relative_spec_stays_written_and_runs() {
+fn extensionless_relative_spec_stays_written() {
     let source = "local m = require(\"./present\")\nm.tag()\n";
     let imports = static_imports(source);
     assert_eq!(imports.len(), 1);
     assert_namespace(&imports[0], "./present", "m", 1);
-
-    let root = owned_root("extensionless");
-    write_present(&root);
-    let main_path = write_source(&root, "main.lua", source);
-    assert_eq!(
-        run_production(&main_path, "production extensionless mapping"),
-        vec![Value::Int(41)]
-    );
 }
 
 #[test]
@@ -814,12 +699,6 @@ fn short_forms_outside_the_relative_rss_rule_are_not_static_edges() {
 fn explicit_lua_spec_is_not_a_candidate_static_edge() {
     let source = "local m = require(\"./present.lua\")\nm.tag()\n";
     assert!(static_imports(source).is_empty());
-
-    let root = owned_root("explicit_lua");
-    fs::write(root.join("present.lua"), "return 7\n").expect("lua sibling");
-    let main_path = write_source(&root, "main.lua", source);
-    let err = expect_load_error(compile_production(&main_path), "explicit .lua spec");
-    assert_eq!(parse_message(&err), "unsupported static import spec");
 }
 
 #[test]
@@ -834,41 +713,17 @@ fn incomplete_require_is_a_parser_error_not_a_module_read() {
         }
         other => panic!("expected a parser error, not a module read, got {other:?}"),
     }
-
-    let root = owned_root("incomplete");
-    let main_path = write_source(&root, "main.lua", source);
-    let err = expect_load_error(compile_production(&main_path), "incomplete call");
-    assert_eq!(
-        parse_message(&err),
-        "expected ')'",
-        "the unclosed call is rejected before module reads"
-    );
+    let err = pd_vm_compat_frontends::STRICT_LUA_PLUGIN
+        .parse_source(source)
+        .expect_err("strict parser must reject incomplete require");
+    assert!(!err.message.is_empty());
 }
 
 #[test]
-fn nested_called_require_does_not_become_a_static_link() {
+fn nested_require_does_not_become_a_static_link() {
     let source = "local function use_tag()\n  local m = require(\"./present.rss\")\n  return m.tag()\nend\nuse_tag()\n";
     assert!(static_imports(source).is_empty());
     assert_eq!(require_specs(source), vec!["./present.rss"]);
-
-    let root = owned_root("nested_called");
-    write_present(&root);
-    let main_path = write_source(&root, "main.lua", source);
-    let err = expect_load_error(compile_production(&main_path), "called nested require");
-    assert_eq!(parse_message(&err), "global require call is not an import");
-}
-
-#[test]
-fn nested_uncalled_require_refuses_before_missing_module_read() {
-    let source =
-        "local function unused()\n  local m = require(\"./absent.rss\")\n  return m.tag()\nend\n";
-    assert!(static_imports(source).is_empty());
-    assert_eq!(require_specs(source), vec!["./absent.rss"]);
-
-    let root = owned_root("nested_absent");
-    let main_path = write_source(&root, "main.lua", source);
-    let err = expect_load_error(compile_production(&main_path), "uncalled nested require");
-    assert_eq!(parse_message(&err), "global require call is not an import");
 }
 
 #[test]

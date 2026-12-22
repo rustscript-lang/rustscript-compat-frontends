@@ -2265,7 +2265,7 @@ fn push_bound(
         }
     }
     if let Ok(text) = std::str::from_utf8(&row.source) {
-        let produced = pd_vm_compat_frontends::LuaPlugin.parse_source(text);
+        let produced = pd_vm_compat_frontends::STRICT_LUA_PLUGIN.parse_source(text);
         if row.accept {
             if produced.is_ok() {
                 *wired += 1;

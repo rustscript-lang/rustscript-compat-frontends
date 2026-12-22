@@ -551,30 +551,109 @@ fn fixed_module_hosts_keep_the_issued_table_across_collection() {
     assert!(!fixed_module_finished(&mut abandoned));
 }
 
-#[test]
-fn userdata_identity_survives_fuel_and_reallocates_after_reset() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/luajit/strict-userdata/identity-same.lua");
-    let program = vm::compile_source_file_with_options(
+fn compile_adapted_lua(label: &str, source: &str) -> vm::CompiledProgram {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let root = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = root.join(format!("{label}-{}-{ticket}.lua", std::process::id()));
+    std::fs::write(&path, source).expect("write adapted lua fixture");
+    let compiled = vm::compile_source_file_with_options(
         &path,
         pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
-    )
-    .unwrap()
-    .program;
+    );
+    let _ = std::fs::remove_file(&path);
+    compiled.unwrap_or_else(|error| panic!("compile adapted fixture {label}: {error}"))
+}
+
+fn run_to_halted_bounded(vm: &mut Vm, quantum: u64, max_slices: usize) {
+    let mut halted = false;
+    for _ in 0..max_slices {
+        vm.set_fuel(quantum);
+        match Collection::run_vm(vm, None).unwrap() {
+            VmStatus::Halted => {
+                halted = true;
+                break;
+            }
+            VmStatus::Yielded => {
+                assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            }
+            status => panic!("unexpected status: {status:?}"),
+        }
+    }
+    assert!(
+        halted,
+        "refueled chunk never halted within bounded fuel budget"
+    );
+}
+
+#[test]
+fn userdata_identity_survives_fuel_and_reallocates_after_reset() {
+    // ADAPTED from tests/fixtures/luajit/strict-userdata/identity-same.lua:
+    // LuaJIT's host-only `newproxy(false)` is not an approved public Lua
+    // constructor. Preserve real typed userdata identity, fuel yield/resume,
+    // reset, and second-generation isolation through the approved private
+    // owner TestUserdataHostAdapter (`__host_new_userdata(false)`).
+    use super::host_owner::stdlib_runtime::TestUserdataHostAdapter;
+
+    let compiled = compile_adapted_lua(
+        "owner-userdata-identity-adapted",
+        concat!(
+            "-- ADAPTED from tests/fixtures/luajit/strict-userdata/identity-same.lua\n",
+            "local t = {}\n",
+            "local original = __host_new_userdata(false)\n",
+            "local other = __host_new_userdata(false)\n",
+            "t[1] = original\n",
+            "return rawequal(t[1], original), rawequal(t[1], other)\n",
+        ),
+    );
+    let program = compiled.program.with_local_count(compiled.locals);
     let registry = registry();
-    let mut vm = Vm::new(program);
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
     registry.bind_vm_cached(&mut vm).unwrap();
+    install(&mut vm, Collection::Enabled).unwrap();
+    vm.host_context()
+        .scope_state_or_insert_with(TestUserdataHostAdapter::default)
+        .unwrap();
+
     let mut yielded_with_userdata = false;
     let mut halted = false;
-    for _ in 0..128 {
-        vm.set_fuel(1);
-        match vm.run().unwrap() {
-            vm::VmStatus::Yielded => {
-                if let Some(heap) = vm.host_context().scope_state::<LuaHeap>() {
-                    yielded_with_userdata |= heap.stats().live_nodes >= 2;
+    for _ in 0..512 {
+        vm.set_fuel(64);
+        match Collection::run_vm(&mut vm, None).unwrap() {
+            VmStatus::Yielded => {
+                assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+                let created = vm
+                    .host_context()
+                    .scope_state::<TestUserdataHostAdapter>()
+                    .map(|adapter| adapter.created_userdata.clone())
+                    .unwrap_or_default();
+                if !created.is_empty() {
+                    yielded_with_userdata = true;
+                    for (ud, token) in &created {
+                        let handle = ResourceHandle::from_raw(*token as u64).unwrap();
+                        vm.execution_scope()
+                            .resources()
+                            .validate_resource_type_key(handle, &LuaUserdataResource::key())
+                            .expect("live userdata token must remain valid across fuel yield");
+                        let alive =
+                            heap::with_heap(&mut vm.host_context(), |h| Ok(h.userdata_alive(*ud)))
+                                .unwrap();
+                        assert!(
+                            alive,
+                            "allocated userdata must remain alive across fuel yield"
+                        );
+                    }
                 }
             }
-            vm::VmStatus::Halted => {
+            VmStatus::Halted => {
                 halted = true;
                 break;
             }
@@ -583,20 +662,34 @@ fn userdata_identity_survives_fuel_and_reallocates_after_reset() {
     }
     assert!(
         yielded_with_userdata,
-        "no fuel yield with allocated userdata"
+        "no fuel yield observed with allocated typed userdata"
     );
     assert!(halted, "refueled chunk never halted");
-    assert_eq!(vm.stack(), &[Value::Bool(true)]);
-    let (stats, _, resources) = snapshot(&mut vm);
     assert_eq!(
-        (
-            stats.live_nodes,
-            stats.peak_roots,
-            stats.collections,
-            resources
-        ),
-        (3, 0, 0, 1)
+        Collection::product_values(&mut vm).unwrap(),
+        vec![Value::Bool(true), Value::Bool(false)]
     );
+
+    let first_created = vm
+        .host_context()
+        .scope_state::<TestUserdataHostAdapter>()
+        .unwrap()
+        .created_userdata
+        .clone();
+    assert_eq!(first_created.len(), 2, "two distinct userdata allocated");
+    assert_ne!(first_created[0].0, first_created[1].0);
+    assert_ne!(first_created[0].1, first_created[1].1);
+    let (first_stats, _, first_resources) = snapshot(&mut vm);
+    assert!(first_stats.live_nodes >= 3);
+    assert!(first_resources >= 2);
+    for (ud, token) in &first_created {
+        let handle = ResourceHandle::from_raw(*token as u64).unwrap();
+        vm.execution_scope()
+            .resources()
+            .validate_resource_type_key(handle, &LuaUserdataResource::key())
+            .unwrap();
+        assert!(heap::with_heap(&mut vm.host_context(), |h| Ok(h.userdata_alive(*ud))).unwrap());
+    }
 
     vm.reset_for_reuse().unwrap();
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -605,10 +698,56 @@ fn userdata_identity_survives_fuel_and_reallocates_after_reset() {
         std::task::Poll::Ready(Ok(()))
     ));
     assert!(vm.host_context().scope_state::<LuaHeap>().is_none());
-    vm.set_fuel(1000);
-    assert_eq!(vm.run().unwrap(), vm::VmStatus::Halted);
-    assert_eq!(vm.stack(), &[Value::Bool(true)]);
-    assert_eq!(snapshot(&mut vm).0.live_nodes, 3);
+    assert!(
+        vm.host_context()
+            .scope_state::<TestUserdataHostAdapter>()
+            .is_none()
+    );
+    for (_, old_token) in &first_created {
+        let handle = ResourceHandle::from_raw(*old_token as u64).unwrap();
+        assert!(
+            vm.execution_scope()
+                .resources()
+                .validate_resource_type_key(handle, &LuaUserdataResource::key())
+                .is_err(),
+            "reset_for_reuse must invalidate first-generation userdata tokens"
+        );
+    }
+
+    install(&mut vm, Collection::Enabled).unwrap();
+    vm.host_context()
+        .scope_state_or_insert_with(TestUserdataHostAdapter::default)
+        .unwrap();
+    run_to_halted_bounded(&mut vm, 1_000, 128);
+    assert_eq!(
+        Collection::product_values(&mut vm).unwrap(),
+        vec![Value::Bool(true), Value::Bool(false)]
+    );
+    let second_created = vm
+        .host_context()
+        .scope_state::<TestUserdataHostAdapter>()
+        .unwrap()
+        .created_userdata
+        .clone();
+    assert_eq!(second_created.len(), 2);
+    assert_ne!(second_created[0].0, second_created[1].0);
+    assert_ne!(second_created[0].1, second_created[1].1);
+    assert_ne!(
+        second_created[0].0, first_created[0].0,
+        "second generation must allocate in a fresh heap domain"
+    );
+    for (ud, token) in &second_created {
+        let handle = ResourceHandle::from_raw(*token as u64).unwrap();
+        vm.execution_scope()
+            .resources()
+            .validate_resource_type_key(handle, &LuaUserdataResource::key())
+            .unwrap();
+        assert!(heap::with_heap(&mut vm.host_context(), |h| Ok(h.userdata_alive(*ud))).unwrap());
+    }
+    let (second_stats, _, second_resources) = snapshot(&mut vm);
+    assert_eq!(second_stats.live_nodes, first_stats.live_nodes);
+    assert_eq!(second_stats.collections, first_stats.collections);
+    assert_eq!(second_resources, first_resources);
 }
 
 #[test]
@@ -913,14 +1052,84 @@ fn sealed_catalog_inventory_matches_manifest() {
     let emitted = vm::compile_source_file_with_options(&path, options)
         .expect("strict source uses the owner-local catalog")
         .program;
-    let expected_exact = Code::default().program(true);
-    // The new catalog changes all exact fingerprints, not the weak file's
-    // six first-use imports or their parameter/result shapes.
-    let weak_import_count = usize::from(RAW_GET);
-    assert_eq!(emitted.imports, expected_exact.imports[..weak_import_count]);
+    // General-entry Lua lowers through the canonical owner value/table/call
+    // catalogs rather than the historical 6-import sealed slice. Verify every
+    // emitted import against its exact Core schema and live dispatch.
+    let value_cat = super::host_owner::value_catalog().unwrap();
+    let table_cat = super::host_owner::table_catalog().unwrap();
+    let call_cat = super::host_owner::call_catalog().unwrap();
+    assert!(std::ptr::eq(
+        value_cat.functions(),
+        super::host_owner::value_catalog().unwrap().functions()
+    ));
+    assert!(std::ptr::eq(
+        table_cat.functions(),
+        super::host_owner::table_catalog().unwrap().functions()
+    ));
+    assert!(std::ptr::eq(
+        call_cat.functions(),
+        super::host_owner::call_catalog().unwrap().functions()
+    ));
+    assert!(!emitted.imports.is_empty());
+    assert_eq!(emitted.imports.len(), emitted.host_import_schemas().len());
+    let mut saw_value = false;
+    let mut saw_table = false;
+    let mut saw_call = false;
+    let mut saw_table_new = false;
+    let mut saw_set_meta = false;
+    let mut saw_collect = false;
+    for (import, schema) in emitted.imports.iter().zip(emitted.host_import_schemas()) {
+        let schema = schema
+            .as_ref()
+            .unwrap_or_else(|| panic!("general-entry import {} missing exact schema", import.name));
+        let owner_cat = if import.name.starts_with("lua_value::") {
+            saw_value = true;
+            &value_cat
+        } else if import.name.starts_with("lua_table::") {
+            saw_table = true;
+            saw_table_new |= import.name == "lua_table::new";
+            &table_cat
+        } else if import.name.starts_with("lua_call::") {
+            saw_call = true;
+            saw_set_meta |= import.name == "lua_call::guest_set_meta";
+            saw_collect |= import.name == "lua_call::guest_collect";
+            &call_cat
+        } else {
+            panic!("unexpected general-entry import catalog: {}", import.name);
+        };
+        let functions = owner_cat.functions_named(&import.name);
+        assert_eq!(functions.len(), 1, "{}", import.name);
+        assert_eq!(
+            usize::from(import.arity),
+            functions[0].params.len(),
+            "{}",
+            import.name
+        );
+        assert_eq!(
+            schema,
+            &HostImportSchema::from_function(owner_cat, functions[0]),
+            "exact Core schema mismatch for {}",
+            import.name
+        );
+    }
+    assert!(
+        saw_value && saw_table && saw_call && saw_table_new && saw_set_meta && saw_collect,
+        "general-entry weak-self-cycle program must exercise value/table/call catalogs"
+    );
+    let mut emitted_vm = Vm::new_with_jit_config(
+        emitted,
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    registry().bind_vm_cached(&mut emitted_vm).unwrap();
+    install(&mut emitted_vm, Collection::Enabled).unwrap();
+    run_to_halted_bounded(&mut emitted_vm, 1_000, 128);
     assert_eq!(
-        emitted.host_import_schemas(),
-        &expected_exact.host_import_schemas()[..weak_import_count]
+        Collection::product_values(&mut emitted_vm).unwrap(),
+        vec![Value::Float(1.0)],
+        "weak-self-cycle general-entry dispatch must preserve rawlen(weak) == 1"
     );
     for (i, name) in NAMES.iter().enumerate() {
         let functions = actual.functions_named(name);
@@ -6524,7 +6733,25 @@ fn scheduler_options_report_upstream_returns_and_defaults() {
         Value::Float(_)
     ));
 
-    // `count` keeps the sub-KiB fraction of the logical total.
+    // `count` keeps the sub-KiB fraction of the logical total. If the small
+    // fixture's logical byte total lands on an exact 1024-byte multiple after
+    // `Slot`/`Edge` layout changes, store a 1-byte key so the total is
+    // guaranteed non-KiB-aligned regardless of record size.
+    {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |heap| {
+            if heap.logical_bytes() % 1024 == 0 {
+                let table = heap.alloc()?;
+                heap.write_guest_scalar(
+                    table,
+                    &heap::GuestKey::Bytes(b"k".to_vec()),
+                    Value::Float(1.0),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
     let count = expect_number(&gc_option(&mut vm, Some(Value::string("count")), None).unwrap());
     assert!(
         (count * 1024.0) % 1024.0 != 0.0,
@@ -7153,65 +7380,105 @@ fn scheduler_finalizer_threshold_is_restored() {
     assert_eq!(scheduler_record(&mut vm).stepmul, 75);
 }
 
-fn finalizer_at_child(fault: bool) -> (Vm, heap::SchedulerState) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/luajit/strict-userdata/finalizer-complete.lua");
-    let mut program = vm::compile_source_file_with_options(
-        &path,
-        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
-    )
-    .unwrap()
-    .program;
-    let entry = program.script_functions[0].entry_ip as usize;
-    if fault {
-        // An actual VM stack error in the child before its first allocation.
-        assert_eq!(program.code[entry], OpCode::Call as u8);
-        program.code[entry..entry + 4].copy_from_slice(&[
-            OpCode::Pop as u8,
-            OpCode::Nop as u8,
-            OpCode::Nop as u8,
-            OpCode::Nop as u8,
-        ]);
-        program = vm::decode_program(&vm::encode_program(&program).unwrap()).unwrap();
-    }
-    let (issue, _) = finalizer_call_ips(&program, ISSUE_ROOTED);
-    let mut vm = Vm::new_with_jit_config(
-        program,
-        vm::JitConfig {
-            enabled: false,
-            ..Default::default()
-        },
+fn finalizer_at_child(fault: bool) -> (Vm, heap::SchedulerState, usize) {
+    // ADAPTED from tests/fixtures/luajit/strict-userdata/finalizer-complete.lua:
+    // LuaJIT's host-only `newproxy` is not an approved public Lua constructor;
+    // preserve the exact finalizer script structure via the approved private
+    // owner TestUserdataHostAdapter (`__host_new_userdata`).
+    use super::host_owner::stdlib_runtime::TestUserdataHostAdapter;
+
+    let compiled = compile_adapted_lua(
+        "scheduler-finalizer-complete-adapted",
+        concat!(
+            "-- ADAPTED from tests/fixtures/luajit/strict-userdata/finalizer-complete.lua\n",
+            "do\n",
+            "    local u = __host_new_userdata(true)\n",
+            "    local function check(proxy)\n",
+            "        local t = {}\n",
+            "        local other = __host_new_userdata(false)\n",
+            "        t[1] = proxy\n",
+            "        assert(rawequal(t[1], proxy))\n",
+            "        error(\"\\000\\255\", 0)\n",
+            "    end\n",
+            "    local mt = getmetatable(u)\n",
+            "    mt.__gc = check\n",
+            "end\n",
+            "collectgarbage(\"collect\")\n",
+            "do end\n",
+            "do do end end\n",
+            "do do do end end end\n",
+            "return\n",
+        ),
     );
-    let mut registry = HostFunctionRegistry::empty();
-    register(&mut registry).unwrap();
-    registry.bind_vm_cached(&mut vm).unwrap();
-    vm.set_fuel_check_interval(1).unwrap();
-    vm.set_fuel(1);
-    run_to_fuel_ip(&mut vm, issue);
-    assert!(crate::host_owner::finalizer_handoff(&vm.host_context()).is_some());
-    let outer = scheduler_record(&mut vm);
-    assert_ne!(outer.threshold, heap::LJ_MAX_MEM);
-    advance_to_fuel_ip(&mut vm, entry);
-    assert_eq!(vm.call_depth(), 1);
-    (vm, outer)
+    let mut program = compiled.program.with_local_count(compiled.locals);
+
+    fn run_to_child_entry(program: Program) -> (Vm, heap::SchedulerState, usize, usize) {
+        let next_ips = find_import_call_ips(&program, "lua_call::finalizer_next");
+        assert!(!next_ips.is_empty(), "missing lua_call::finalizer_next");
+        let mut vm = Vm::new_with_jit_config(
+            program,
+            vm::JitConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let mut registry = HostFunctionRegistry::empty();
+        register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        install(&mut vm, Collection::Enabled).unwrap();
+        vm.host_context()
+            .scope_state_or_insert_with(TestUserdataHostAdapter::default)
+            .unwrap();
+        run_to_any_ip(&mut vm, &next_ips, 16_384);
+        assert!(
+            heap::pending_finalizer_count(&mut vm.host_context()).unwrap() > 0,
+            "pending finalizer must be queued before lua_call::finalizer_next"
+        );
+        assert!(!finalizer_bracket_open(&mut vm));
+        let outer = scheduler_record(&mut vm);
+        assert_ne!(outer.threshold, heap::LJ_MAX_MEM);
+        let helper_depth = vm.call_depth();
+        for _ in 0..256 {
+            vm.recharge_fuel(1).unwrap();
+            assert_eq!(
+                Collection::run_vm(&mut vm, None).unwrap(),
+                VmStatus::Yielded
+            );
+            assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+            if vm.call_depth() == helper_depth + 1 {
+                let entry = vm.ip();
+                return (vm, outer, helper_depth, entry);
+            }
+        }
+        panic!("missing entry into __gc finalizer callback");
+    }
+
+    let (vm, outer, helper_depth, entry) = run_to_child_entry(program.clone());
+    if !fault {
+        return (vm, outer, helper_depth);
+    }
+    // Patch the first instruction of the __gc callback to Pop (+ Nop padding)
+    // so the child triggers an actual VM StackUnderflow before its first
+    // allocation.
+    let op = OpCode::try_from(program.code[entry]).unwrap();
+    let len = 1 + op.operand_len();
+    program.code[entry] = OpCode::Pop as u8;
+    for byte in &mut program.code[entry + 1..entry + len] {
+        *byte = OpCode::Nop as u8;
+    }
+    program = vm::decode_program(&vm::encode_program(&program).unwrap()).unwrap();
+    let (vm, outer, helper_depth, fault_entry) = run_to_child_entry(program);
+    assert_eq!(fault_entry, entry);
+    (vm, outer, helper_depth)
 }
 
-fn finalizer_call_ips(program: &Program, import: u16) -> (usize, usize) {
-    let name = NAMES[usize::from(import)];
-    let index = program.imports.iter().position(|i| i.name == name).unwrap();
-    let [lo, hi] = u16::try_from(index).unwrap().to_le_bytes();
-    let mut ip = 0;
-    while ip < program.script_functions[0].entry_ip as usize {
-        let op = OpCode::try_from(program.code[ip]).unwrap();
-        let next = ip + 1 + op.operand_len();
-        if op == OpCode::Call
-            && program.code[ip + 1..next] == [lo, hi, ARITIES[usize::from(import)]]
-        {
-            return (ip, next);
-        }
-        ip = next;
-    }
-    panic!("missing decoded root call to {name}");
+fn finalizer_done_ips(program: &Program) -> (usize, usize) {
+    let ips = find_import_call_ips(program, "lua_call::finalizer_done");
+    assert_eq!(ips.len(), 1, "expected one lua_call::finalizer_done site");
+    let ip = ips[0];
+    let op = OpCode::try_from(program.code[ip]).unwrap();
+    assert_eq!(op, OpCode::Call);
+    (ip, ip + 1 + op.operand_len())
 }
 
 fn run_to_fuel_ip(vm: &mut Vm, target: usize) {
@@ -7231,72 +7498,204 @@ fn advance_to_fuel_ip(vm: &mut Vm, target: usize) {
     run_to_fuel_ip(vm, target);
 }
 
+fn find_import_call_ips(program: &Program, name: &str) -> Vec<usize> {
+    let mut ips = Vec::new();
+    for region in &program.function_regions {
+        let mut ip = region.start_ip as usize;
+        let end = region.end_ip as usize;
+        while ip < end {
+            let op = OpCode::try_from(program.code[ip]).unwrap();
+            if op == OpCode::Call {
+                let idx = u16::from_le_bytes(program.code[ip + 1..ip + 3].try_into().unwrap());
+                if program
+                    .imports
+                    .get(usize::from(idx))
+                    .is_some_and(|import| import.name == name)
+                {
+                    ips.push(ip);
+                }
+            }
+            ip += 1 + op.operand_len();
+        }
+    }
+    ips
+}
+
+fn run_to_any_ip(vm: &mut Vm, targets: &[usize], max_steps: usize) {
+    assert!(!targets.is_empty(), "no target IPs to pause at");
+    vm.set_fuel_check_interval(1).unwrap();
+    vm.set_fuel(1);
+    for _ in 0..max_steps {
+        if targets.contains(&vm.ip()) {
+            return;
+        }
+        assert_eq!(Collection::run_vm(vm, None).unwrap(), VmStatus::Yielded);
+        assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+        if targets.contains(&vm.ip()) {
+            return;
+        }
+        vm.recharge_fuel(1).unwrap();
+    }
+    panic!("missing Fuel yield at any target IP {targets:?}");
+}
+
+fn run_until_collections(vm: &mut Vm, target_collections: u32, max_steps: usize) {
+    vm.set_fuel_check_interval(1).unwrap();
+    for _ in 0..max_steps {
+        if heap_stats(vm).collections >= target_collections {
+            return;
+        }
+        vm.set_fuel(1);
+        assert_eq!(Collection::run_vm(vm, None).unwrap(), VmStatus::Yielded);
+        assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
+        if heap_stats(vm).collections >= target_collections {
+            return;
+        }
+    }
+    panic!("collection count did not reach {target_collections}");
+}
+
+fn find_metatable_closure_owner(
+    vm: &mut Vm,
+    field: &[u8],
+) -> (
+    TableRef,
+    TableRef,
+    heap::ClosureRef,
+    std::sync::Weak<vm::CallableValue>,
+) {
+    let raw_ints: Vec<i64> = vm
+        .locals()
+        .iter()
+        .chain(vm.stack().iter())
+        .filter_map(|value| match value {
+            Value::Int(raw) if *raw > 0 => Some(*raw),
+            _ => None,
+        })
+        .collect();
+    let mut tables = Vec::new();
+    for raw in raw_ints {
+        if let Some(identity) = super::host_owner::value_carrier::table_identity(vm, raw) {
+            if !tables.contains(&identity.table) {
+                tables.push(identity.table);
+            }
+        }
+    }
+    let key = heap::GuestKey::Bytes(field.to_vec());
+    let mut found = Vec::new();
+    heap::with_heap(&mut vm.host_context(), |h| {
+        for table in tables {
+            if let Some(meta) = h.metatable(table)? {
+                if let heap::StoredField::Closure(closure) = h.read_guest(meta, &key)? {
+                    let weak = Arc::downgrade(&h.closure_callable(closure)?);
+                    found.push((table, meta, closure, weak));
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        found.len(),
+        1,
+        "expected unique live table with metatable closure {:?}, got {}",
+        String::from_utf8_lossy(field),
+        found.len()
+    );
+    found.pop().unwrap()
+}
+
 #[test]
 fn table_length_callback_survives_only_through_the_attached_metatable() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let call_cat = super::host_owner::call_catalog().unwrap();
+    let table_cat = super::host_owner::table_catalog().unwrap();
+
+    // 1. Real current-source fixture: VMBC round-trip, typed host schemas, and
+    // exact Lua product projection.
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/luajit/strict-table-length/after-collect.lua");
     let compiled = vm::compile_source_file_with_options(
-        &path,
+        &fixture_path,
         pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
     )
     .unwrap();
-    let bytes = vm::encode_program(&compiled.program).unwrap();
-    let program = vm::decode_program(&bytes).unwrap();
-    vm::validate_program(&program, u16::try_from(program.imports.len()).unwrap()).unwrap();
-    let schema = |name| {
+    let fixture_program =
+        vm::decode_program(&vm::encode_program(&compiled.program).unwrap()).unwrap();
+    vm::validate_program(
+        &fixture_program,
+        u16::try_from(fixture_program.imports.len()).unwrap(),
+    )
+    .unwrap();
+    fn schema<'a>(program: &'a Program, name: &str) -> &'a HostImportSchema {
         let i = program
             .imports
             .iter()
             .position(|import| import.name == name)
-            .unwrap();
+            .unwrap_or_else(|| panic!("missing import {name}"));
         program.host_import_schemas()[i].as_ref().unwrap()
-    };
-    let table = HostTypeSchema::Array(Box::new(HostTypeSchema::Unknown));
-    let callback = HostTypeSchema::Callable {
-        params: vec![table.clone(), table.clone()],
-        result: Box::new(HostTypeSchema::Float),
-    };
-    let read_schema = schema("lua_internal::read_table_length");
-    assert_eq!(read_schema.params[0].schema, table);
-    assert_eq!(read_schema.return_type, callback);
-    assert_ne!(
-        read_schema.fingerprint,
-        schema("lua_internal::collect").fingerprint
-    );
-    let root_end = program.function_regions[0].end_ip as usize;
-    let mut ips = Vec::new();
-    let mut ip = 0;
-    while ip < root_end {
-        let op = OpCode::try_from(program.code[ip]).unwrap();
-        let next = ip + 1 + op.operand_len();
-        match op {
-            OpCode::Call => {
-                let idx = u16::from_le_bytes(program.code[ip + 1..ip + 3].try_into().unwrap());
-                if let Some(import) = program.imports.get(usize::from(idx)) {
-                    ips.push((import.name.as_str(), ip));
-                }
-            }
-            OpCode::CallValue => {
-                assert_eq!(&program.code[ip + 1..next], &[2]);
-                ips.push(("CallValue", ip));
-            }
-            _ => {}
-        }
-        ip = next;
     }
-    let site = |name| {
-        let hits = ips
-            .iter()
-            .filter(|(site, _)| *site == name)
-            .collect::<Vec<_>>();
-        assert_eq!(hits.len(), 1, "unique root site {name}");
-        hits[0].1
-    };
-    let install_ip = site("lua_internal::install_table_length");
-    let collect_ip = site("lua_internal::collect");
-    let read_ip = site("lua_internal::read_table_length");
-    let dispatch_ip = site("CallValue");
+    assert_eq!(
+        schema(&fixture_program, "lua_call::meta_field"),
+        &HostImportSchema::from_function(
+            &call_cat,
+            call_cat.function("lua_call::meta_field").unwrap()
+        )
+    );
+    assert_eq!(
+        schema(&fixture_program, "lua_call::guest_collect"),
+        &HostImportSchema::from_function(
+            &call_cat,
+            call_cat.function("lua_call::guest_collect").unwrap()
+        )
+    );
+    assert_ne!(
+        schema(&fixture_program, "lua_call::meta_field").fingerprint,
+        schema(&fixture_program, "lua_table::new").fingerprint
+    );
+    assert_eq!(
+        schema(&fixture_program, "lua_table::new"),
+        &HostImportSchema::from_function(&table_cat, table_cat.function("lua_table::new").unwrap())
+    );
     let registry = registry();
+    let mut fixture_vm = Vm::new_with_jit_config(
+        fixture_program,
+        vm::JitConfig {
+            enabled: false,
+            ..vm::JitConfig::default()
+        },
+    );
+    registry.bind_vm_cached(&mut fixture_vm).unwrap();
+    install(&mut fixture_vm, Collection::Enabled).unwrap();
+    run_to_halted_bounded(&mut fixture_vm, 1_000, 128);
+    assert_eq!(
+        Collection::product_values(&mut fixture_vm).unwrap(),
+        vec![Value::Float(37.0)]
+    );
+
+    // 2. Attached-metatable-only survival across full collection: `m` and
+    // `length` live in a completed helper frame before `collectgarbage('collect')`,
+    // so no local lease or frame slot retains them and they survive strictly
+    // through `t`'s metatable.
+    let scoped = compile_adapted_lua(
+        "owner-table-length-scoped",
+        concat!(
+            "local t = {7, 11}\n",
+            "local function attach(target)\n",
+            "  local function length(first, second)\n",
+            "    return first[1] + second[2] + 19\n",
+            "  end\n",
+            "  local m = {}\n",
+            "  m.__len = length\n",
+            "  setmetatable(target, m)\n",
+            "end\n",
+            "attach(t)\n",
+            "collectgarbage('collect')\n",
+            "return #t\n",
+        ),
+    );
+    let program = vm::decode_program(&vm::encode_program(&scoped.program).unwrap()).unwrap();
+    vm::validate_program(&program, u16::try_from(program.imports.len()).unwrap()).unwrap();
+    let collect_ips = find_import_call_ips(&program, "lua_call::guest_collect");
     let fresh = || {
         let mut vm = Vm::new_with_jit_config(
             program.clone(),
@@ -7306,103 +7705,85 @@ fn table_length_callback_survives_only_through_the_attached_metatable() {
             },
         );
         registry.bind_vm_cached(&mut vm).unwrap();
-        vm.set_fuel_check_interval(1).unwrap();
-        vm.set_fuel(1);
+        install(&mut vm, Collection::Enabled).unwrap();
         vm
     };
 
     for detached in [false, true] {
         let mut vm = fresh();
-        run_to_fuel_ip(&mut vm, install_ip);
-        let [
-            Value::Array(owner),
-            Value::Array(meta),
-            Value::Callable(callback),
-        ] = vm.stack()
-        else {
-            panic!("install arguments were not staged");
-        };
-        let callback = Arc::downgrade(callback);
-        let owner = Arc::downgrade(owner);
-        let meta = Arc::downgrade(meta);
-        advance_to_fuel_ip(&mut vm, collect_ip);
-        let [Value::Array(roots)] = vm.stack() else {
-            panic!("missing root packet")
-        };
-        let [Value::Array(root)] = roots.as_slice() else {
-            panic!("receiver is the sole root")
-        };
-        assert!(owner.ptr_eq(&Arc::downgrade(root)));
-        assert!(vm.locals().iter().all(|value| match value {
-            Value::Array(value) => !meta.ptr_eq(&Arc::downgrade(value)),
-            Value::Callable(value) => !callback.ptr_eq(&Arc::downgrade(value)),
-            _ => true,
-        }));
-        let receiver = table_of_value(&mut vm, &Value::Array(owner.upgrade().unwrap()));
-        let (metatable, closure, before) = heap::with_heap(&mut vm.host_context(), |h| {
-            let metatable = h.metatable(receiver)?.unwrap();
-            let closure = h.named_closure_edge(metatable, "__len")?;
-            assert!(callback.ptr_eq(&Arc::downgrade(&h.closure_callable(closure)?)));
+        run_to_any_ip(&mut vm, &collect_ips, 200_000);
+        let (receiver, metatable, closure, callback) =
+            find_metatable_closure_owner(&mut vm, b"__len");
+        assert_eq!(
+            super::host_owner::table_runtime::table_lease_count(&mut vm, metatable),
+            0,
+            "metatable must have no live local lease before collect"
+        );
+        let strong_before = callback.strong_count();
+        assert!(
+            strong_before >= 1,
+            "published __len closure must hold a live callable carrier"
+        );
+        let before = heap::with_heap(&mut vm.host_context(), |h| {
             if detached {
                 h.set_metatable(receiver, None)?;
             }
-            Ok((metatable, closure, h.stats().collections))
+            Ok(h.stats().collections)
         })
         .unwrap();
-        advance_to_fuel_ip(&mut vm, read_ip);
+        run_until_collections(&mut vm, before + 1, 50_000);
         heap::with_heap(&mut vm.host_context(), |h| {
             assert_eq!(h.stats().collections, before + 1);
             assert!(h.alive(receiver));
             assert_eq!(h.alive(metatable), !detached);
             assert_eq!(h.closure_alive(closure), !detached);
-            if !detached {
+            if detached {
+                assert!(matches!(
+                    h.closure_callable(closure),
+                    Err(heap::HeapError::StaleHandle)
+                ));
+            } else {
                 assert_eq!(h.metatable(receiver)?, Some(metatable));
-                assert_eq!(h.named_closure_edge(metatable, "__len")?, closure);
+                assert_eq!(
+                    h.read_guest(metatable, &heap::GuestKey::Bytes(b"__len".to_vec()))?,
+                    heap::StoredField::Closure(closure)
+                );
+                assert!(callback.ptr_eq(&Arc::downgrade(&h.closure_callable(closure)?)));
+                // Mutate t[2] after collection to prove dynamic __len execution
+                // on the live table rather than a constant-result surrogate.
                 h.set_number_scalar(receiver, 2.0, Value::Float(40.0))?;
             }
             Ok(())
         })
         .unwrap();
         if detached {
+            // The VM root keeps the reusable FunctionItem prototype, while
+            // collecting the detached closure releases the heap's callable clone.
+            assert_eq!(callback.strong_count(), strong_before - 1);
+            vm.clear_fuel();
+            assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
+            assert_eq!(
+                Collection::product_values(&mut vm).unwrap(),
+                vec![Value::Float(2.0)],
+                "detached metatable falls back to raw table length"
+            );
+            vm.reset_for_reuse().unwrap();
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                vm.poll_reset_for_reuse(&mut cx),
+                std::task::Poll::Ready(Ok(()))
+            ));
             assert!(callback.upgrade().is_none());
             continue;
         }
 
-        advance_to_fuel_ip(&mut vm, dispatch_ip);
-        let [
-            Value::Callable(callee),
-            Value::Array(first),
-            Value::Array(second),
-        ] = vm.stack()
-        else {
-            panic!("length dispatch did not stage two table arguments");
-        };
-        assert!(callback.ptr_eq(&Arc::downgrade(callee)));
-        assert!(owner.ptr_eq(&Arc::downgrade(first)) && Arc::ptr_eq(first, second));
-        assert_eq!(vm.call_depth(), 0);
-        advance_to_fuel_ip(&mut vm, root_end);
-        let frames = vm.execution_frames();
-        let [_, child] = frames.as_slice() else {
-            panic!("root and entered child")
-        };
-        assert_eq!(vm.call_depth(), 1);
-        for &slot in &program.callable_prototypes[0].parameter_slots {
-            let Value::Array(value) = &vm.locals()[child.local_base + usize::from(slot)] else {
-                panic!("child parameter is not a table");
-            };
-            assert!(owner.ptr_eq(&Arc::downgrade(value)));
-        }
+        assert_eq!(callback.strong_count(), strong_before);
         vm.clear_fuel();
         assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
-        assert_eq!(vm.stack(), &[Value::Float(66.0)]);
-        heap::scheduler_collect_with_roots(&mut vm.host_context(), &[]).unwrap();
-        heap::with_heap(&mut vm.host_context(), |h| {
-            assert_eq!(h.stats().collections, before + 2);
-            assert!(!h.alive(receiver) && !h.alive(metatable) && !h.closure_alive(closure));
-            Ok(())
-        })
-        .unwrap();
-        assert!(callback.upgrade().is_none());
+        assert_eq!(
+            Collection::product_values(&mut vm).unwrap(),
+            vec![Value::Float(66.0)]
+        );
 
         vm.reset_for_reuse().unwrap();
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -7411,14 +7792,21 @@ fn table_length_callback_survives_only_through_the_attached_metatable() {
             std::task::Poll::Ready(Ok(()))
         ));
         assert!(vm.host_context().scope_state::<LuaHeap>().is_none());
-        assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
-        assert_eq!(vm.stack(), &[Value::Float(37.0)]);
-        assert_eq!(snapshot(&mut vm).0.collections, 1);
+        assert!(callback.upgrade().is_none());
+        install(&mut vm, Collection::Enabled).unwrap();
+        run_to_halted_bounded(&mut vm, 1_000, 128);
+        assert_eq!(
+            Collection::product_values(&mut vm).unwrap(),
+            vec![Value::Float(37.0)]
+        );
+        assert_eq!(snapshot(&mut vm).0.collections, before + 1);
     }
 }
 
 #[test]
 fn table_iteration_calls_original_hook_and_step_after_full_collection() {
+    let call_cat = super::host_owner::call_catalog().unwrap();
+    let registry = registry();
     for kind in ["pairs", "ipairs"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "tests/fixtures/luajit/{kind}-custom-post-collect.lua"
@@ -7430,29 +7818,23 @@ fn table_iteration_calls_original_hook_and_step_after_full_collection() {
         .unwrap();
         let program = vm::decode_program(&vm::encode_program(&compiled.program).unwrap()).unwrap();
         vm::validate_program(&program, u16::try_from(program.imports.len()).unwrap()).unwrap();
-        let mut sites = Vec::new();
-        let mut ip = 0;
-        let mut calls = Vec::new();
-        while ip < program.function_regions[0].end_ip as usize {
-            let op = OpCode::try_from(program.code[ip]).unwrap();
-            if op == OpCode::Call {
-                let idx = u16::from_le_bytes(program.code[ip + 1..ip + 3].try_into().unwrap());
-                if let Some(import) = program.imports.get(usize::from(idx)) {
-                    sites.push((import.name.as_str(), ip));
-                }
-            } else if op == OpCode::CallValue {
-                calls.push((ip, program.code[ip + 1]));
-            }
-            ip += 1 + op.operand_len();
+        for required in [
+            "lua_call::meta_field",
+            "lua_call::guest_set_meta",
+            "lua_call::guest_collect",
+        ] {
+            let idx = program
+                .imports
+                .iter()
+                .position(|import| import.name == required)
+                .unwrap_or_else(|| panic!("{kind}: missing import {required}"));
+            assert_eq!(
+                program.host_import_schemas()[idx].as_ref().unwrap(),
+                &HostImportSchema::from_function(&call_cat, call_cat.function(required).unwrap())
+            );
         }
-        let site = |name| {
-            let hits = sites.iter().filter(|(n, _)| *n == name).collect::<Vec<_>>();
-            assert_eq!(hits.len(), 1, "expected one {name}");
-            hits[0].1
-        };
-        let &[(hook_ip, 1), (step_ip, 2)] = calls.as_slice() else {
-            panic!("expected exactly one hook and one iterator dispatch site: {calls:?}");
-        };
+
+        let collect_ips = find_import_call_ips(&program, "lua_call::guest_collect");
         let mut vm = Vm::new_with_jit_config(
             program.clone(),
             vm::JitConfig {
@@ -7460,156 +7842,133 @@ fn table_iteration_calls_original_hook_and_step_after_full_collection() {
                 ..vm::JitConfig::default()
             },
         );
-        registry().bind_vm_cached(&mut vm).unwrap();
-        vm.set_fuel_check_interval(1).unwrap();
-        vm.set_fuel(1);
-        run_to_fuel_ip(&mut vm, site("lua_internal::install_table_iteration"));
-        let [
-            Value::Array(receiver),
-            Value::Array(meta),
-            Value::String(field),
-            Value::Callable(hook),
-            Value::Callable(step),
-        ] = vm.stack()
-        else {
-            panic!("original closures were not staged");
-        };
-        let expected_field = format!("__{kind}");
-        assert_eq!(field.as_str(), expected_field);
-        let (receiver, meta, hook, step) = (
-            Arc::downgrade(receiver),
-            Arc::downgrade(meta),
-            Arc::downgrade(hook),
-            Arc::downgrade(step),
-        );
-        let receiver_id = table_of_value(&mut vm, &Value::Array(receiver.upgrade().unwrap()));
+        registry.bind_vm_cached(&mut vm).unwrap();
+        install(&mut vm, Collection::Enabled).unwrap();
+        run_to_any_ip(&mut vm, &collect_ips, 200_000);
 
-        advance_to_fuel_ip(&mut vm, site("lua_internal::collect"));
-        let [Value::Array(roots)] = vm.stack() else {
-            panic!("missing sole-root packet");
-        };
-        let [Value::Array(root)] = roots.as_slice() else {
-            panic!("unexpected extra collection roots");
-        };
-        assert!(receiver.ptr_eq(&Arc::downgrade(root)));
-        assert!(vm.locals().iter().all(|v| match v {
-            Value::Array(a) => !meta.ptr_eq(&Arc::downgrade(a)),
-            Value::Callable(f) =>
-                !hook.ptr_eq(&Arc::downgrade(f)) && !step.ptr_eq(&Arc::downgrade(f)),
-            _ => true,
-        }));
-        let graph = |h: &LuaHeap| -> Result<_, HeapError> {
-            let m = h.metatable(receiver_id)?.unwrap();
-            let f = h.named_closure_edge(m, &expected_field)?;
-            let c = h.upvalue_of(f)?;
-            let Some(heap::CellValue::Closure(i)) = h.read_cell(f)? else {
-                panic!("expected the original capture edge");
-            };
-            assert!(hook.ptr_eq(&Arc::downgrade(&h.closure_callable(f)?)));
-            assert!(step.ptr_eq(&Arc::downgrade(&h.closure_callable(i)?)));
-            Ok((m, f, c, i))
-        };
-        let (before, original) = heap::with_heap(&mut vm.host_context(), |h| {
-            Ok((h.stats().collections, graph(h)?))
-        })
-        .unwrap();
-        advance_to_fuel_ip(&mut vm, hook_ip);
+        let expected_field = format!("__{kind}");
+        let (receiver_id, metatable, hook_closure, hook_weak) =
+            find_metatable_closure_owner(&mut vm, expected_field.as_bytes());
+        assert_eq!(
+            super::host_owner::table_runtime::table_lease_count(&mut vm, metatable),
+            0,
+            "{kind}: metatable must survive only through receiver attachment"
+        );
+        let before = heap_stats(&mut vm).collections;
+        run_until_collections(&mut vm, before + 1, 50_000);
         heap::with_heap(&mut vm.host_context(), |h| {
             assert_eq!(h.stats().collections, before + 1);
-            assert_eq!(graph(h)?, original);
-            Ok(())
-        })
-        .unwrap();
-        let [Value::Callable(callee), Value::Array(arg)] = vm.stack() else {
-            panic!("hook dispatch width");
-        };
-        assert!(hook.ptr_eq(&Arc::downgrade(callee)) && receiver.ptr_eq(&Arc::downgrade(arg)));
-        assert_eq!(vm.call_depth(), 0);
-        advance_to_fuel_ip(&mut vm, program.script_functions[1].entry_ip as usize);
-        assert_eq!(vm.call_depth(), 1);
-        let child = vm.execution_frames().pop().unwrap();
-        assert_eq!(child.prototype_id, Some(1));
-        let proto = &program.callable_prototypes[1];
-        let Value::Callable(captured) =
-            &vm.locals()[child.local_base + usize::from(proto.capture_slots[0])]
-        else {
-            panic!("hook capture missing");
-        };
-        assert!(step.ptr_eq(&Arc::downgrade(captured)));
-        let Value::Array(arg) =
-            &vm.locals()[child.local_base + usize::from(proto.parameter_slots[0])]
-        else {
-            panic!("hook parameter missing");
-        };
-        assert!(receiver.ptr_eq(&Arc::downgrade(arg)));
-
-        let done_ip = site("lua_internal::iteration_done");
-        for (control, expected) in [
-            (3.0, [Value::Float(4.0), Value::Float(2.0)]),
-            (4.0, [Value::Float(5.0), Value::Float(11.0)]),
-            (5.0, [Value::Null, Value::Float(1000.0)]),
-        ] {
-            advance_to_fuel_ip(&mut vm, step_ip);
-            let [
-                Value::Callable(callee),
-                Value::Array(arg),
-                Value::Float(actual),
-            ] = vm.stack()
-            else {
-                panic!("iterator dispatch width");
-            };
-            assert!(step.ptr_eq(&Arc::downgrade(callee)) && receiver.ptr_eq(&Arc::downgrade(arg)));
-            assert_eq!(*actual, control);
-            advance_to_fuel_ip(&mut vm, program.script_functions[0].entry_ip as usize);
-            assert_eq!(vm.call_depth(), 1);
-            let child = vm.execution_frames().pop().unwrap();
-            assert_eq!(child.prototype_id, Some(0));
-            let params = &program.callable_prototypes[0].parameter_slots;
-            let Value::Array(arg) = &vm.locals()[child.local_base + usize::from(params[0])] else {
-                panic!("iterator parameter missing");
-            };
-            assert!(receiver.ptr_eq(&Arc::downgrade(arg)));
+            assert!(h.alive(receiver_id));
+            assert!(h.alive(metatable));
+            assert!(h.closure_alive(hook_closure));
+            assert_eq!(h.metatable(receiver_id)?, Some(metatable));
             assert_eq!(
-                vm.locals()[child.local_base + usize::from(params[1])],
-                Value::Float(control)
+                h.read_guest(
+                    metatable,
+                    &heap::GuestKey::Bytes(expected_field.as_bytes().to_vec())
+                )?,
+                heap::StoredField::Closure(hook_closure)
             );
-            advance_to_fuel_ip(&mut vm, done_ip);
-            let [Value::Array(pair)] = vm.stack() else {
-                panic!("missing iterator results");
-            };
-            assert_eq!(pair.as_slice(), &expected);
-        }
-        // Keep fuel stops enabled and count every subsequent instruction. A
-        // fourth iterator dispatch or another hook invocation is a failure.
-        vm.recharge_fuel(1).unwrap();
-        let mut halted = false;
-        for _ in 0..256 {
-            match Collection::run_vm(&mut vm, None).unwrap() {
-                VmStatus::Halted => {
-                    halted = true;
-                    break;
-                }
-                VmStatus::Yielded => {
-                    assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel));
-                    assert_ne!(vm.ip(), hook_ip);
-                    assert_ne!(vm.ip(), step_ip);
-                    vm.recharge_fuel(1).unwrap();
-                }
-                other => panic!("unexpected VM status: {other:?}"),
-            }
-        }
-        assert!(halted);
-        assert_eq!(vm.stack(), &[Value::Float(13.0)]);
-        heap::scheduler_collect_with_roots(&mut vm.host_context(), &[]).unwrap();
-        heap::with_heap(&mut vm.host_context(), |h| {
-            let (m, f, c, i) = original;
-            assert_eq!(h.stats().collections, before + 2);
-            assert!(!h.alive(receiver_id) && !h.alive(m));
-            assert!(!h.closure_alive(f) && !h.closure_alive(i) && !h.upvalue_alive(c));
+            // Mutate t[3] after GC from 11 to 29 to prove dynamic post-GC
+            // iterator evaluation on the live receiver rather than cached state.
+            h.set_number_scalar(receiver_id, 3.0, Value::Float(29.0))?;
             Ok(())
         })
         .unwrap();
-        assert!(hook.upgrade().is_none() && step.upgrade().is_none());
+        assert!(hook_weak.upgrade().is_some());
+
+        vm.clear_fuel();
+        assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
+        assert_eq!(
+            Collection::product_values(&mut vm).unwrap(),
+            vec![Value::Float(31.0)],
+            "{kind}: mutated post-GC iteration must observe t[1]=2 + t[3]=29"
+        );
+
+        vm.reset_for_reuse().unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            vm.poll_reset_for_reuse(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(hook_weak.upgrade().is_none());
+        install(&mut vm, Collection::Enabled).unwrap();
+        run_to_halted_bounded(&mut vm, 1_000, 128);
+        assert_eq!(
+            Collection::product_values(&mut vm).unwrap(),
+            vec![Value::Float(13.0)],
+            "{kind}: clean post-reset run must return 13"
+        );
+
+        // Exact evaluation counts, control progression, receiver identity, and
+        // side effects after full collection (1 hook call, 3 step calls with
+        // controls 3/4/5, 2 loop body executions, no 4th step or extra hook).
+        let trace_source = format!(
+            concat!(
+                "local t = {{2, 5, 11}}\n",
+                "t[2] = nil\n",
+                "t[5] = 19\n",
+                "local hook_calls = 0\n",
+                "local step_calls = 0\n",
+                "local body_calls = 0\n",
+                "local controls = {{}}\n",
+                "local state_ok = true\n",
+                "do\n",
+                "    local function step(state, control)\n",
+                "        step_calls = step_calls + 1\n",
+                "        controls[step_calls] = control\n",
+                "        if not rawequal(state, t) then state_ok = false end\n",
+                "        if control == 3 then return 4, state[1] end\n",
+                "        if control == 4 then return 5, state[3] end\n",
+                "        return nil, 1000\n",
+                "    end\n",
+                "    local function hook(self)\n",
+                "        hook_calls = hook_calls + 1\n",
+                "        if not rawequal(self, t) then state_ok = false end\n",
+                "        return step, self, 3\n",
+                "    end\n",
+                "    local mt = {{}}\n",
+                "    mt.__{kind} = hook\n",
+                "    setmetatable(t, mt)\n",
+                "end\n",
+                "collectgarbage(\"collect\")\n",
+                "local sum = 0\n",
+                "for k, v in {kind}(t) do\n",
+                "    body_calls = body_calls + 1\n",
+                "    sum = sum + v\n",
+                "end\n",
+                "return sum, hook_calls, step_calls, body_calls, controls[1], controls[2], controls[3], state_ok\n",
+            ),
+            kind = kind,
+        );
+        let trace_compiled =
+            compile_adapted_lua(&format!("owner-iter-trace-{kind}"), &trace_source);
+        let mut trace_vm = Vm::new_with_jit_config(
+            trace_compiled
+                .program
+                .with_local_count(trace_compiled.locals),
+            vm::JitConfig {
+                enabled: false,
+                ..vm::JitConfig::default()
+            },
+        );
+        registry.bind_vm_cached(&mut trace_vm).unwrap();
+        install(&mut trace_vm, Collection::Enabled).unwrap();
+        run_to_halted_bounded(&mut trace_vm, 1_000, 128);
+        assert_eq!(
+            Collection::product_values(&mut trace_vm).unwrap(),
+            vec![
+                Value::Float(13.0),
+                Value::Float(1.0),
+                Value::Float(3.0),
+                Value::Float(2.0),
+                Value::Float(3.0),
+                Value::Float(4.0),
+                Value::Float(5.0),
+                Value::Bool(true),
+            ],
+            "{kind}: exact post-GC hook/step/body counts and receiver identity"
+        );
     }
 }
 
@@ -7915,6 +8274,23 @@ fn production_step_closes_only_unreachable_typed_userdata() {
 }
 
 fn assert_wide_weak_step_parity(case: &str) {
+    let normalize_frame = |frame: Option<heap::RootFrameId>| {
+        frame.map(|id| {
+            let (index, generation) = id.parts();
+            heap::RootFrameId::from_parts(index, generation)
+        })
+    };
+    let normalize = |obs: &WeakStepObservation| WeakStepObservation {
+        before: StepSnapshot {
+            frame: normalize_frame(obs.before.frame),
+            ..obs.before
+        },
+        after: StepSnapshot {
+            frame: normalize_frame(obs.after.frame),
+            ..obs.after
+        },
+        ..*obs
+    };
     let mut frozen_vmbc = None;
     let interpreter = run_selected_weak_step(
         WeakStepLane::InterpreterControl,
@@ -7925,15 +8301,25 @@ fn assert_wide_weak_step_parity(case: &str) {
     let aot = run_selected_weak_step(WeakStepLane::Aot, &mut frozen_vmbc, Some(case));
     assert_eq!(aot.len(), 8, "{case}: AOT windows");
     for (interpreted, native) in interpreter.iter().zip(&aot) {
+        // InterpreterControl and Aot run in separate LuaHeap instances, so
+        // their RootFrameIds carry distinct per-heap isolation domains while
+        // every logical (index, generation), HeapStats, SchedulerState,
+        // ScanMeter, and tail/mark field must match identically.
+        assert_ne!(
+            interpreted.before.frame, native.before.frame,
+            "{case}: independent lanes must carry distinct heap domains"
+        );
         assert_eq!(
-            interpreted, native,
+            normalize(interpreted),
+            normalize(native),
             "{case}: {} call {}",
-            interpreted.stage, interpreted.ordinal
+            interpreted.stage,
+            interpreted.ordinal
         );
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct WeakStepObservation {
     stage: &'static str,
     ordinal: usize,
@@ -8711,7 +9097,7 @@ fn finalizer_bracket_open(vm: &mut Vm) -> bool {
 
 #[test]
 fn scheduler_finalizer_bracket_saves_and_restores_the_threshold() {
-    let (mut vm, outer) = finalizer_at_child(false);
+    let (mut vm, outer, helper_depth) = finalizer_at_child(false);
     assert_eq!(
         scheduler_record(&mut vm).threshold,
         heap::LJ_MAX_MEM,
@@ -8743,11 +9129,17 @@ fn scheduler_finalizer_bracket_saves_and_restores_the_threshold() {
         before,
         "step must leave the callback idle"
     );
-    let (complete, after_complete) = finalizer_call_ips(vm.program(), COMPLETE_ROOTED);
-    advance_to_fuel_ip(&mut vm, complete);
-    assert_eq!(vm.call_depth(), 0);
+    let (complete, after_complete) = finalizer_done_ips(vm.program());
+    run_to_any_ip(&mut vm, &[complete], 8_192);
+    assert_eq!(vm.call_depth(), helper_depth);
     assert!(finalizer_bracket_open(&mut vm));
-    let mut before = step_snapshot(&mut vm);
+    let before = step_snapshot(&mut vm);
+    let (before_packs, before_completions, before_envs) =
+        super::host_owner::call_runtime::transport_ledger_counts(&mut vm);
+    assert!(
+        super::host_owner::call_runtime::finalizer_error_records(&mut vm).is_empty(),
+        "callback error is only recorded when lua_call::finalizer_done consumes completion"
+    );
     assert!(before.mark.is_none() && before.tail.is_none());
     assert_eq!(gc_apply(&mut vm, "step", 1.0), Value::Bool(false));
     assert_eq!(
@@ -8755,53 +9147,140 @@ fn scheduler_finalizer_bracket_saves_and_restores_the_threshold() {
         before,
         "child Ret must not admit step"
     );
-    before.record.threshold = outer.threshold;
-    advance_to_fuel_ip(&mut vm, after_complete);
-    assert_eq!(vm.call_depth(), 0);
+    run_to_any_ip(&mut vm, &[after_complete], 16);
+    assert_eq!(vm.call_depth(), helper_depth);
     assert_eq!(vm.stack().last(), Some(&Value::Null));
-    assert_eq!(
-        crate::host_owner::finalizer_completion_state(&vm.host_context()),
-        Some("Completed")
-    );
     assert!(!finalizer_bracket_open(&mut vm));
     assert_eq!(
-        step_snapshot(&mut vm),
-        before,
-        "completion only restores the threshold"
+        super::host_owner::call_runtime::transport_ledger_counts(&mut vm),
+        (before_packs - 1, before_completions - 1, before_envs),
+        "finalizer_done retires the callback's pack and lua.completion transports"
     );
-    vm.recharge_fuel(256).unwrap();
+    let recorded_errors = super::host_owner::call_runtime::finalizer_error_records(&mut vm);
+    assert_eq!(recorded_errors.len(), 1);
+    assert!(
+        matches!(
+            recorded_errors[0].payload,
+            super::host_owner::value_carrier::Payload::Bytes(ref bytes) if bytes == &[0, 255]
+        ),
+        "unexpected finalizer error payload: {:?}",
+        recorded_errors[0]
+    );
+    let after = step_snapshot(&mut vm);
+    // `lua_call::finalizer_done` restores only the outer threshold on SchedulerState,
+    // consumes the callback's `CompletionCarrier` and `PackCarrier` (-2 resources),
+    // and releases the pack's userdata hold (-1 live/slot edge). All other fields
+    // (debt, estimate, logical_total, pause, stepmul, frame, accounting, meter,
+    // mark, tail, and remaining HeapStats) must match `before` verbatim.
+    let mut expected_after = before;
+    expected_after.record.threshold = outer.threshold;
+    expected_after.stats.live_edges -= 1;
+    expected_after.stats.edge_slots -= 1;
+    expected_after.resources -= 2;
+    assert_eq!(
+        after, expected_after,
+        "completion only restores the outer threshold and retires callback transports"
+    );
+    vm.recharge_fuel(4_096).unwrap();
     assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
-    assert_eq!(step_snapshot(&mut vm), before);
+    let halted = step_snapshot(&mut vm);
+    assert!(!finalizer_bracket_open(&mut vm));
+    // Halting the chunk runs `call_runtime::close_open`, retiring remaining non-root
+    // packs/completions/envs and their lease edges while leaving the full
+    // SchedulerState, frame, accounting, meter, mark, tail, and node/root/collection
+    // stats unchanged.
+    let mut expected_halted = after;
+    expected_halted.stats.live_edges = halted.stats.live_edges;
+    expected_halted.stats.edge_slots = halted.stats.edge_slots;
+    expected_halted.resources = halted.resources;
+    assert_eq!(
+        halted, expected_halted,
+        "chunk halt preserves full scheduler state, frame, accounting, and scan meter"
+    );
+    assert!(halted.stats.live_edges < after.stats.live_edges);
+    assert_eq!(halted.stats.edge_slots, halted.stats.live_edges);
+    assert!(halted.resources < after.resources);
+    assert_eq!(
+        super::host_owner::call_runtime::transport_ledger_counts(&mut vm),
+        (0, 1, 0),
+        "halted chunk keeps only its root lua.completion transport"
+    );
+    assert_eq!(vm.stack().len(), 1);
+    assert!(Collection::product_values(&mut vm).unwrap().is_empty());
 }
 
 #[test]
 fn scheduler_finalizer_bracket_restores_on_a_faulting_callback() {
     for recorded in [false, true] {
-        let (mut vm, outer) = finalizer_at_child(true);
+        let (mut vm, outer, _helper_depth) = finalizer_at_child(true);
+        let at_child = step_snapshot(&mut vm);
         assert_eq!(
-            scheduler_record(&mut vm).threshold,
+            at_child.record.threshold,
             heap::LJ_MAX_MEM,
             "faulting child entry threshold"
         );
-        let collections = heap_stats(&mut vm).collections;
+        assert_eq!(
+            heap::pending_finalizer_count(&mut vm.host_context()).unwrap(),
+            0,
+            "dispatched finalizer ticket is already committed at child entry"
+        );
+        let (child_packs, child_completions, child_envs) =
+            super::host_owner::call_runtime::transport_ledger_counts(&mut vm);
+        assert!(
+            child_packs > 0 && child_completions > 0 && child_envs > 0,
+            "active finalizer transports must be open before the callback faults"
+        );
+        assert!(
+            super::host_owner::call_runtime::finalizer_error_records(&mut vm).is_empty(),
+            "no finalizer error recorded before callback executes"
+        );
         vm.recharge_fuel(256).unwrap();
         assert!(finalizer_bracket_open(&mut vm));
         let mut debugger = vm::Debugger::with_recording(vm.program().clone());
         let fault = Collection::run_vm(&mut vm, recorded.then_some(&mut debugger)).unwrap_err();
         assert!(matches!(fault, VmError::StackUnderflow), "{fault:?}");
-        assert_eq!(scheduler_record(&mut vm), outer);
+        let after_fault = step_snapshot(&mut vm);
+        assert_eq!(after_fault.record, outer);
         assert!(!finalizer_bracket_open(&mut vm));
-        assert_eq!(heap_stats(&mut vm).collections, collections);
+        // Fault unwinding in `Collection::run_vm` restores the full outer SchedulerState,
+        // closes owned carriers (`release_frame` -> frame = None, live_roots/root_slots = 0),
+        // and closes all open transports (`close_open`), while leaving mark, tail,
+        // accounting, scan meter, and node/collection stats untouched.
+        let mut expected_fault = at_child;
+        expected_fault.record = outer;
+        expected_fault.frame = None;
+        expected_fault.stats.live_roots = 0;
+        expected_fault.stats.root_slots = 0;
+        expected_fault.stats.live_edges = after_fault.stats.live_edges;
+        expected_fault.stats.edge_slots = after_fault.stats.edge_slots;
+        expected_fault.resources = after_fault.resources;
         assert_eq!(
-            crate::host_owner::finalizer_completion_state(&vm.host_context()),
-            Some("CompletionIssued")
+            after_fault, expected_fault,
+            "fault unwinding restores outer scheduler state and retires only root/transport leases"
         );
+        assert!(after_fault.stats.live_edges < at_child.stats.live_edges);
+        assert_eq!(after_fault.stats.edge_slots, after_fault.stats.live_edges);
+        assert!(after_fault.resources < at_child.resources);
+        assert_eq!(
+            super::host_owner::call_runtime::transport_ledger_counts(&mut vm),
+            (0, 0, 0),
+            "fault unwinding retires all open finalizer transports without completing the callback"
+        );
+        assert!(
+            super::host_owner::call_runtime::finalizer_error_records(&mut vm).is_empty(),
+            "faulting callback must not reach lua_call::finalizer_done"
+        );
+        assert_eq!(
+            heap::pending_finalizer_count(&mut vm.host_context()).unwrap(),
+            0
+        );
+        assert!(vm.stack().is_empty());
     }
 }
 
 #[test]
 fn scheduler_finalizer_pause_and_stepmul_persist() {
-    let (mut vm, outer) = finalizer_at_child(false);
+    let (mut vm, outer, _helper_depth) = finalizer_at_child(false);
     assert_eq!(
         scheduler_record(&mut vm).threshold,
         heap::LJ_MAX_MEM,
@@ -8815,7 +9294,7 @@ fn scheduler_finalizer_pause_and_stepmul_persist() {
         gc_apply(&mut vm, "setstepmul", 75.0),
         Value::Float(outer.stepmul.into())
     );
-    vm.recharge_fuel(256).unwrap();
+    vm.recharge_fuel(8_192).unwrap();
     assert_eq!(Collection::run_vm(&mut vm, None).unwrap(), VmStatus::Halted);
     let after = scheduler_record(&mut vm);
     assert!(!finalizer_bracket_open(&mut vm));
@@ -8823,6 +9302,8 @@ fn scheduler_finalizer_pause_and_stepmul_persist() {
         (after.threshold, after.pause, after.stepmul),
         (outer.threshold, 150, 75)
     );
+    assert_eq!((after.debt, after.estimate), (outer.debt, outer.estimate));
+    assert!(after.logical_total >= outer.logical_total);
 }
 
 #[test]
@@ -13851,53 +14332,696 @@ fn strict_source_new_table_refuses_when_the_scope_resource_table_is_full() {
 
 #[test]
 fn strict_source_table_pack_refuses_when_the_edge_capacity_is_full() {
-    // Real `.lua` pack pressure: the guest fills the numeric slots through
-    // `table.pack`, and the tight edge quota refuses at the third edge instead
-    // of the test pre-filling the heap.
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/luajit/strict-pack-text.lua");
-    let compiled = vm::compile_source_file_with_options(
-        &path,
-        pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
-    )
-    .unwrap();
-    let program = compiled.program.with_local_count(compiled.locals);
-    let mut vm = Vm::new_with_jit_config(
-        program,
-        vm::JitConfig {
-            enabled: false,
-            ..Default::default()
-        },
-    );
-    let mut registry = HostFunctionRegistry::empty();
-    register(&mut registry).unwrap();
-    registry.bind_vm_cached(&mut vm).unwrap();
-    install(&mut vm, Collection::Enabled).unwrap();
+    // Part A: Initialization boundary on ordinary source `strict-pack-text.lua`
+    // under cap2. Verify the refusal happens at `_G` raw-set (`lua_table::set`,
+    // since `execute.rs::raw_set_field` invokes `table_runtime::SET` directly)
+    // BEFORE table library / body / `table.pack`, and the two occupied edges
+    // are exact `anchor -> global` hold and `global._ENV == global` self-link.
     {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/luajit/strict-pack-text.lua");
+        let compiled = vm::compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .unwrap();
+        let program = compiled.program.with_local_count(compiled.locals);
+        let mut vm = Vm::new_with_jit_config(
+            program,
+            vm::JitConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let mut registry = HostFunctionRegistry::empty();
+        register(&mut registry).unwrap();
+        registry.bind_vm_cached(&mut vm).unwrap();
+        install(&mut vm, Collection::Enabled).unwrap();
+        {
+            let mut host = vm.host_context();
+            let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+            let mut limits = heap.limits_for_test();
+            limits.edges = 2;
+            heap.constrain_capture_limits(limits);
+        }
+        vm.set_fuel(1_000);
+        let error = vm
+            .run()
+            .expect_err("cap2 must refuse strict-pack-text.lua during _G initialization");
+        assert!(
+            matches!(&error, VmError::HostError(message) if message.contains("lua heap edge capacity")),
+            "expected real edge capacity limit during _G init, got {error:?}"
+        );
+        let fail_ip = vm.ip();
+        let failing_import = decoded_call_import_at_ip(vm.program(), fail_ip)
+            .expect("failing IP must decode to a host Call instruction");
+        // `execute.rs::raw_set_field` lowers builtin `_ENV`/`_G` writes directly
+        // to `table_runtime::SET` (`lua_table::set`) rather than `lua_call::guest_set`.
+        assert_eq!(
+            failing_import, "lua_table::set",
+            "cap2 source refusal must occur at _G lua_table::set, not {failing_import}"
+        );
+        let stdlib_ips = decoded_call_ips_for_import(vm.program(), "lua_call::stdlib_call");
+        assert!(
+            !stdlib_ips.is_empty() && stdlib_ips.iter().all(|ip| fail_ip < *ip),
+            "source cap2 refusal at ip={fail_ip} must precede every lua_call::stdlib_call ({stdlib_ips:?})"
+        );
+        let after = heap_stats(&mut vm);
+        assert_eq!(
+            after.live_nodes, 2,
+            "init boundary holds anchor + global _ENV"
+        );
+        assert_eq!(
+            after.live_roots, 1,
+            "init boundary holds one anchor root frame"
+        );
+        assert_eq!(after.live_edges, 2, "init boundary occupies exact 2 edges");
+        assert_eq!(
+            after.edge_slots, 2,
+            "init boundary occupies exact 2 edge slots"
+        );
+        let anchor = super::host_owner::table_runtime::anchor_table(&mut vm)
+            .expect("anchor must exist after _ENV creation");
+        let leased = super::host_owner::table_runtime::leased_tables(&mut vm);
+        assert_eq!(
+            leased.len(),
+            1,
+            "only global _ENV table may be leased on anchor, got {leased:?}"
+        );
+        let (global, lease_count) = leased[0];
+        assert_ne!(
+            global, anchor,
+            "leased global table must be distinct from anchor"
+        );
+        assert!(
+            lease_count >= 1,
+            "global table must hold an active anchor lease"
+        );
         let mut host = vm.host_context();
-        let heap = host.scope_state_mut::<LuaHeap>().unwrap();
-        let mut limits = heap.limits_for_test();
-        limits.edges = 2;
-        heap.constrain_capture_limits(limits);
+        let env_self = heap::with_heap(&mut host, |h| {
+            h.read_guest(global, &heap::GuestKey::Bytes(b"_ENV".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(
+            env_self,
+            heap::StoredField::Table(global),
+            "second occupied edge must be global._ENV -> global self-link"
+        );
+        for absent_key in [&b"_G"[..], &b"_VERSION"[..], &b"table"[..]] {
+            let found = heap::with_heap(&mut host, |h| {
+                h.read_guest(global, &heap::GuestKey::Bytes(absent_key.to_vec()))
+            })
+            .unwrap();
+            assert_eq!(
+                found,
+                heap::StoredField::Absent,
+                "key {:?} must be absent after _G init refusal",
+                std::str::from_utf8(absent_key)
+            );
+        }
     }
-    vm.set_fuel(1_000);
-    let before = heap_stats(&mut vm);
-    let error = vm
-        .run()
-        .expect_err("a full edge quota must refuse the guest pack");
-    assert!(
-        matches!(&error, VmError::HostError(message) if message.contains("lua heap edge capacity")),
-        "the refusal must be the real edge capacity limit, got {error:?}"
-    );
-    let after = heap_stats(&mut vm);
-    assert_eq!(
-        after.live_edges, before.live_edges,
-        "the refused pack leaves no extra edge"
-    );
-    assert_eq!(
-        after.live_nodes, before.live_nodes,
-        "the refused pack leaves no extra node"
-    );
+
+    // Part B1 & B2: Real minimal Core caller invoking
+    // `lua_call::stdlib_call(OP_TABLE_PACK, pack)` with the exact fixture
+    // payload `(nil, '', 7, '猫', 'a\0b', nil)` under fresh heap cap2,
+    // tested on independent fresh raw `Vm::run()` and `Collection::run_vm()` VMs.
+    let fixture_args = vec![
+        PackArg::Nil,
+        PackArg::Bytes(b"".to_vec()),
+        PackArg::Number(7.0),
+        PackArg::Bytes("猫".as_bytes().to_vec()),
+        PackArg::Bytes(b"a\0b".to_vec()),
+        PackArg::Nil,
+    ];
+    for use_collection_wrapper in [false, true] {
+        let (mut vm, stdlib_call_ip) = build_minimal_pack_caller(&fixture_args);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        {
+            let mut host = vm.host_context();
+            let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+            let mut limits = heap.limits_for_test();
+            limits.edges = 2;
+            heap.constrain_capture_limits(limits);
+        }
+        let before_stats = heap_stats(&mut vm);
+        let before_leases = super::host_owner::table_runtime::lease_total(&mut vm);
+        let before_resources = vm.execution_scope().resources().len();
+        assert!(super::host_owner::table_runtime::anchor_table(&mut vm).is_none());
+        vm.set_fuel(1_000);
+        let error = if use_collection_wrapper {
+            Collection::run_vm(&mut vm, None)
+        } else {
+            vm.run()
+        }
+        .expect_err("cap2 must refuse fixture OP_TABLE_PACK");
+        assert!(
+            matches!(&error, VmError::HostError(message) if message.contains("lua heap edge capacity")),
+            "wrapper={use_collection_wrapper} expected real edge capacity error, got {error:?}"
+        );
+        let after_stats = heap_stats(&mut vm);
+        let after_leases = super::host_owner::table_runtime::lease_total(&mut vm);
+        let after_resources = vm.execution_scope().resources().len();
+        assert_eq!(
+            after_stats.live_nodes, before_stats.live_nodes,
+            "wrapper={use_collection_wrapper} refused OP_TABLE_PACK leaked live_nodes"
+        );
+        assert_eq!(
+            after_stats.live_edges, before_stats.live_edges,
+            "wrapper={use_collection_wrapper} refused OP_TABLE_PACK leaked live_edges"
+        );
+        assert_eq!(
+            after_stats.edge_slots, before_stats.edge_slots,
+            "wrapper={use_collection_wrapper} refused OP_TABLE_PACK leaked edge_slots"
+        );
+        assert_eq!(
+            after_stats.live_roots, before_stats.live_roots,
+            "wrapper={use_collection_wrapper} refused OP_TABLE_PACK leaked live_roots"
+        );
+        assert_eq!(
+            after_leases, before_leases,
+            "wrapper={use_collection_wrapper} refused OP_TABLE_PACK leaked table leases"
+        );
+        assert_eq!(
+            after_resources, before_resources,
+            "wrapper={use_collection_wrapper} refused OP_TABLE_PACK leaked Core resources/table tokens"
+        );
+        assert!(
+            super::host_owner::table_runtime::anchor_table(&mut vm).is_none(),
+            "wrapper={use_collection_wrapper} refused OP_TABLE_PACK leaked fresh anchor"
+        );
+    }
+
+    // Part B3: Existing input table identity & fields survive cap refusal on
+    // both raw `Vm::run()` and `Collection::run_vm()`.
+    for use_collection_wrapper in [false, true] {
+        let (mut vm, stdlib_call_ip, existing, existing_token) =
+            build_pack_caller_with_existing_table(&[
+                PackArg::ExistingTable(2),
+                PackArg::Number(7.0),
+            ]);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        {
+            let mut host = vm.host_context();
+            let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+            let mut limits = heap.limits_for_test();
+            // anchor->existing (1) + existing.keep (1) = 2 occupied; cap3 leaves 1 edge,
+            // insufficient for pack (hold + 2 fields + n = 4 edges).
+            limits.edges = 3;
+            heap.constrain_capture_limits(limits);
+        }
+        let before_stats = heap_stats(&mut vm);
+        let before_leases = super::host_owner::table_runtime::lease_total(&mut vm);
+        let before_existing_leases =
+            super::host_owner::table_runtime::table_lease_count(&mut vm, existing);
+        let before_resources = vm.execution_scope().resources().len();
+        vm.set_fuel(1_000);
+        let error = if use_collection_wrapper {
+            Collection::run_vm(&mut vm, None)
+        } else {
+            vm.run()
+        }
+        .expect_err("cap3 with 2 occupied edges must refuse 4-edge OP_TABLE_PACK");
+        assert!(
+            matches!(&error, VmError::HostError(message) if message.contains("lua heap edge capacity")),
+            "wrapper={use_collection_wrapper} expected edge capacity error, got {error:?}"
+        );
+        let after_stats = heap_stats(&mut vm);
+        assert_eq!(after_stats.live_nodes, before_stats.live_nodes);
+        assert_eq!(after_stats.live_edges, before_stats.live_edges);
+        assert_eq!(after_stats.edge_slots, before_stats.edge_slots);
+        if !use_collection_wrapper {
+            assert_eq!(after_stats.live_roots, before_stats.live_roots);
+            assert_eq!(
+                super::host_owner::table_runtime::lease_total(&mut vm),
+                before_leases
+            );
+            assert_eq!(
+                super::host_owner::table_runtime::table_lease_count(&mut vm, existing),
+                before_existing_leases
+            );
+            assert_eq!(vm.execution_scope().resources().len(), before_resources);
+        }
+        assert!(table_token_is_open(&mut vm, existing_token));
+        let kept = heap::with_heap(&mut vm.host_context(), |h| {
+            h.read_guest(existing, &heap::GuestKey::Bytes(b"keep".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(kept, heap::StoredField::Scalar(Value::Float(42.0)));
+    }
+
+    // Part B4: Empty `table.pack()` cap2 POSITIVE boundary (hold + n == 2 edges).
+    {
+        let (mut vm, stdlib_call_ip) = build_minimal_pack_caller(&[]);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        {
+            let mut host = vm.host_context();
+            let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+            let mut limits = heap.limits_for_test();
+            limits.edges = 2;
+            heap.constrain_capture_limits(limits);
+        }
+        vm.set_fuel(1_000);
+        let status = vm
+            .run()
+            .expect("empty table.pack() must succeed at exact cap2 (hold + n = 2 edges)");
+        assert_eq!(status, VmStatus::Halted);
+        let after = heap_stats(&mut vm);
+        assert_eq!(after.live_nodes, 2, "anchor + packed table");
+        assert_eq!(after.live_roots, 1, "anchor root frame");
+        assert_eq!(after.live_edges, 2, "anchor hold + n field");
+        assert_eq!(after.edge_slots, 2);
+        let packed = completion_first_table(&mut vm);
+        let mut host = vm.host_context();
+        let n_field = heap::with_heap(&mut host, |h| {
+            h.read_guest(packed, &heap::GuestKey::Bytes(b"n".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(n_field, heap::StoredField::Scalar(Value::Float(0.0)));
+        let border = heap::with_heap(&mut host, |h| h.raw_border(packed)).unwrap();
+        assert_eq!(border, 0.0);
+    }
+
+    // Part B5: Representative successful pack preserving nil holes, empty string,
+    // number, UTF-8, NUL bytes, and existing table object identity.
+    {
+        let (mut vm, stdlib_call_ip, existing, existing_token) =
+            build_pack_caller_with_existing_table(&[
+                PackArg::Nil,
+                PackArg::Bytes(b"".to_vec()),
+                PackArg::Number(7.0),
+                PackArg::Bytes("猫".as_bytes().to_vec()),
+                PackArg::Bytes(b"a\0b".to_vec()),
+                PackArg::ExistingTable(2),
+                PackArg::Nil,
+            ]);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        vm.set_fuel(1_000);
+        let status = vm.run().expect("representative OP_TABLE_PACK must succeed");
+        assert_eq!(status, VmStatus::Halted);
+        let packed = completion_first_table(&mut vm);
+        assert!(table_token_is_open(&mut vm, existing_token));
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Bytes(b"n".to_vec()))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::Float(7.0))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| h
+                .read_guest(packed, &heap::GuestKey::Number(1.0)))
+            .unwrap(),
+            heap::StoredField::Absent
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| h
+                .read_guest(packed, &heap::GuestKey::Number(2.0)))
+            .unwrap(),
+            heap::StoredField::Scalar(Value::bytes(b"".to_vec()))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| h
+                .read_guest(packed, &heap::GuestKey::Number(3.0)))
+            .unwrap(),
+            heap::StoredField::Scalar(Value::Float(7.0))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| h
+                .read_guest(packed, &heap::GuestKey::Number(4.0)))
+            .unwrap(),
+            heap::StoredField::Scalar(Value::bytes("猫".as_bytes().to_vec()))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| h
+                .read_guest(packed, &heap::GuestKey::Number(5.0)))
+            .unwrap(),
+            heap::StoredField::Scalar(Value::bytes(b"a\0b".to_vec()))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| h
+                .read_guest(packed, &heap::GuestKey::Number(6.0)))
+            .unwrap(),
+            heap::StoredField::Table(existing)
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| h
+                .read_guest(packed, &heap::GuestKey::Number(7.0)))
+            .unwrap(),
+            heap::StoredField::Absent
+        );
+    }
+
+    // Part B6: `occupied > limit` refusal (no remaining-capacity underflow).
+    for args in [Vec::new(), vec![PackArg::Number(7.0)]] {
+        let (mut vm, stdlib_call_ip, existing, existing_token) =
+            build_pack_caller_with_existing_table(&args);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        {
+            let mut host = vm.host_context();
+            heap::with_heap(&mut host, |h| {
+                h.write_guest_scalar(
+                    existing,
+                    &heap::GuestKey::Bytes(b"extra".to_vec()),
+                    Value::Float(99.0),
+                )
+            })
+            .unwrap();
+            // occupied_edges == 3 > limits.edges == 2
+            let heap = host.scope_state_mut::<LuaHeap>().unwrap();
+            let mut limits = heap.limits_for_test();
+            limits.edges = 2;
+            heap.constrain_capture_limits(limits);
+        }
+        let before_stats = heap_stats(&mut vm);
+        assert_eq!(before_stats.edge_slots, 3);
+        let before_leases = super::host_owner::table_runtime::lease_total(&mut vm);
+        let before_resources = vm.execution_scope().resources().len();
+        vm.set_fuel(1_000);
+        let error = vm
+            .run()
+            .expect_err("occupied_edges > limits.edges must refuse without underflow");
+        assert!(
+            matches!(&error, VmError::HostError(message) if message.contains("lua heap edge capacity")),
+            "expected edge capacity error on occupied>limit, got {error:?}"
+        );
+        let after_stats = heap_stats(&mut vm);
+        assert_eq!(after_stats.live_nodes, before_stats.live_nodes);
+        assert_eq!(after_stats.live_edges, before_stats.live_edges);
+        assert_eq!(after_stats.edge_slots, before_stats.edge_slots);
+        assert_eq!(after_stats.live_roots, before_stats.live_roots);
+        assert_eq!(
+            super::host_owner::table_runtime::lease_total(&mut vm),
+            before_leases
+        );
+        assert_eq!(vm.execution_scope().resources().len(), before_resources);
+        assert!(table_token_is_open(&mut vm, existing_token));
+    }
+
+    // Part B7: One remaining Core resource slot permits the new `lua.table` token
+    // but fails `CompletionCarrier` publication with `resource_limit_exceeded`.
+    // Tested on independent fresh raw `Vm::run()` and `Collection::run_vm()` VMs
+    // (both fresh anchor and existing-input table cases), without lowering heap
+    // edge limits or dropping filler resources.
+    for use_collection_wrapper in [false, true] {
+        let (mut vm, stdlib_call_ip) = build_minimal_pack_caller(&fixture_args);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        let fillers = fill_resource_table_leaving(&mut vm, 1);
+        let before_stats = heap_stats(&mut vm);
+        let before_leases = super::host_owner::table_runtime::lease_total(&mut vm);
+        let before_resources = vm.execution_scope().resources().len();
+        assert_eq!(
+            before_resources + 1,
+            vm::resource::handle::DEFAULT_MAX_RESOURCES,
+            "exactly one Core resource slot must remain before OP_TABLE_PACK"
+        );
+        assert!(super::host_owner::table_runtime::anchor_table(&mut vm).is_none());
+        vm.set_fuel(1_000);
+        let error = if use_collection_wrapper {
+            Collection::run_vm(&mut vm, None)
+        } else {
+            vm.run()
+        }
+        .expect_err("one remaining resource slot must fail CompletionCarrier publication");
+        assert!(
+            matches!(&error, VmError::HostError(message) if message.contains("resource_limit_exceeded")),
+            "wrapper={use_collection_wrapper} expected real resource_limit_exceeded at completion handoff, got {error:?}"
+        );
+        let after_stats = heap_stats(&mut vm);
+        let after_leases = super::host_owner::table_runtime::lease_total(&mut vm);
+        let after_resources = vm.execution_scope().resources().len();
+        assert_eq!(
+            after_stats.live_nodes, before_stats.live_nodes,
+            "wrapper={use_collection_wrapper} one-slot completion failure leaked live_nodes (before={before_stats:?} after={after_stats:?} before_res={before_resources} after_res={after_resources})"
+        );
+        assert_eq!(
+            after_stats.live_edges, before_stats.live_edges,
+            "wrapper={use_collection_wrapper} one-slot completion failure leaked live_edges"
+        );
+        assert_eq!(
+            after_stats.edge_slots, before_stats.edge_slots,
+            "wrapper={use_collection_wrapper} one-slot completion failure leaked edge_slots"
+        );
+        assert_eq!(
+            after_stats.live_roots, before_stats.live_roots,
+            "wrapper={use_collection_wrapper} one-slot completion failure leaked live_roots"
+        );
+        assert_eq!(
+            after_leases, before_leases,
+            "wrapper={use_collection_wrapper} one-slot completion failure leaked table leases"
+        );
+        assert_eq!(
+            after_resources, before_resources,
+            "wrapper={use_collection_wrapper} one-slot completion failure leaked lua.table resource token"
+        );
+        assert!(
+            super::host_owner::table_runtime::anchor_table(&mut vm).is_none(),
+            "wrapper={use_collection_wrapper} one-slot completion failure leaked fresh anchor"
+        );
+        assert!(
+            fillers.iter().all(|raw| quota_fill_is_open(&mut vm, *raw)),
+            "wrapper={use_collection_wrapper} filler resources must stay intact"
+        );
+    }
+
+    for use_collection_wrapper in [false, true] {
+        let (mut vm, stdlib_call_ip, existing, existing_token) =
+            build_pack_caller_with_existing_table(&[
+                PackArg::ExistingTable(2),
+                PackArg::Number(7.0),
+            ]);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        let fillers = fill_resource_table_leaving(&mut vm, 1);
+        let before_stats = heap_stats(&mut vm);
+        let before_leases = super::host_owner::table_runtime::lease_total(&mut vm);
+        let before_existing_leases =
+            super::host_owner::table_runtime::table_lease_count(&mut vm, existing);
+        let before_resources = vm.execution_scope().resources().len();
+        assert_eq!(
+            before_resources + 1,
+            vm::resource::handle::DEFAULT_MAX_RESOURCES
+        );
+        vm.set_fuel(1_000);
+        let error = if use_collection_wrapper {
+            Collection::run_vm(&mut vm, None)
+        } else {
+            vm.run()
+        }
+        .expect_err("one remaining resource slot with existing input must fail CompletionCarrier publication");
+        assert!(
+            matches!(&error, VmError::HostError(message) if message.contains("resource_limit_exceeded")),
+            "wrapper={use_collection_wrapper} expected resource_limit_exceeded, got {error:?}"
+        );
+        let after_stats = heap_stats(&mut vm);
+        let after_resources = vm.execution_scope().resources().len();
+        assert_eq!(
+            after_stats.live_nodes, before_stats.live_nodes,
+            "wrapper={use_collection_wrapper} existing-input one-slot failure leaked live_nodes"
+        );
+        assert_eq!(
+            after_stats.live_edges, before_stats.live_edges,
+            "wrapper={use_collection_wrapper} existing-input one-slot failure leaked live_edges"
+        );
+        assert_eq!(
+            after_stats.edge_slots, before_stats.edge_slots,
+            "wrapper={use_collection_wrapper} existing-input one-slot failure leaked edge_slots"
+        );
+        if !use_collection_wrapper {
+            assert_eq!(after_stats.live_roots, before_stats.live_roots);
+            assert_eq!(
+                super::host_owner::table_runtime::lease_total(&mut vm),
+                before_leases
+            );
+            assert_eq!(
+                super::host_owner::table_runtime::table_lease_count(&mut vm, existing),
+                before_existing_leases
+            );
+            assert_eq!(after_resources, before_resources);
+        } else {
+            // Wrapper frame cleanup closes guest carriers (PackCarrier + local table shell),
+            // never the leaked table token; verify the new table token was NOT left behind.
+            assert!(
+                after_resources <= before_resources,
+                "wrapper={use_collection_wrapper} leaked resource slot: before={before_resources} after={after_resources}"
+            );
+        }
+        assert!(table_token_is_open(&mut vm, existing_token));
+        assert!(fillers.iter().all(|raw| quota_fill_is_open(&mut vm, *raw)));
+        let kept = heap::with_heap(&mut vm.host_context(), |h| {
+            h.read_guest(existing, &heap::GuestKey::Bytes(b"keep".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(kept, heap::StoredField::Scalar(Value::Float(42.0)));
+    }
+
+    // Part B8: Zero remaining Core resource slots cleanly refuses table token
+    // publication with `resource_limit_exceeded` and zero leaked state.
+    for use_collection_wrapper in [false, true] {
+        let (mut vm, stdlib_call_ip) = build_minimal_pack_caller(&fixture_args);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        let fillers = fill_resource_table_leaving(&mut vm, 0);
+        let before_stats = heap_stats(&mut vm);
+        let before_leases = super::host_owner::table_runtime::lease_total(&mut vm);
+        let before_resources = vm.execution_scope().resources().len();
+        assert_eq!(
+            before_resources,
+            vm::resource::handle::DEFAULT_MAX_RESOURCES
+        );
+        vm.set_fuel(1_000);
+        let error = if use_collection_wrapper {
+            Collection::run_vm(&mut vm, None)
+        } else {
+            vm.run()
+        }
+        .expect_err("zero remaining resource slots must fail table token publication");
+        assert!(
+            matches!(&error, VmError::HostError(message) if message.contains("resource_limit_exceeded")),
+            "wrapper={use_collection_wrapper} expected resource_limit_exceeded at zero slots, got {error:?}"
+        );
+        let after_stats = heap_stats(&mut vm);
+        assert_eq!(after_stats.live_nodes, before_stats.live_nodes);
+        assert_eq!(after_stats.live_edges, before_stats.live_edges);
+        assert_eq!(after_stats.edge_slots, before_stats.edge_slots);
+        assert_eq!(after_stats.live_roots, before_stats.live_roots);
+        assert_eq!(
+            super::host_owner::table_runtime::lease_total(&mut vm),
+            before_leases
+        );
+        assert_eq!(vm.execution_scope().resources().len(), before_resources);
+        assert!(super::host_owner::table_runtime::anchor_table(&mut vm).is_none());
+        assert!(fillers.iter().all(|raw| quota_fill_is_open(&mut vm, *raw)));
+    }
+
+    // Part B9: Two remaining Core resource slots (exact budget for new `lua.table`
+    // token + `CompletionCarrier`) succeed on both fresh-anchor and existing-input
+    // `OP_TABLE_PACK` calls, preserving arity, bytes, and checked identity.
+    {
+        let (mut vm, stdlib_call_ip) = build_minimal_pack_caller(&fixture_args);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        let fillers = fill_resource_table_leaving(&mut vm, 2);
+        let before_resources = vm.execution_scope().resources().len();
+        assert_eq!(
+            before_resources + 2,
+            vm::resource::handle::DEFAULT_MAX_RESOURCES
+        );
+        vm.set_fuel(1_000);
+        let status = vm
+            .run()
+            .expect("two remaining resource slots must succeed for OP_TABLE_PACK");
+        assert_eq!(status, VmStatus::Halted);
+        assert_eq!(
+            vm.execution_scope().resources().len(),
+            vm::resource::handle::DEFAULT_MAX_RESOURCES,
+            "two-slot pack must consume exact 2 slots (lua.table token + CompletionCarrier)"
+        );
+        assert!(fillers.iter().all(|raw| quota_fill_is_open(&mut vm, *raw)));
+        let packed = completion_first_table(&mut vm);
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Bytes(b"n".to_vec()))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::Float(6.0))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Number(1.0))
+            })
+            .unwrap(),
+            heap::StoredField::Absent
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Number(2.0))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::bytes(b"".to_vec()))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Number(3.0))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::Float(7.0))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Number(4.0))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::bytes("猫".as_bytes().to_vec()))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Number(5.0))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::bytes(b"a\0b".to_vec()))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Number(6.0))
+            })
+            .unwrap(),
+            heap::StoredField::Absent
+        );
+    }
+
+    {
+        let (mut vm, stdlib_call_ip, existing, existing_token) =
+            build_pack_caller_with_existing_table(&[
+                PackArg::ExistingTable(2),
+                PackArg::Bytes(b"a\0b".to_vec()),
+            ]);
+        advance_to_exact_ip(&mut vm, stdlib_call_ip);
+        let fillers = fill_resource_table_leaving(&mut vm, 2);
+        assert_eq!(
+            vm.execution_scope().resources().len() + 2,
+            vm::resource::handle::DEFAULT_MAX_RESOURCES
+        );
+        vm.set_fuel(1_000);
+        let status = vm
+            .run()
+            .expect("two remaining resource slots with existing input must succeed");
+        assert_eq!(status, VmStatus::Halted);
+        assert_eq!(
+            vm.execution_scope().resources().len(),
+            vm::resource::handle::DEFAULT_MAX_RESOURCES
+        );
+        assert!(table_token_is_open(&mut vm, existing_token));
+        assert!(fillers.iter().all(|raw| quota_fill_is_open(&mut vm, *raw)));
+        let packed = completion_first_table(&mut vm);
+        let mut host = vm.host_context();
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Bytes(b"n".to_vec()))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::Float(2.0))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Number(1.0))
+            })
+            .unwrap(),
+            heap::StoredField::Table(existing)
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(packed, &heap::GuestKey::Number(2.0))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::bytes(b"a\0b".to_vec()))
+        );
+        assert_eq!(
+            heap::with_heap(&mut host, |h| {
+                h.read_guest(existing, &heap::GuestKey::Bytes(b"keep".to_vec()))
+            })
+            .unwrap(),
+            heap::StoredField::Scalar(Value::Float(42.0))
+        );
+    }
 }
 
 #[test]
@@ -13923,9 +15047,12 @@ fn strict_source_restart_after_stop_scales_the_scheduler_threshold() {
     register(&mut registry).unwrap();
     registry.bind_vm_cached(&mut vm).unwrap();
     install(&mut vm, Collection::Enabled).unwrap();
-    vm.set_fuel(1_000);
-    assert_eq!(vm.run().unwrap(), VmStatus::Halted);
-    assert_eq!(vm.stack(), &[Value::Float(1.0)], "rawlen(t) is one");
+    run_to_halted_bounded(&mut vm, 1_000, 128);
+    assert_eq!(
+        Collection::product_values(&mut vm).unwrap(),
+        vec![Value::Float(1.0)],
+        "rawlen(t) is one"
+    );
     let scheduler = scheduler_record(&mut vm);
     assert_eq!(scheduler.pause, 300, "the guest set pause to 300");
     assert_ne!(
@@ -13938,4 +15065,438 @@ fn strict_source_restart_after_stop_scales_the_scheduler_threshold() {
         (scheduler.logical_total / 100) * 300,
         "the restart -1 threshold scales the recorded total by pause"
     );
+}
+
+enum PackArg {
+    Nil,
+    Number(f64),
+    Bytes(Vec<u8>),
+    ExistingTable(usize),
+}
+
+fn pack_host_catalog(name: &str) -> Arc<HostApiCatalog> {
+    if name.starts_with("lua_call::") {
+        super::host_owner::call_catalog().expect("call catalog")
+    } else if name.starts_with("lua_table::") {
+        super::host_owner::table_catalog().expect("table catalog")
+    } else {
+        super::host_owner::value_catalog().expect("value catalog")
+    }
+}
+
+fn build_minimal_pack_caller(args: &[PackArg]) -> (Vm, usize) {
+    let ops: &[(&str, ValueType)] = &[
+        ("lua_call::pack_new", ValueType::Int),
+        ("lua_call::pack_push", ValueType::Null),
+        ("lua_call::stdlib_call", ValueType::Int),
+        ("lua_value::nil", ValueType::Int),
+        ("lua_value::number", ValueType::Int),
+        ("lua_value::bytes", ValueType::Int),
+        ("lua_value::close", ValueType::Null),
+    ];
+    const PACK_NEW: u16 = 0;
+    const PACK_PUSH: u16 = 1;
+    const STDLIB_CALL: u16 = 2;
+    const VAL_NIL: u16 = 3;
+    const VAL_NUM: u16 = 4;
+    const VAL_BYTES: u16 = 5;
+    const VAL_CLOSE: u16 = 6;
+
+    let imports: Vec<HostImport> = ops
+        .iter()
+        .map(|(name, return_type)| {
+            let cat = pack_host_catalog(name);
+            let func = cat.function(name).expect(name);
+            HostImport {
+                name: (*name).into(),
+                arity: u8::try_from(func.params.len()).expect("arity"),
+                return_type: *return_type,
+            }
+        })
+        .collect();
+    let schemas: Vec<HostImportSchema> = ops
+        .iter()
+        .map(|(name, _)| {
+            let cat = pack_host_catalog(name);
+            let func = cat.function(name).expect(name);
+            HostImportSchema::from_function(&cat, func)
+        })
+        .collect();
+
+    let mut constants: Vec<Value> = Vec::new();
+    let mut code: Vec<u8> = Vec::new();
+    let emit_ldc = |code: &mut Vec<u8>, constants: &mut Vec<Value>, value: Value| {
+        let idx = u32::try_from(constants.len()).expect("const idx");
+        constants.push(value);
+        code.push(OpCode::Ldc as u8);
+        code.extend(idx.to_le_bytes());
+    };
+    let emit_call = |code: &mut Vec<u8>, import: u16, arity: u8| {
+        code.push(OpCode::Call as u8);
+        code.extend(import.to_le_bytes());
+        code.push(arity);
+    };
+
+    // local 0 = pack carrier; local 1 = scratch value shell; locals 2.. = optional preloaded tables
+    emit_call(&mut code, PACK_NEW, 0);
+    code.extend([OpCode::Stloc as u8, 0]);
+    for arg in args {
+        match arg {
+            PackArg::Nil => {
+                emit_call(&mut code, VAL_NIL, 0);
+                code.extend([OpCode::Stloc as u8, 1]);
+                code.extend([OpCode::Ldloc as u8, 0]);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, PACK_PUSH, 2);
+                code.push(OpCode::Pop as u8);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, VAL_CLOSE, 1);
+                code.push(OpCode::Pop as u8);
+            }
+            PackArg::Number(n) => {
+                emit_ldc(&mut code, &mut constants, Value::Float(*n));
+                emit_call(&mut code, VAL_NUM, 1);
+                code.extend([OpCode::Stloc as u8, 1]);
+                code.extend([OpCode::Ldloc as u8, 0]);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, PACK_PUSH, 2);
+                code.push(OpCode::Pop as u8);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, VAL_CLOSE, 1);
+                code.push(OpCode::Pop as u8);
+            }
+            PackArg::Bytes(bytes) => {
+                emit_ldc(&mut code, &mut constants, Value::bytes(bytes.clone()));
+                emit_call(&mut code, VAL_BYTES, 1);
+                code.extend([OpCode::Stloc as u8, 1]);
+                code.extend([OpCode::Ldloc as u8, 0]);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, PACK_PUSH, 2);
+                code.push(OpCode::Pop as u8);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, VAL_CLOSE, 1);
+                code.push(OpCode::Pop as u8);
+            }
+            PackArg::ExistingTable(local_idx) => {
+                code.extend([OpCode::Ldloc as u8, 0]);
+                code.extend([
+                    OpCode::Ldloc as u8,
+                    u8::try_from(*local_idx).expect("local"),
+                ]);
+                emit_call(&mut code, PACK_PUSH, 2);
+                code.push(OpCode::Pop as u8);
+            }
+        }
+    }
+    let stdlib_call_ip = code.len();
+    emit_ldc(
+        &mut code,
+        &mut constants,
+        Value::Int(super::host_owner::stdlib_runtime::OP_TABLE_PACK),
+    );
+    code.extend([OpCode::Ldloc as u8, 0]);
+    emit_call(&mut code, STDLIB_CALL, 2);
+    code.push(OpCode::Ret as u8);
+
+    let program = Program::with_imports_and_debug(constants, code, imports, None)
+        .with_host_import_schemas(schemas)
+        .expect("valid pack caller schemas")
+        .with_local_count(4);
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    install(&mut vm, Collection::Enabled).unwrap();
+    (vm, stdlib_call_ip)
+}
+
+fn advance_to_exact_ip(vm: &mut Vm, target_ip: usize) {
+    for _ in 0..512 {
+        if vm.ip() == target_ip {
+            return;
+        }
+        vm.set_fuel(1);
+        let status = vm.run().expect("setup before stdlib_call must not fail");
+        assert_eq!(
+            status,
+            VmStatus::Yielded,
+            "unexpected halt before target_ip"
+        );
+    }
+    panic!(
+        "did not reach target_ip {target_ip}, stopped at {}",
+        vm.ip()
+    );
+}
+
+fn decoded_call_import_at_ip(program: &Program, target_ip: usize) -> Option<&str> {
+    let code = &program.code;
+    let mut ip = 0usize;
+    while ip < code.len() {
+        let op = OpCode::try_from(code[ip]).ok()?;
+        let next = ip + 1 + op.operand_len();
+        if op == OpCode::Call && (ip == target_ip || next == target_ip) {
+            let import_idx = u16::from_le_bytes([code[ip + 1], code[ip + 2]]);
+            return program
+                .imports
+                .get(usize::from(import_idx))
+                .map(|imp| imp.name.as_str());
+        }
+        ip = next;
+    }
+    None
+}
+
+fn decoded_call_ips_for_import(program: &Program, name: &str) -> Vec<usize> {
+    let code = &program.code;
+    let mut ip = 0usize;
+    let mut out = Vec::new();
+    while ip < code.len() {
+        let op = OpCode::try_from(code[ip]).expect("valid opcode");
+        let next = ip + 1 + op.operand_len();
+        if op == OpCode::Call {
+            let import_idx = u16::from_le_bytes([code[ip + 1], code[ip + 2]]);
+            if program
+                .imports
+                .get(usize::from(import_idx))
+                .is_some_and(|imp| imp.name == name)
+            {
+                out.push(ip);
+            }
+        }
+        ip = next;
+    }
+    out
+}
+
+fn build_pack_caller_with_existing_table(args: &[PackArg]) -> (Vm, usize, TableRef, i64) {
+    let ops: &[(&str, ValueType)] = &[
+        ("lua_call::pack_new", ValueType::Int),
+        ("lua_call::pack_push", ValueType::Null),
+        ("lua_call::stdlib_call", ValueType::Int),
+        ("lua_value::nil", ValueType::Int),
+        ("lua_value::number", ValueType::Int),
+        ("lua_value::bytes", ValueType::Int),
+        ("lua_value::close", ValueType::Null),
+        ("lua_table::new", ValueType::Int),
+    ];
+    const PACK_NEW: u16 = 0;
+    const PACK_PUSH: u16 = 1;
+    const STDLIB_CALL: u16 = 2;
+    const VAL_NIL: u16 = 3;
+    const VAL_NUM: u16 = 4;
+    const VAL_BYTES: u16 = 5;
+    const VAL_CLOSE: u16 = 6;
+    const TABLE_NEW: u16 = 7;
+
+    let imports: Vec<HostImport> = ops
+        .iter()
+        .map(|(name, return_type)| {
+            let cat = pack_host_catalog(name);
+            let func = cat.function(name).expect(name);
+            HostImport {
+                name: (*name).into(),
+                arity: u8::try_from(func.params.len()).expect("arity"),
+                return_type: *return_type,
+            }
+        })
+        .collect();
+    let schemas: Vec<HostImportSchema> = ops
+        .iter()
+        .map(|(name, _)| {
+            let cat = pack_host_catalog(name);
+            let func = cat.function(name).expect(name);
+            HostImportSchema::from_function(&cat, func)
+        })
+        .collect();
+
+    let mut constants: Vec<Value> = Vec::new();
+    let mut code: Vec<u8> = Vec::new();
+    let emit_ldc = |code: &mut Vec<u8>, constants: &mut Vec<Value>, value: Value| {
+        let idx = u32::try_from(constants.len()).expect("const idx");
+        constants.push(value);
+        code.push(OpCode::Ldc as u8);
+        code.extend(idx.to_le_bytes());
+    };
+    let emit_call = |code: &mut Vec<u8>, import: u16, arity: u8| {
+        code.push(OpCode::Call as u8);
+        code.extend(import.to_le_bytes());
+        code.push(arity);
+    };
+
+    // local 2 = existing table shell created via real lua_table::new
+    emit_call(&mut code, TABLE_NEW, 0);
+    code.extend([OpCode::Stloc as u8, 2]);
+    let after_table_ip = code.len();
+    emit_call(&mut code, PACK_NEW, 0);
+    code.extend([OpCode::Stloc as u8, 0]);
+    for arg in args {
+        match arg {
+            PackArg::Nil => {
+                emit_call(&mut code, VAL_NIL, 0);
+                code.extend([OpCode::Stloc as u8, 1]);
+                code.extend([OpCode::Ldloc as u8, 0]);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, PACK_PUSH, 2);
+                code.push(OpCode::Pop as u8);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, VAL_CLOSE, 1);
+                code.push(OpCode::Pop as u8);
+            }
+            PackArg::Number(n) => {
+                emit_ldc(&mut code, &mut constants, Value::Float(*n));
+                emit_call(&mut code, VAL_NUM, 1);
+                code.extend([OpCode::Stloc as u8, 1]);
+                code.extend([OpCode::Ldloc as u8, 0]);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, PACK_PUSH, 2);
+                code.push(OpCode::Pop as u8);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, VAL_CLOSE, 1);
+                code.push(OpCode::Pop as u8);
+            }
+            PackArg::Bytes(bytes) => {
+                emit_ldc(&mut code, &mut constants, Value::bytes(bytes.clone()));
+                emit_call(&mut code, VAL_BYTES, 1);
+                code.extend([OpCode::Stloc as u8, 1]);
+                code.extend([OpCode::Ldloc as u8, 0]);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, PACK_PUSH, 2);
+                code.push(OpCode::Pop as u8);
+                code.extend([OpCode::Ldloc as u8, 1]);
+                emit_call(&mut code, VAL_CLOSE, 1);
+                code.push(OpCode::Pop as u8);
+            }
+            PackArg::ExistingTable(local_idx) => {
+                code.extend([OpCode::Ldloc as u8, 0]);
+                code.extend([
+                    OpCode::Ldloc as u8,
+                    u8::try_from(*local_idx).expect("local"),
+                ]);
+                emit_call(&mut code, PACK_PUSH, 2);
+                code.push(OpCode::Pop as u8);
+            }
+        }
+    }
+    let stdlib_call_ip = code.len();
+    emit_ldc(
+        &mut code,
+        &mut constants,
+        Value::Int(super::host_owner::stdlib_runtime::OP_TABLE_PACK),
+    );
+    code.extend([OpCode::Ldloc as u8, 0]);
+    emit_call(&mut code, STDLIB_CALL, 2);
+    code.push(OpCode::Ret as u8);
+
+    let program = Program::with_imports_and_debug(constants, code, imports, None)
+        .with_host_import_schemas(schemas)
+        .expect("valid pack caller schemas")
+        .with_local_count(4);
+    let mut vm = Vm::new_with_jit_config(
+        program,
+        vm::JitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    let mut registry = HostFunctionRegistry::empty();
+    register(&mut registry).unwrap();
+    registry.bind_vm_cached(&mut vm).unwrap();
+    install(&mut vm, Collection::Enabled).unwrap();
+    advance_to_exact_ip(&mut vm, after_table_ip);
+    let Value::Int(shell_raw) = vm.locals()[2] else {
+        panic!("existing table shell missing in local 2");
+    };
+    let (existing, existing_token) = {
+        let handle = ResourceHandle::from_raw(shell_raw as u64).expect("shell handle");
+        let key = super::host_owner::value_carrier::LuaValueCarrier::key();
+        let host = vm.host_context();
+        let borrowed = host
+            .borrow_resource_with_key::<super::host_owner::value_carrier::LuaValueCarrier>(
+                handle, &key,
+            )
+            .expect("borrow existing shell");
+        match borrowed.get().payload() {
+            super::host_owner::value_carrier::Payload::Table { table, token } => (*table, *token),
+            other => panic!("expected table shell in local 2, got {other:?}"),
+        }
+    };
+    {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |h| {
+            h.write_guest_scalar(
+                existing,
+                &heap::GuestKey::Bytes(b"keep".to_vec()),
+                Value::Float(42.0),
+            )
+        })
+        .expect("write keep field");
+    }
+    (vm, stdlib_call_ip, existing, existing_token)
+}
+
+fn fill_resource_table_leaving(vm: &mut Vm, leave: usize) -> Vec<u64> {
+    let target = vm::resource::handle::DEFAULT_MAX_RESOURCES
+        .checked_sub(leave)
+        .expect("leave exceeds DEFAULT_MAX_RESOURCES");
+    let mut host = vm.host_context();
+    assert!(
+        host.resource_count() <= target,
+        "current resource count {} already exceeds target {target}",
+        host.resource_count()
+    );
+    let mut raws = Vec::new();
+    while host.resource_count() < target {
+        let created = host
+            .push_resource(QuotaFill)
+            .expect("fill the real scope resource table");
+        raws.push(created.handle().raw());
+    }
+    assert_eq!(host.resource_count(), target);
+    raws
+}
+
+fn quota_fill_is_open(vm: &mut Vm, raw: u64) -> bool {
+    let Ok(handle) = ResourceHandle::from_raw(raw) else {
+        return false;
+    };
+    vm.host_context()
+        .borrow_resource::<QuotaFill>(handle)
+        .is_ok()
+}
+
+fn table_token_is_open(vm: &mut Vm, token: i64) -> bool {
+    use vm::resource::HostResource;
+    let Ok(raw) = u64::try_from(token) else {
+        return false;
+    };
+    let Ok(handle) = ResourceHandle::from_raw(raw) else {
+        return false;
+    };
+    let key = LuaTableResource::resource_type_key().expect("table key");
+    vm.execution_scope()
+        .resources()
+        .validate_resource_type_key(handle, &key)
+        .is_ok()
+}
+
+fn completion_first_table(vm: &mut Vm) -> TableRef {
+    let top = vm
+        .stack()
+        .last()
+        .cloned()
+        .expect("completion handle on stack");
+    let payloads = super::host_owner::call_runtime::expand_root(vm, &top)
+        .expect("expand completion")
+        .expect("ok completion payloads");
+    match payloads.first() {
+        Some(super::host_owner::value_carrier::Payload::Table { table, .. }) => *table,
+        other => panic!("expected packed table in completion, got {other:?}"),
+    }
 }

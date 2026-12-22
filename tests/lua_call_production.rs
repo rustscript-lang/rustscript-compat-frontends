@@ -8,12 +8,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pd_vm_compat_frontends::{
-    install_lua_runtime, register_lua_hosts, strict_lua_compile_options, LuaCollection,
+    LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
 };
 use vm::resource::{HostResource, ResourceErrorCode};
 use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, ResourceCloseReason, ResourceHandle,
-    ResourceTypeKey, Value, Vm, VmStatus,
+    HostFunctionRegistry, ResourceCloseReason, ResourceHandle, ResourceTypeKey, Value, Vm,
+    VmStatus, compile_source_file_with_options,
 };
 
 fn exclusive_dir(label: &str) -> PathBuf {
@@ -57,7 +57,6 @@ fn run_chunk(name: &str, source: &str) -> Result<Vec<Value>, vm::VmError> {
     assert_eq!(status, VmStatus::Halted, "{name} must halt");
     LuaCollection::product_values(&mut vm)
 }
-
 
 fn number(name: &str, source: &str) -> f64 {
     match run_chunk(name, source).expect(name).as_slice() {
@@ -179,7 +178,8 @@ fn method_call_passes_receiver_once() {
 fn bridge_error(name: &str, mut mutate: impl FnMut(&mut vm::CallablePrototype)) -> String {
     let dir = exclusive_dir("lua-call-production");
     let path = dir.join(name);
-    std::fs::write(&path, "local function f() return 1 end return f()\n").expect("write lua source");
+    std::fs::write(&path, "local function f() return 1 end return f()\n")
+        .expect("write lua source");
     let mut compiled = compile_source_file_with_options(
         &path,
         strict_lua_compile_options().expect("strict options"),
@@ -430,8 +430,17 @@ fn root_multi_exact_and_zero_versus_one_nil() {
         values("root-multi.lua", "return 1, nil, 2\n"),
         vec![Value::Float(1.0), Value::Null, Value::Float(2.0)]
     );
-    assert!(values("root-zero.lua", "local function none() end\nreturn none()\n").is_empty());
-    assert_eq!(values("root-one-nil.lua", "return nil\n"), vec![Value::Null]);
+    assert!(
+        values(
+            "root-zero.lua",
+            "local function none() end\nreturn none()\n"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        values("root-one-nil.lua", "return nil\n"),
+        vec![Value::Null]
+    );
 }
 
 #[test]
@@ -544,8 +553,7 @@ fn child_fuel_stops_are_not_guest_and_resume_same_vm() {
         "local function spin()\n  local i = 0\n  while true do i = i + 1 end\n  return i\nend\nreturn spin()\n",
     );
     vm.set_fuel(4);
-    vm.set_fuel_check_interval(1)
-        .expect("fuel interval");
+    vm.set_fuel_check_interval(1).expect("fuel interval");
     let first = LuaCollection::run_vm(&mut vm, None).expect("first fuel stop");
     assert_eq!(first, VmStatus::Yielded);
     assert_eq!(vm.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
@@ -841,7 +849,11 @@ end
 return aliased(), shadowed()
 "
         ),
-        vec![Value::Float(3.0), Value::Float(42.0), Value::bytes(b"custom")]
+        vec![
+            Value::Float(3.0),
+            Value::Float(42.0),
+            Value::bytes(b"custom")
+        ]
     );
     // Directly affected original cases: tail_zero, tail_one_nil, parenthesized_single, xpcall forwarding
     assert!(

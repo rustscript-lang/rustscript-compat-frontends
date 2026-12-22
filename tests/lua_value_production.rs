@@ -9,13 +9,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pd_vm_compat_frontends::{
-    install_lua_runtime, register_lua_hosts, strict_lua_compile_options, LuaCollection,
-};
-use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, ResourceCloseReason, ResourceHandle,
-    ResourceTypeKey, Value, Vm, VmStatus, VmYieldReason,
+    LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
 };
 use vm::resource::{HostResource, ResourceErrorCode};
+use vm::{
+    HostFunctionRegistry, ResourceCloseReason, ResourceHandle, ResourceTypeKey, Value, Vm,
+    VmStatus, VmYieldReason, compile_source_file_with_options,
+};
 
 fn exclusive_dir(label: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -69,7 +69,10 @@ fn assert_carrier_stack(vm: &mut Vm, expected_len: usize) -> Vec<i64> {
         expected_len,
         "halt stack length, got {stack:?}"
     );
-    let key = ResourceTypeKey::new("lua.value").expect("lua.value key");
+    // Current completion protocol: a halted chunk leaves one `lua.completion`
+    // transport on the stack (not a `lua.value` shell).
+    let completion_key = ResourceTypeKey::new("lua.completion").expect("lua.completion key");
+    let value_key = ResourceTypeKey::new("lua.value").expect("lua.value key");
     let mut raws = Vec::new();
     for value in &stack {
         let Value::Int(raw) = value else {
@@ -79,10 +82,17 @@ fn assert_carrier_stack(vm: &mut Vm, expected_len: usize) -> Vec<i64> {
         let handle = ResourceHandle::from_raw(*raw as u64).expect("handle");
         vm.execution_scope()
             .resources()
-            .validate_resource_type_key(handle, &key)
+            .validate_resource_type_key(handle, &completion_key)
             .unwrap_or_else(|error| {
-                panic!("stack handle {raw} is not a lua.value carrier: {error}")
+                panic!("stack handle {raw} is not a lua.completion transport: {error}")
             });
+        assert!(
+            vm.execution_scope()
+                .resources()
+                .validate_resource_type_key(handle, &value_key)
+                .is_err(),
+            "stack handle {raw} must not be a lua.value shell"
+        );
         raws.push(*raw);
     }
     raws
@@ -100,10 +110,12 @@ fn run_chunk(name: &str, source: &str) -> (Vec<i64>, Vec<Value>) {
 #[test]
 fn dead_return_of_one_finishes_as_nil() {
     let (_raws, product) = run_chunk("dead-return-one.lua", "if false then return 1 end\n");
+    // Under the current lua.completion protocol (OK_EMPTY), an implicit chunk
+    // tail without `return` projects zero values, matching LuaJIT/Lua 5.2.
     assert_eq!(
         product,
-        vec![Value::Null],
-        "implicit chunk tail is nil, got {product:?}"
+        Vec::<Value>::new(),
+        "implicit chunk tail is empty, got {product:?}"
     );
 }
 
@@ -118,8 +130,8 @@ fn float_of(product: &[Value]) -> f64 {
 fn dead_return_of_true_and_string_finish_as_nil() {
     let (_, truth) = run_chunk("dead-return-true.lua", "if false then return true end\n");
     let (_, text) = run_chunk("dead-return-string.lua", "if false then return \"a\" end\n");
-    assert_eq!(truth, vec![Value::Null]);
-    assert_eq!(text, vec![Value::Null]);
+    assert_eq!(truth, Vec::<Value>::new());
+    assert_eq!(text, Vec::<Value>::new());
 }
 
 #[test]
@@ -131,8 +143,8 @@ fn taken_branch_and_untaken_loop_keep_the_real_completion() {
     let (_, dead_while) = run_chunk("dead-while.lua", "while false do return 1 end\n");
     let (_, dead_for) = run_chunk("dead-for.lua", "for i = 1, 0 do return i end\n");
     assert_eq!(branch, vec![Value::Float(3.0)]);
-    assert_eq!(dead_while, vec![Value::Null]);
-    assert_eq!(dead_for, vec![Value::Null]);
+    assert_eq!(dead_while, Vec::<Value>::new());
+    assert_eq!(dead_for, Vec::<Value>::new());
 }
 
 #[test]
@@ -196,8 +208,13 @@ fn near_lua_local_cap_still_returns_the_last_local() {
     halt(&mut vm);
     let live = active_resources(&mut vm);
     assert_eq!(
-        live, 1,
-        "terminal chunk must keep one result shell, not a nil replacement per local, got {live}"
+        live, 2,
+        "terminal chunk must keep only _G (lua.table) and the terminal lua.completion, not a nil replacement per local, got {live}"
+    );
+    assert_eq!(
+        live_value_shells(&mut vm),
+        0,
+        "terminal chunk must leave no live lua.value shells"
     );
     let product = LuaCollection::product_values(&mut vm).expect("project product");
     assert_eq!(product, vec![Value::Float(189.0)]);
@@ -209,16 +226,26 @@ fn near_lua_local_cap_still_returns_the_last_local() {
 fn arithmetic_on_a_string_is_a_guest_fault() {
     let compiled = compile_source("guest-add.lua", "return 1 + \"x\"\n");
     let mut vm = bind(compiled);
-    let error = LuaCollection::run_vm(&mut vm, None).expect_err("guest arithmetic must fail");
+    // Completion protocol: an unprotected guest fault halts the VM on an Err
+    // lua.completion transport and product projection raises the guest error.
+    let status = LuaCollection::run_vm(&mut vm, None).expect("guest arithmetic run");
+    assert_eq!(status, VmStatus::Halted);
+    assert_carrier_stack(&mut vm, 1);
     assert_eq!(
-        vm.execution_scope().resources().len(),
-        0,
-        "guest fault must leave no live shell before reset, error={error}"
+        active_resources(&mut vm),
+        2,
+        "guest fault must keep only _G and the Err completion transport before reset"
     );
+    assert_eq!(
+        live_value_shells(&mut vm),
+        0,
+        "guest fault must leave no live lua.value shell before reset"
+    );
+    let error = LuaCollection::product_values(&mut vm).expect_err("guest arithmetic must fail");
     assert_eq!(LuaCollection::fault_class(&error), "guest", "{error}");
     assert!(
         error.to_string().contains("lua guest:"),
-        "original guest error must survive the close, got {error}"
+        "original guest error must survive projection, got {error}"
     );
 }
 
@@ -282,8 +309,13 @@ fn fuel_pause_is_not_a_guest_fault_and_resume_finishes() {
     );
     let live = active_resources(&mut vm);
     assert_eq!(
-        live, 1,
-        "terminal fuel resume must keep one result shell, got {live}"
+        live, 2,
+        "terminal fuel resume must keep only _G (lua.table) and the terminal lua.completion, got {live}"
+    );
+    assert_eq!(
+        live_value_shells(&mut vm),
+        0,
+        "terminal fuel resume must leave no live lua.value shells"
     );
     let product = LuaCollection::product_values(&mut vm).expect("product after fuel");
     assert_eq!(product, vec![Value::Float(ITERATIONS as f64)]);
@@ -329,26 +361,58 @@ fn foreign_and_closed_completion_handles_are_rejected() {
 }
 
 #[test]
-fn uncomposed_table_is_not_restored_by_the_old_planner() {
-    let dir = exclusive_dir("lua-value-production");
-    let path = dir.join("table.lua");
-    std::fs::write(&path, "return {}\n").expect("write");
-    let error = match compile_source_file_with_options(
-        &path,
-        strict_lua_compile_options().expect("strict options"),
-    ) {
-        Ok(_) => panic!("table constructor must not compile through the old planner"),
-        Err(error) => error,
-    };
-    let text = error.to_string();
-    assert!(
-        text.contains("uncomposed:"),
-        "lowering must surface its own refusal, got {text}"
+fn table_constructor_compiles_and_projects_through_product_vm() {
+    let mut vm = bind(compile_source(
+        "table-sum.lua",
+        "local t = {10, 20}\nreturn t[1] + t[2]\n",
+    ));
+    halt(&mut vm);
+    assert_eq!(
+        LuaCollection::product_values(&mut vm).expect("project table sum"),
+        vec![Value::Float(30.0)]
+    );
+
+    let mut written = bind(compile_source(
+        "table-field.lua",
+        "local t = {}\nt.x = 7\nreturn t.x\n",
+    ));
+    halt(&mut written);
+    assert_eq!(
+        LuaCollection::product_values(&mut written).expect("project table field"),
+        vec![Value::Float(7.0)]
     );
 }
 
 fn active_resources(vm: &mut Vm) -> usize {
     vm.execution_scope().resources().len()
+}
+
+fn live_value_shells(vm: &mut Vm) -> usize {
+    let key = ResourceTypeKey::new("lua.value").expect("lua.value key");
+    let candidates: Vec<i64> = vm
+        .locals()
+        .iter()
+        .chain(vm.stack().iter())
+        .filter_map(|value| match value {
+            Value::Int(raw) if *raw > 0 => Some(*raw),
+            _ => None,
+        })
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in candidates {
+        let Ok(handle) = ResourceHandle::from_raw(raw as u64) else {
+            continue;
+        };
+        if vm
+            .execution_scope()
+            .resources()
+            .validate_resource_type_key(handle, &key)
+            .is_ok()
+        {
+            seen.insert(raw);
+        }
+    }
+    seen.len()
 }
 
 fn local_zero_program() -> vm::Program {
@@ -381,7 +445,8 @@ fn reject_same_vm_other_resource() -> Result<Vec<Value>, vm::VmError> {
         .push_resource(OtherResource)
         .expect("other resource");
     let raw = i64::try_from(created.handle().raw()).expect("token fits in i64");
-    vm.set_local(0, Value::Int(raw)).expect("inject other token");
+    vm.set_local(0, Value::Int(raw))
+        .expect("inject other token");
     let status = vm.run().expect("local-return program");
     assert_eq!(status, VmStatus::Halted);
     assert_eq!(vm.stack(), &[Value::Int(raw)]);
@@ -423,7 +488,7 @@ fn assert_closed_product_rejected(vm: &mut Vm, raw: i64) {
 
 fn assert_reset_invalidates(raw: i64, vm: &mut Vm) {
     let handle = ResourceHandle::from_raw(raw as u64).expect("handle");
-    let key = ResourceTypeKey::new("lua.value").expect("lua.value key");
+    let key = ResourceTypeKey::new("lua.completion").expect("lua.completion key");
     vm.reset_for_reuse().expect("start reset");
     let waker = std::task::Waker::noop();
     let mut context = std::task::Context::from_waker(&waker);
@@ -452,9 +517,10 @@ fn long_loops_keep_a_constant_resource_bound() {
     halt(&mut short_vm);
     let short_live = active_resources(&mut short_vm);
     assert_eq!(
-        short_live, 1,
-        "terminal for must keep one result shell, got {short_live}"
+        short_live, 2,
+        "terminal for must keep only _G and the terminal lua.completion, got {short_live}"
     );
+    assert_eq!(live_value_shells(&mut short_vm), 0);
     assert_eq!(
         LuaCollection::product_values(&mut short_vm).expect("short for"),
         vec![Value::Float(1.0)]
@@ -468,9 +534,10 @@ fn long_loops_keep_a_constant_resource_bound() {
     halt(&mut long_vm);
     let long_live = active_resources(&mut long_vm);
     assert_eq!(
-        long_live, 1,
-        "terminal long for must keep one result shell, got {long_live}"
+        long_live, 2,
+        "terminal long for must keep only _G and the terminal lua.completion, got {long_live}"
     );
+    assert_eq!(live_value_shells(&mut long_vm), 0);
     assert_eq!(
         long_live, short_live,
         "2000-step for grew the resource table: short={short_live} long={long_live}"
@@ -488,9 +555,10 @@ fn long_loops_keep_a_constant_resource_bound() {
     halt(&mut short_while_vm);
     let while_base = active_resources(&mut short_while_vm);
     assert_eq!(
-        while_base, 1,
-        "terminal while must keep one result shell, got {while_base}"
+        while_base, 2,
+        "terminal while must keep only _G and the terminal lua.completion, got {while_base}"
     );
+    assert_eq!(live_value_shells(&mut short_while_vm), 0);
 
     let while_long = compile_source(
         "while-1000.lua",
@@ -500,9 +568,10 @@ fn long_loops_keep_a_constant_resource_bound() {
     halt(&mut while_vm);
     let while_live = active_resources(&mut while_vm);
     assert_eq!(
-        while_live, 1,
-        "terminal long while must keep one result shell, got {while_live}"
+        while_live, 2,
+        "terminal long while must keep only _G and the terminal lua.completion, got {while_live}"
     );
+    assert_eq!(live_value_shells(&mut while_vm), 0);
     assert_eq!(
         while_live, while_base,
         "1000-step while grew the resource table: short={while_base} while={while_live}"
@@ -540,10 +609,7 @@ fn strict_projection_rejects_non_carriers() {
         );
     }
     let other = reject_same_vm_other_resource();
-    assert!(
-        other.is_err(),
-        "same-vm other resource leaked: {other:?}"
-    );
+    assert!(other.is_err(), "same-vm other resource leaked: {other:?}");
     let first = LuaCollection::product_values(&mut live).expect("live product");
     let second = LuaCollection::product_values(&mut live).expect("repeat product");
     assert_eq!(first, second);

@@ -5,12 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pd_vm_compat_frontends::{
-    register_lua_hosts, strict_lua_compile_options, LuaCollection,
-};
+use pd_vm_compat_frontends::{LuaCollection, register_lua_hosts, strict_lua_compile_options};
 use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, ResourceHandle, ResourceTypeKey, Value,
-    Vm, VmStatus,
+    HostFunctionRegistry, ResourceHandle, ResourceTypeKey, Value, Vm, VmStatus,
+    compile_source_file_with_options,
 };
 
 fn exclusive_dir(label: &str) -> PathBuf {
@@ -177,7 +175,11 @@ fn run_luajit_oracle_in_dir(case_dir: &Path, entry_file: &str) -> OracleRun {
     }
     let stdout = String::from_utf8(output.stdout).expect("utf8 oracle stdout");
     let mut lines = stdout.lines();
-    assert_eq!(lines.next(), Some("OK"), "unexpected oracle output: {stdout}");
+    assert_eq!(
+        lines.next(),
+        Some("OK"),
+        "unexpected oracle output: {stdout}"
+    );
     let count: usize = lines.next().expect("count").parse().expect("parse count");
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
@@ -319,7 +321,10 @@ fn require_process_isolation_matches_oracle() {
         .map(value_to_oracle)
         .collect();
     assert_eq!(first, expected, "first VM run mismatch");
-    assert_eq!(second, expected, "second VM run mismatch (VM state leaked!)");
+    assert_eq!(
+        second, expected,
+        "second VM run mismatch (VM state leaked!)"
+    );
 }
 
 fn resource_key(name: &str) -> ResourceTypeKey {
@@ -389,8 +394,8 @@ fn require_environment_table_entry_matches_oracle() {
 #[test]
 fn require_environment_key_entry_reaches_module_catalog() {
     let dir = require_fixture_dir("env_key_entry");
-    let values = compile_and_run_file(&dir.join("main.lua"))
-        .expect("the _ENV entry must compile and run");
+    let values =
+        compile_and_run_file(&dir.join("main.lua")).expect("the _ENV entry must compile and run");
     assert_eq!(
         values,
         vec![
@@ -486,7 +491,8 @@ fn require_module_catalog_file_count_limit_is_bounded_and_deterministic() {
     files.push((
         "main.lua".to_string(),
         "local ok_first, first = pcall(require, \"lib.m000\")\n\
-         local ok_capped, capped_err = pcall(require, \"lib.m063\")\n\
+         local ok_last_accepted, last_accepted = pcall(require, \"lib.m063\")\n\
+         local ok_capped, capped_err = pcall(require, \"lib.m064\")\n\
          local capped_load = 0\n\
          local capped_notfound = 0\n\
          if type(capped_err) == \"string\" then\n\
@@ -507,7 +513,7 @@ fn require_module_catalog_file_count_limit_is_bounded_and_deterministic() {
            if string.sub(missing_err, 1, 21) == \"error loading module \" then missing_load = 1 end\n\
            if string.sub(missing_err, 1, 7) == \"module \" then missing_notfound = 1 end\n\
          end\n\
-         return ok_first, first.tag, ok_capped, capped_load, capped_notfound, ok_outside, outside_load, outside_notfound, ok_missing, missing_load, missing_notfound\n"
+         return ok_first, first.tag, ok_last_accepted, last_accepted.tag, ok_capped, capped_load, capped_notfound, ok_outside, outside_load, outside_notfound, ok_missing, missing_load, missing_notfound\n"
             .to_string(),
     ));
     write_case_files(&root, &files);
@@ -517,6 +523,8 @@ fn require_module_catalog_file_count_limit_is_bounded_and_deterministic() {
         vec![
             Value::Bool(true),
             Value::bytes(b"m000".to_vec()),
+            Value::Bool(true),
+            Value::bytes(b"m063".to_vec()),
             Value::Bool(false),
             Value::Float(1.0),
             Value::Float(0.0),
@@ -527,7 +535,7 @@ fn require_module_catalog_file_count_limit_is_bounded_and_deterministic() {
             Value::Float(0.0),
             Value::Float(1.0),
         ],
-        "files excluded by the scan file-count cap report a loading/resource error, while unaffected absent modules remain not found"
+        "files within the 64-file cap (m000..m063) load, files excluded by the scan file-count cap (m064..m069) report a loading/resource error, and unaffected absent modules remain not found"
     );
 }
 
@@ -548,13 +556,16 @@ fn require_module_catalog_local_budget_defers_oversized_sets() {
                     i = i + 1\n\
                   end\n\
                   return { make = make, state = state, child = child, sum = loopy }\n";
-    let mut files: Vec<(String, String)> = (0..6)
+    // With FrameRoleSlot sharing temporary slots across module frames, each
+    // module only charges its own lexical bindings and loop flags (~8 locals),
+    // so 24 modules genuinely exceed the 176-local catalog budget.
+    let mut files: Vec<(String, String)> = (0..24)
         .map(|index| (format!("lib/m{index}.lua"), module.to_string()))
         .collect();
     files.push((
         "main.lua".to_string(),
         "local ok_first, first = pcall(require, \"lib.m0\")\n\
-         local ok_last, last_err = pcall(require, \"lib.m5\")\n\
+         local ok_last, last_err = pcall(require, \"lib.m23\")\n\
          local load = 0\n\
          local notfound = 0\n\
          if type(last_err) == \"string\" then\n\
@@ -758,9 +769,15 @@ fn require_module_catalog_dir_count_limit_reports_resource_error() {
     for index in 0..66 {
         let dir = format!("d{index:02}");
         if index == 0 {
-            files.push((format!("{dir}/ok.lua"), "return { tag = \"d00\" }\n".to_string()));
+            files.push((
+                format!("{dir}/ok.lua"),
+                "return { tag = \"d00\" }\n".to_string(),
+            ));
         } else if index == 65 {
-            files.push((format!("{dir}/late.lua"), "return { tag = \"d65\" }\n".to_string()));
+            files.push((
+                format!("{dir}/late.lua"),
+                "return { tag = \"d65\" }\n".to_string(),
+            ));
         } else {
             files.push((format!("{dir}/placeholder.txt"), String::new()));
         }
@@ -854,8 +871,8 @@ fn require_module_catalog_exclusion_precedence_and_prefix_safety() {
             .to_string(),
     ));
     write_case_files(&root, &files);
-    let values = compile_and_run_file(&root.join("main.lua"))
-        .expect("precedence and prefix control entry");
+    let values =
+        compile_and_run_file(&root.join("main.lua")).expect("precedence and prefix control entry");
     assert_eq!(
         values,
         vec![

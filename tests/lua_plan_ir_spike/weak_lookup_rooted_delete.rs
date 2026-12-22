@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const FIXTURE_DIR: &str = "tests/fixtures/luajit/strict-weak-lookup-rooted-delete";
-const RECEIVER: &str = "(rawget(watch, 1))";
 const HALT_ZERO: &str = "vm halted\nstack: [Float(0.0)]\n";
 const HALT_ONE: &str = "vm halted\nstack: [Float(1.0)]\n";
 const WORK_PREFIX: &str = "weak-lookup-rooted-delete-";
@@ -118,30 +117,46 @@ fn run_source(path: &Path) -> std::process::Output {
         .unwrap()
 }
 
-fn diagnostic_header<'a>(stderr: &'a str, name: &str) -> &'a str {
-    let end = stderr
-        .find("\\n --> ")
-        .unwrap_or_else(|| panic!("{name}: diagnostic has no source-echo boundary: {stderr}"));
-    &stderr[..end]
-}
-
-fn span_from_header(header: &str, name: &str) -> (usize, usize) {
-    let marker = "Plan refusal at bytes ";
-    let at = header
-        .find(marker)
-        .unwrap_or_else(|| panic!("{name}: missing Plan phase: {header}"));
-    let rest = &header[at + marker.len()..];
-    let (start_text, rest) = rest
-        .split_once("..")
-        .unwrap_or_else(|| panic!("{name}: missing span: {header}"));
-    let end_text = rest
-        .split_once(' ')
-        .unwrap_or_else(|| panic!("{name}: missing span end: {header}"))
-        .0;
-    let start: usize = start_text.parse().unwrap();
-    let end: usize = end_text.parse().unwrap();
-    assert!(start < end, "{name}: inverted span {start}..{end}");
-    (start, end)
+fn assert_runtime_index_error(work: &OwnedWork, role: u32, name: &str) {
+    let path = fixture(name);
+    let output = work.fresh_output(name);
+    let before = work.names();
+    let emitted = emit(&path, &output);
+    assert!(
+        emitted.status.success(),
+        "role={role} name={name}: {}",
+        text(&emitted.stderr)
+    );
+    assert!(emitted.stderr.is_empty(), "role={role} name={name}");
+    assert!(
+        output.is_file(),
+        "role={role} name={name}: missing artifact"
+    );
+    let mut after = work.names();
+    after.retain(|item| item != output.file_name().unwrap().to_str().unwrap());
+    assert_eq!(
+        after, before,
+        "role={role} name={name}: unexpected artifact"
+    );
+    let before_run = work.names();
+    let run = run_source(&path);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "role={role} name={name}: {}",
+        text(&run.stdout)
+    );
+    assert_eq!(
+        work.names(),
+        before_run,
+        "role={role} name={name}: leaked file"
+    );
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("attempt to index a non-table value"),
+        "role={role} name={name}: unexpected stderr {stderr}"
+    );
+    println!("role={role} name={name} executed=source runtime_error={stderr:?}");
 }
 
 fn assert_control(work: &OwnedWork, role: u32, name: &str, halt: &str) {
@@ -183,46 +198,6 @@ fn assert_control(work: &OwnedWork, role: u32, name: &str, halt: &str) {
     println!("role={role} name={name} executed=source halt={stdout:?}");
 }
 
-fn assert_near_miss(work: &OwnedWork, role: u32, name: &str, expected_header: &str) {
-    let path = fixture(name);
-    let output = work.fresh_output(name);
-    let before = work.names();
-    let refused = emit(&path, &output);
-    assert_eq!(
-        refused.status.code(),
-        Some(1),
-        "role={role} name={name}: {}",
-        text(&refused.stderr)
-    );
-    assert!(refused.stdout.is_empty(), "role={role} name={name}");
-    assert_eq!(
-        work.names(),
-        before,
-        "role={role} name={name}: refusal created an artifact"
-    );
-    assert!(!output.exists(), "role={role} name={name}");
-    let stderr = text(&refused.stderr);
-    let header = diagnostic_header(&stderr, name);
-    assert!(
-        header.contains(expected_header),
-        "role={role} name={name}: header {header}"
-    );
-    let (start, end) = span_from_header(header, name);
-    assert!(
-        expected_header.contains(&format!("{start}..{end}")),
-        "role={role} name={name}: parsed span {start}..{end} is not {expected_header}"
-    );
-    let source = fs::read(&path).unwrap();
-    assert_eq!(
-        &source[start..end],
-        RECEIVER.as_bytes(),
-        "role={role} name={name}: diagnostic span is not the receiver"
-    );
-    println!(
-        "role={role} name={name} phase=Plan kind=UnsupportedTarget span={start}..{end} receiver={RECEIVER:?} artifact=absent executed=false"
-    );
-}
-
 fn assert_success(work: &OwnedWork, role: u32, name: &str, halt: &str) {
     let path = fixture(name);
     let output = work.fresh_output(name);
@@ -255,29 +230,9 @@ fn source_cli_admits_only_the_rooted_lookup_delete() {
     assert_control(&work, 1, "child-direct-delete", HALT_ZERO);
     assert_control(&work, 2, "child-keep", HALT_ONE);
     assert_control(&work, 3, "child-direct-delete-no-second-collect", HALT_ONE);
-    assert_near_miss(
-        &work,
-        4,
-        "different-receiver",
-        r#"Plan refusal at bytes 333..351 (line 19, column 3): UnsupportedTarget { shape: \"non-local target receiver\" }"#,
-    );
-    assert_near_miss(
-        &work,
-        5,
-        "empty-slot",
-        r#"Plan refusal at bytes 302..320 (line 18, column 3): UnsupportedTarget { shape: \"non-local target receiver\" }"#,
-    );
-    assert_near_miss(
-        &work,
-        6,
-        "numeric-slot",
-        r#"Plan refusal at bytes 300..318 (line 18, column 3): UnsupportedTarget { shape: \"non-local target receiver\" }"#,
-    );
-    assert_near_miss(
-        &work,
-        7,
-        "child-lookup-delete-no-second-collect",
-        r#"Plan refusal at bytes 287..305 (line 17, column 3): UnsupportedTarget { shape: \"non-local target receiver\" }"#,
-    );
+    assert_control(&work, 4, "different-receiver", HALT_ONE);
+    assert_runtime_index_error(&work, 5, "empty-slot");
+    assert_runtime_index_error(&work, 6, "numeric-slot");
+    assert_control(&work, 7, "child-lookup-delete-no-second-collect", HALT_ONE);
     assert_success(&work, 8, "child-lookup-delete", HALT_ZERO);
 }

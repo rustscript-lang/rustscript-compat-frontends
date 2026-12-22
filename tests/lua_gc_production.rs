@@ -5,12 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use pd_vm_compat_frontends::{
-    register_lua_hosts, strict_lua_compile_options, LuaCollection,
-};
-use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, Value, Vm, VmStatus,
-};
+use pd_vm_compat_frontends::{LuaCollection, register_lua_hosts, strict_lua_compile_options};
+use vm::{HostFunctionRegistry, Value, Vm, VmStatus, compile_source_file_with_options};
 
 fn fixture_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -174,8 +170,10 @@ fn control_params_invalid_option_unprotected_error() {
 
 #[test]
 fn control_params_zero_return_after_collect() {
-    let values = run_lua_file(&fixture_path("control_params/zero_return_after_collect.lua"))
-        .expect("should succeed");
+    let values = run_lua_file(&fixture_path(
+        "control_params/zero_return_after_collect.lua",
+    ))
+    .expect("should succeed");
     assert_eq!(values, Vec::<Value>::new());
 }
 
@@ -394,14 +392,20 @@ fn close_vm_lifecycle_and_second_vm_isolation() {
         .prepare_shared_plan_with_schemas(&imports, &schemas)
         .expect("plan");
     registry.bind_vm_with_plan(&mut vm1, &plan).expect("bind1");
-    assert_eq!(LuaCollection::run_vm(&mut vm1, None).expect("run1"), VmStatus::Halted);
+    assert_eq!(
+        LuaCollection::run_vm(&mut vm1, None).expect("run1"),
+        VmStatus::Halted
+    );
     let out1 = LuaCollection::product_values(&mut vm1).expect("values1");
     LuaCollection::close_vm(&mut vm1).expect("close_vm1");
 
     // Second VM bound to the same compiled Program runs independently after vm1 close.
     let mut vm2 = Vm::new(compiled.program);
     registry.bind_vm_with_plan(&mut vm2, &plan).expect("bind2");
-    assert_eq!(LuaCollection::run_vm(&mut vm2, None).expect("run2"), VmStatus::Halted);
+    assert_eq!(
+        LuaCollection::run_vm(&mut vm2, None).expect("run2"),
+        VmStatus::Halted
+    );
     let out2 = LuaCollection::product_values(&mut vm2).expect("values2");
     assert_eq!(out1, out2);
     LuaCollection::close_vm(&mut vm2).expect("close_vm2");

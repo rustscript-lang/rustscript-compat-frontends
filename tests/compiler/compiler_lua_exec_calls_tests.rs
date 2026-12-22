@@ -37,8 +37,11 @@ fn prepare(name: &str) -> Vm {
 
 fn run_fixture(name: &str) -> Vec<Value> {
     let mut vm = prepare(name);
-    assert_eq!(vm.run().expect("fixture run"), VmStatus::Halted);
-    vm.stack().to_vec()
+    assert_eq!(
+        LuaCollection::run_vm(&mut vm, None).expect("fixture run"),
+        VmStatus::Halted
+    );
+    LuaCollection::product_values(&mut vm).expect("lua value projection")
 }
 
 #[test]
@@ -68,6 +71,7 @@ fn pcall_guest_error_returns_false_and_the_message() {
         "a true status would return the string ok, not an empty stack"
     );
     match &stack[0] {
+        Value::Bytes(message) => assert_eq!(message.as_ref(), b"guest"),
         Value::String(message) => assert_eq!(message.as_str(), "guest"),
         other => panic!("guest error must halt with the message, got {other:?}"),
     }

@@ -31,8 +31,11 @@ fn run_fixture(name: &str) -> Vec<Value> {
         .bind_vm_cached(&mut vm)
         .expect("exact schema binding");
     install_lua_runtime(&mut vm, LuaCollection::Enabled).expect("canonical per-VM state");
-    assert_eq!(vm.run().expect("fixture run"), VmStatus::Halted);
-    vm.stack().to_vec()
+    assert_eq!(
+        LuaCollection::run_vm(&mut vm, None).expect("fixture run"),
+        VmStatus::Halted
+    );
+    LuaCollection::product_values(&mut vm).expect("lua value projection")
 }
 
 #[test]

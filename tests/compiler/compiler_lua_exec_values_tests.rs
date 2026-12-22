@@ -9,7 +9,6 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 
 use pd_vm_compat_frontends::strict_lua_compile_options;
 use vm::{OpCode, SourceFlavor, Value};
@@ -80,26 +79,31 @@ fn constants(program: &vm::Program, code: &[Insn]) -> Vec<Value> {
     code.iter()
         .filter(|insn| insn.op == OpCode::Ldc)
         .map(|insn| {
-            let index = u32::from_le_bytes(insn.operand.as_slice().try_into().expect("ldc"))
-                as usize;
+            let index =
+                u32::from_le_bytes(insn.operand.as_slice().try_into().expect("ldc")) as usize;
             program.constants[index].clone()
         })
         .collect()
 }
 
-fn refuse(source: &str, needle: &str) {
-    let Err(error) = vm::compile_source_with_flavor_and_options(
-        source,
-        SourceFlavor::Lua,
-        strict_options(),
-    ) else {
-        panic!("source must stay refused");
+fn host_call_positions(program: &vm::Program, code: &[Insn], import_name: &str) -> Vec<usize> {
+    let Some(target) = program
+        .imports
+        .iter()
+        .position(|import| import.name == import_name)
+    else {
+        return Vec::new();
     };
-    let display = error.to_string();
-    assert!(
-        display.contains(needle),
-        "refusal {display} does not contain {needle}"
-    );
+    code.iter()
+        .enumerate()
+        .filter_map(|(pos, insn)| {
+            if insn.op != OpCode::Call || insn.operand.len() < 2 {
+                return None;
+            }
+            let index = u16::from_le_bytes([insn.operand[0], insn.operand[1]]) as usize;
+            (index == target).then_some(pos)
+        })
+        .collect()
 }
 
 #[test]
@@ -109,7 +113,11 @@ fn seven_divided_by_two_halts_at_three_and_a_half() {
     let compiled = compile(source);
     let code = decode(&compiled.program.code);
     let listing = vm::disassemble_program(&compiled.program);
-    assert_eq!(count(&code, OpCode::Div), 1, "{listing}");
+    assert_eq!(
+        host_call_positions(&compiled.program, &code, "lua_call::guest_bin").len(),
+        1,
+        "{listing}"
+    );
     assert!(
         !constants(&compiled.program, &code).contains(&Value::Float(3.5)),
         "the quotient was folded\n{listing}"
@@ -123,8 +131,14 @@ fn negated_five_modulo_three_halts_at_one() {
     let compiled = compile(source);
     let code = decode(&compiled.program.code);
     let listing = vm::disassemble_program(&compiled.program);
-    assert!(count(&code, OpCode::Neg) >= 1, "{listing}");
-    assert!(count(&code, OpCode::Call) >= 1, "{listing}");
+    assert!(
+        !host_call_positions(&compiled.program, &code, "lua_call::guest_un").is_empty(),
+        "{listing}"
+    );
+    assert!(
+        !host_call_positions(&compiled.program, &code, "lua_call::guest_bin").is_empty(),
+        "{listing}"
+    );
     assert_eq!(count(&code, OpCode::Mod), 0, "{listing}");
     assert!(
         !constants(&compiled.program, &code).contains(&Value::Float(1.0)),
@@ -135,14 +149,13 @@ fn negated_five_modulo_three_halts_at_one() {
 #[test]
 fn zero_and_yes_halts_at_the_string() {
     let source = "return 0 and \"yes\"\n";
-    assert_cli_stack("and", source, "[String(\"yes\")]");
+    assert_cli_stack("and", source, "[Bytes([121, 101, 115])]");
     let compiled = compile(source);
     let code = decode(&compiled.program.code);
     let listing = vm::disassemble_program(&compiled.program);
-    assert!(count(&code, OpCode::Ceq) >= 1, "{listing}");
-    assert!(count(&code, OpCode::Not) >= 1, "{listing}");
+    assert!(count(&code, OpCode::Brfalse) >= 1, "{listing}");
     assert!(
-        constants(&compiled.program, &code).contains(&Value::String(Arc::new("yes".into()))),
+        constants(&compiled.program, &code).contains(&Value::Bytes(b"yes".to_vec().into())),
         "{listing}"
     );
 }
@@ -154,10 +167,13 @@ fn negated_two_squared_halts_at_negative_four() {
     let compiled = compile(source);
     let code = decode(&compiled.program.code);
     let listing = vm::disassemble_program(&compiled.program);
-    assert!(count(&code, OpCode::Call) >= 1, "{listing}");
-    let call = code.iter().position(|insn| insn.op == OpCode::Call).expect("pow");
-    let neg = code.iter().position(|insn| insn.op == OpCode::Neg).expect("neg");
-    assert!(call < neg, "negation must follow the power\n{listing}");
+    let pow = *host_call_positions(&compiled.program, &code, "lua_call::guest_bin")
+        .first()
+        .expect("pow");
+    let neg = *host_call_positions(&compiled.program, &code, "lua_call::guest_un")
+        .first()
+        .expect("neg");
+    assert!(pow < neg, "negation must follow the power\n{listing}");
     assert!(
         !constants(&compiled.program, &code).contains(&Value::Float(-4.0)),
         "the power was folded\n{listing}"
@@ -171,7 +187,8 @@ fn two_to_the_three_to_the_two_halts_at_512() {
     let compiled = compile(source);
     let code = decode(&compiled.program.code);
     let listing = vm::disassemble_program(&compiled.program);
-    assert_eq!(count(&code, OpCode::Call), 2, "{listing}");
+    let pow_calls = host_call_positions(&compiled.program, &code, "lua_call::guest_bin");
+    assert_eq!(pow_calls.len(), 2, "{listing}");
     let loaded: Vec<Value> = constants(&compiled.program, &code);
     assert!(
         !loaded.contains(&Value::Float(512.0)),
@@ -181,31 +198,22 @@ fn two_to_the_three_to_the_two_halts_at_512() {
         !loaded.contains(&Value::Float(64.0)),
         "the power was associated left\n{listing}"
     );
-    let first_call = code.iter().position(|insn| insn.op == OpCode::Call).expect("inner");
-    let before: Vec<Value> = code[..first_call]
+    let first_call = pow_calls[0];
+    let before_floats: Vec<Value> = code[..first_call]
         .iter()
         .filter(|insn| insn.op == OpCode::Ldc)
         .map(|insn| {
-            let index = u32::from_le_bytes(insn.operand.as_slice().try_into().expect("ldc"))
-                as usize;
+            let index =
+                u32::from_le_bytes(insn.operand.as_slice().try_into().expect("ldc")) as usize;
             compiled.program.constants[index].clone()
         })
+        .filter(|value| matches!(value, Value::Float(_)))
         .collect();
     assert_eq!(
-        before,
+        before_floats,
         vec![Value::Float(2.0), Value::Float(3.0), Value::Float(2.0)],
         "right-associative power evaluates the base, then the inner power\n{listing}"
     );
-}
-
-#[test]
-fn one_plus_one_stays_refused() {
-    refuse("return 1 + 1\n", "non-call return value");
-}
-
-#[test]
-fn local_plus_two_literal_quotient_stays_refused() {
-    refuse("local x = 5\nreturn 2 / 3\n", "non-call return value");
 }
 
 #[test]
@@ -220,7 +228,8 @@ fn parenthesised_list_index_halts_at_seven() {
     assert!(loaded.contains(&Value::Float(7.0)), "{listing}");
     assert!(loaded.contains(&Value::Float(42.0)), "{listing}");
     assert!(
-        count(&code, OpCode::Ret) == 1 && code.iter().filter(|insn| insn.op == OpCode::Ldc).count() > 1,
+        !host_call_positions(&compiled.program, &code, "lua_table::new").is_empty()
+            && !host_call_positions(&compiled.program, &code, "lua_call::guest_get").is_empty(),
         "the index was folded\n{listing}"
     );
 }

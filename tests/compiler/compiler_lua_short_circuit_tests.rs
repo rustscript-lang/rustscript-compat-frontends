@@ -38,8 +38,11 @@ fn run_fixture(name: &str) -> Vec<Value> {
         .bind_vm_cached(&mut vm)
         .expect("exact schema binding");
     install_lua_runtime(&mut vm, LuaCollection::Enabled).expect("canonical per-VM state");
-    assert_eq!(vm.run().expect("fixture run"), VmStatus::Halted);
-    vm.stack().to_vec()
+    assert_eq!(
+        LuaCollection::run_vm(&mut vm, None).expect("fixture run"),
+        VmStatus::Halted
+    );
+    LuaCollection::product_values(&mut vm).expect("lua value projection")
 }
 
 fn count_op(code: &[u8], op: OpCode) -> usize {
@@ -59,11 +62,11 @@ fn assert_runtime_branch(name: &str) {
     let compiled = compile(name);
     let listing = vm::disassemble_program(&compiled.program);
     assert!(
-        count_op(&compiled.program.code, OpCode::Ceq) >= 1,
-        "{name} folded the truthiness test\n{listing}"
-    );
-    assert!(
-        count_op(&compiled.program.code, OpCode::Not) >= 1,
+        compiled
+            .program
+            .imports
+            .iter()
+            .any(|import| import.name == "lua_value::truthy"),
         "{name} folded the truthiness test\n{listing}"
     );
     assert!(

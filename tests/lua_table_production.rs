@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pd_vm_compat_frontends::{
-    install_lua_runtime, register_lua_hosts, strict_lua_compile_options, LuaCollection,
+    LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
 };
 use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, ResourceCloseReason, ResourceHandle,
-    ResourceTypeKey, Value, Vm, VmStatus, VmYieldReason,
+    HostFunctionRegistry, ResourceCloseReason, ResourceHandle, ResourceTypeKey, Value, Vm,
+    VmStatus, VmYieldReason, compile_source_file_with_options,
 };
 
 fn exclusive_dir(label: &str) -> PathBuf {
@@ -165,16 +165,17 @@ fn shell_raws(vm: &mut Vm, value_key: &ResourceTypeKey) -> Vec<i64> {
 
 fn guest_fault(name: &str, source: &str) -> String {
     let error = run_chunk(name, source).expect_err(name);
-    assert_eq!(LuaCollection::fault_class(&error), "guest", "{name}: {error}");
+    assert_eq!(
+        LuaCollection::fault_class(&error),
+        "guest",
+        "{name}: {error}"
+    );
     error.to_string()
 }
 
 #[test]
 fn constructor_index_reads_the_first_list_item() {
-    assert_eq!(
-        number("list-index.lua", "return ({7, 42})[1]\n"),
-        7.0
-    );
+    assert_eq!(number("list-index.lua", "return ({7, 42})[1]\n"), 7.0);
 }
 
 #[test]
@@ -221,10 +222,7 @@ fn alias_writes_the_same_table() {
 #[test]
 fn object_key_round_trip_including_self() {
     assert_eq!(
-        number(
-            "object-key.lua",
-            "local t = {}\nt[t] = 6\nreturn t[t]\n"
-        ),
+        number("object-key.lua", "local t = {}\nt[t] = 6\nreturn t[t]\n"),
         6.0
     );
 }
@@ -356,7 +354,9 @@ return true
             (MatrixExpect::Guest, Err(error)) => {
                 let text = error.to_string();
                 if LuaCollection::fault_class(&error) != "guest" {
-                    failures.push(format!("{name}: extra RHS fault class is not guest: {text}"));
+                    failures.push(format!(
+                        "{name}: extra RHS fault class is not guest: {text}"
+                    ));
                 }
             }
             (MatrixExpect::Guest, Ok(values)) => {
@@ -451,7 +451,8 @@ fn collectgarbage_count_boots_before_any_table() {
 #[test]
 fn collectgarbage_count_is_not_a_live_node_count() {
     let payload = "x".repeat(20_000);
-    let source = format!("local t = {{}}\nt[\"{payload}\"] = 1\nreturn collectgarbage(\"count\")\n");
+    let source =
+        format!("local t = {{}}\nt[\"{payload}\"] = 1\nreturn collectgarbage(\"count\")\n");
     let count = number("count-kib.lua", &source);
     assert!(
         count > 8.0,
@@ -596,12 +597,18 @@ fn table_final_returned_table_keeps_canonical_token() {
         "canonical token must not be reported as lua.value"
     );
     let second = LuaCollection::product_values(&mut vm).expect("repeat projection");
-    assert_eq!(second, first, "repeated projection must keep the same token");
+    assert_eq!(
+        second, first,
+        "repeated projection must keep the same token"
+    );
     assert!(
         live_key(&mut vm, transport, &completion_key),
         "projection must not consume the completion transport"
     );
-    assert!(live_key(&mut vm, token, &table_key), "projection keeps the canonical token live");
+    assert!(
+        live_key(&mut vm, token, &table_key),
+        "projection keeps the canonical token live"
+    );
 }
 
 #[test]
@@ -701,12 +708,24 @@ fn table_final_close_and_reset_invalidate_both_token_kinds() {
         !live_key(&mut other, token, &table_key),
         "second VM must reject the saved table token"
     );
-    assert!(live_key(&mut origin, transport, &completion_key), "origin transport stays valid");
-    assert!(live_key(&mut origin, token, &table_key), "origin token stays valid");
+    assert!(
+        live_key(&mut origin, transport, &completion_key),
+        "origin transport stays valid"
+    );
+    assert!(
+        live_key(&mut origin, token, &table_key),
+        "origin token stays valid"
+    );
 
     close_scope(&mut origin);
-    assert!(!live_key(&mut origin, transport, &completion_key), "close drops the completion transport");
-    assert!(!live_key(&mut origin, token, &table_key), "close drops the table token");
+    assert!(
+        !live_key(&mut origin, transport, &completion_key),
+        "close drops the completion transport"
+    );
+    assert!(
+        !live_key(&mut origin, token, &table_key),
+        "close drops the table token"
+    );
 
     let mut reset_vm = open_chunk("reset-table.lua", "return {1}\n");
     assert_eq!(
@@ -730,7 +749,11 @@ fn table_final_guest_fault_keeps_original_error_without_scalar_count() {
     // product projection raises the original guest message. No scalar count is
     // synthesized for the fault.
     let status = LuaCollection::run_vm(&mut vm, None).expect("table arithmetic run");
-    assert_eq!(status, VmStatus::Halted, "the fault travels in the completion transport");
+    assert_eq!(
+        status,
+        VmStatus::Halted,
+        "the fault travels in the completion transport"
+    );
     let error = LuaCollection::product_values(&mut vm)
         .expect_err("a fault completion must not project a scalar value");
     let text = error.to_string();

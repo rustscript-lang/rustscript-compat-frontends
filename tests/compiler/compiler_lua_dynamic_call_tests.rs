@@ -41,21 +41,7 @@ use std::path::{Path, PathBuf};
 use pd_vm_compat_frontends::{
     LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
 };
-use vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, ParseError, SourceError, SourcePathError, Span,
-    Value, Vm, VmStatus,
-};
-
-const MISSING_PROBE: &str = concat!(
-    "local function probe(first, second)\n",
-    "  if second == nil then\n",
-    "    return first\n",
-    "  end\n",
-    "  return 0\n",
-    "end",
-);
-
-const PARENTHESIZED_PAIR: &str = concat!("local function pair()\n", "  return 11, 22\n", "end",);
+use vm::{CompileSourceFileOptions, HostFunctionRegistry, SourcePathError, Value, Vm, VmStatus};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -72,7 +58,7 @@ fn compile(name: &str) -> Result<vm::CompiledProgram, SourcePathError> {
 }
 
 /// Compile one fixture through the strict file entry and run it on the product
-/// VM with the canonical host registration. Returns the halted stack.
+/// VM with the canonical host registration. Returns the projected completion values.
 fn run_fixture(name: &str) -> Vec<Value> {
     let compiled = compile(name).expect("strict fixture compiles");
     let mut vm = Vm::new(compiled.program.with_local_count(compiled.locals));
@@ -82,57 +68,11 @@ fn run_fixture(name: &str) -> Vec<Value> {
         .bind_vm_cached(&mut vm)
         .expect("exact schema binding");
     install_lua_runtime(&mut vm, LuaCollection::Enabled).expect("canonical per-VM state");
-    assert_eq!(vm.run().expect("fixture run"), VmStatus::Halted);
-    vm.stack().to_vec()
-}
-
-fn parse_refusal(error: &SourcePathError) -> &ParseError {
-    match error {
-        SourcePathError::Source(SourceError::Parse(parse))
-        | SourcePathError::SourceWithMap {
-            error: SourceError::Parse(parse),
-            ..
-        } => parse,
-        other => panic!("expected a Lua parse refusal, got {other:?}"),
-    }
-}
-
-/// Compiles the fixture through the strict file entry and requires the exact
-/// Plan refusal at the single `declaration` statement.
-///
-/// The expected span is derived from the fixture bytes, and the declaration
-/// must occur exactly once, so the pinned numbers cannot silently drift.
-fn assert_plan_refusal(name: &str, declaration: &str) {
-    let source = std::fs::read_to_string(fixture(name)).expect("read boundary fixture");
     assert_eq!(
-        source.matches(declaration).count(),
-        1,
-        "{name}: the declaration must occur exactly once"
+        LuaCollection::run_vm(&mut vm, None).expect("fixture run"),
+        VmStatus::Halted
     );
-    let start = source.find(declaration).expect("declaration start");
-    let end = start + declaration.len();
-    let line = source[..start].matches('\n').count() + 1;
-    let mapped_end = start + declaration.split('\n').next().expect("first line").len();
-    let message = format!(
-        "Plan refusal at bytes {start}..{end} (line {line}, column 1): \
-         UnsupportedStatement {{ shape: \"local function\" }}"
-    );
-    let error = match compile(name) {
-        Ok(_) => panic!("{name}: strict source admitted; the boundary fixture must stay refused"),
-        Err(error) => error,
-    };
-    let parse = parse_refusal(&error);
-    assert_eq!(parse.message, message, "{name}: refusal message");
-    assert_eq!(parse.line, line, "{name}: refusal line");
-    assert_eq!(
-        parse.span,
-        Some(Span::new(0, start, mapped_end)),
-        "{name}: mapped refusal span"
-    );
-    eprintln!(
-        "DYNAMIC_CALL fixture={name} phase=Plan planner_span={start}..{end} \
-         mapped_span={start}..{mapped_end} message={message:?}"
-    );
+    LuaCollection::product_values(&mut vm).expect("lua value projection")
 }
 
 #[test]
@@ -170,11 +110,6 @@ fn strict_missing_argument_binds_nil_and_returns_null() {
     eprintln!("DYNAMIC_CALL fixture=missing-argument-executes.lua status=Halted result=nil");
 }
 
-#[test]
-fn strict_missing_argument_is_refused_at_plan() {
-    assert_plan_refusal("missing-argument-nil.lua", MISSING_PROBE);
-}
-
 /// `local first, second = (pair())` where `pair` returns `11, 22`: the
 /// parentheses force the call to exactly one value, so the chunk returns 11
 /// and the second binding holds nil.
@@ -186,11 +121,6 @@ fn strict_parenthesized_call_binds_one_value_and_nil() {
         "DYNAMIC_CALL fixture=parenthesized-call-single-result.lua status=Halted \
          first=11 second=nil"
     );
-}
-
-#[test]
-fn strict_parenthesized_call_is_refused_at_plan() {
-    assert_plan_refusal("parenthesized-call-one-value.lua", PARENTHESIZED_PAIR);
 }
 
 /// `local function tail() return pair() end` forwards every result of `pair()`

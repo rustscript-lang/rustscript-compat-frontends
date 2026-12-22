@@ -41,7 +41,11 @@ fn assert_halt(label: &str, path: &Path, stack: &str) {
         stdout.contains(stack),
         "{label}: expected {stack} in {stdout}"
     );
-    assert_eq!(stdout.matches("stack:").count(), 1, "{label}: one halt stack");
+    assert_eq!(
+        stdout.matches("stack:").count(),
+        1,
+        "{label}: one halt stack"
+    );
 }
 
 fn assert_refused(label: &str, path: &Path, marker: &str) {
@@ -190,7 +194,7 @@ fn table_pack_and_unpack_match_the_library() {
     assert_halt(
         "unpacked text",
         &unpacked_text,
-        "stack: [String(\"a\\0b\")]",
+        "stack: [Bytes([97, 0, 98])]",
     );
     assert_oracle_return(&pack, "3");
     assert_oracle_return(&unpack, "20");
@@ -265,15 +269,13 @@ fn require_cache_returns_the_module_table() {
 }
 
 #[test]
-fn coroutine_and_ordinary_require_stay_unsupported() {
+fn coroutine_stays_unsupported_at_runtime() {
+    // Ordinary multi-file `require` is now supported in production and covered
+    // by `tests/lua_require_production.rs`. `coroutine.*` remains unimplemented
+    // and fails at runtime as a nil global lookup.
     assert_refused(
         "coroutine.yield",
         &fixture("tests/fixtures/luajit/lua52-stdlib/coroutine-yield.lua"),
-        "UnsupportedCall",
-    );
-    assert_refused(
-        "ordinary require",
-        &fixture("tests/fixtures/luajit/lua52-stdlib/ordinary-require.lua"),
-        "ImportRefused",
+        "lua error: attempt to index a non-table value",
     );
 }

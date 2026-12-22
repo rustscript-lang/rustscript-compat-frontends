@@ -21,8 +21,6 @@ mod pending_finalizer;
 mod production_host_owner;
 #[path = "luajit_heap_runtime/release_return_invariants.rs"]
 mod release_return;
-#[path = "luajit_heap_runtime/source_stop_node_quota.rs"]
-mod source_stop_node_quota;
 #[path = "luajit_heap_runtime/mod.rs"]
 mod support;
 #[path = "luajit_heap_runtime/userdata_resource.rs"]

@@ -7,12 +7,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pd_vm_compat_frontends::{register_lua_hosts, strict_lua_compile_options, LuaCollection};
-use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, ResourceCloseReason, ResourceHandle,
-    ResourceTypeKey, Value, Vm, VmStatus,
-};
+use pd_vm_compat_frontends::{LuaCollection, register_lua_hosts, strict_lua_compile_options};
 use vm::resource::ResourceErrorCode;
+use vm::{
+    HostFunctionRegistry, ResourceCloseReason, ResourceHandle, ResourceTypeKey, Value, Vm,
+    VmStatus, compile_source_file_with_options,
+};
 
 fn exclusive_dir(label: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -64,7 +64,7 @@ fn value_carrier_compiles_binds_clones_and_rejects_stale_handles() {
         "clone-zero.lua",
         "local n = 0\nlocal copy = n\nif copy == 0 then\n  copy = n\nend\nreturn copy\n",
     );
-    let key = ResourceTypeKey::new("lua.value").expect("lua.value key");
+    let completion_key = ResourceTypeKey::new("lua.completion").expect("lua.completion key");
     assert!(
         compiled
             .program
@@ -92,16 +92,18 @@ fn value_carrier_compiles_binds_clones_and_rejects_stale_handles() {
     assert_eq!(
         stack.len(),
         1,
-        "halt keeps the returned shell, got {stack:?}"
+        "halt keeps the returned transport, got {stack:?}"
     );
     let Value::Int(raw) = stack[0] else {
         panic!("completion slot is not a resource handle: {stack:?}");
     };
+    // Current completion protocol: the halted stack carries one lua.completion
+    // transport, while lua.value shells belong to the product projection.
     let handle = ResourceHandle::from_raw(raw as u64).expect("handle");
     vm.execution_scope()
         .resources()
-        .validate_resource_type_key(handle, &key)
-        .expect("returned shell is lua.value");
+        .validate_resource_type_key(handle, &completion_key)
+        .expect("returned transport is lua.completion");
 
     let product = LuaCollection::product_values(&mut vm).expect("project live shell");
     assert_eq!(
@@ -150,7 +152,7 @@ fn value_carrier_compiles_binds_clones_and_rejects_stale_handles() {
     let stale = reset_vm
         .execution_scope()
         .resources()
-        .validate_resource_type_key(handle, &key)
+        .validate_resource_type_key(handle, &completion_key)
         .expect_err("a handle after reset must be invalid");
     assert_eq!(stale.code(), ResourceErrorCode::ResourceHandleWrongTable);
 }

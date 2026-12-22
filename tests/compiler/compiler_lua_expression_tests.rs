@@ -13,14 +13,23 @@ fn lease_tmp() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+const PINNED_ORACLE: &str =
+    "/mnt/TEMP/workspace/rustscript-lua/cache/oracle-luajit-96f7b29/LuaJIT/src/luajit";
+
 fn oracle_path() -> PathBuf {
-    let raw = std::env::var("LUAJIT_ORACLE").unwrap_or_else(|_| {
-        if std::env::var_os("LUAJIT_ORACLE_REQUIRED").is_some() {
-            panic!("LUAJIT_ORACLE is required for the production expression matrix");
+    if let Ok(raw) = std::env::var("LUAJIT_ORACLE") {
+        if !raw.is_empty() {
+            return PathBuf::from(raw);
         }
-        String::new()
-    });
-    PathBuf::from(raw)
+    }
+    let pinned = PathBuf::from(PINNED_ORACLE);
+    if pinned.is_file() {
+        return pinned;
+    }
+    if std::env::var_os("LUAJIT_ORACLE_REQUIRED").is_some() {
+        panic!("LUAJIT_ORACLE is required for the production expression matrix");
+    }
+    pinned
 }
 
 fn cli() -> PathBuf {
@@ -98,6 +107,7 @@ io.write("error\n")
     )
     .expect("oracle wrapper");
     let output = Command::new(&oracle)
+        .arg("-joff")
         .arg(&wrapper)
         .arg(source_path)
         .env("LUA_PATH", "")
@@ -187,11 +197,7 @@ fn parse_lua_hex_float(text: &str) -> f64 {
         }
         let power: i32 = exp.parse().unwrap_or(0);
         let value = magnitude * 2f64.powi(power);
-        if negative {
-            -value
-        } else {
-            value
-        }
+        if negative { -value } else { value }
     } else {
         body.parse::<f64>().unwrap_or(f64::NAN)
     }
@@ -325,10 +331,69 @@ fn matrix() -> Vec<(&'static str, String)> {
     cases.push(("neg-zero".into(), "return -0".into()));
     cases.push(("div-zero".into(), "return 1 / 0".into()));
     cases.push(("neg-div-zero".into(), "return -1 / 0".into()));
+    cases.push(("div-zero-zero".into(), "return 0 / 0".into()));
+    cases.push(("mod-zero-zero".into(), "return 0 % 0".into()));
+    cases.push(("mod-pos-zero".into(), "return 1 % 0".into()));
+    cases.push(("mod-neg-zero".into(), "return -1 % 0".into()));
+    for (tag, lhs, rhs) in [
+        ("zero-zero", "0", "0"),
+        ("pos-zero", "5", "0"),
+        ("neg-zero", "-5", "0"),
+    ] {
+        for (op_tag, op) in [("div", "/"), ("mod", "%")] {
+            cases.push((
+                format!("dyn-{op_tag}-{tag}"),
+                format!("local a, b = {lhs}, {rhs}\nreturn a {op} b"),
+            ));
+        }
+    }
+    cases.push((
+        "dyn-zero-div-mod-side-effects".into(),
+        "local trace = ''\nlocal function l(tag, v) trace = trace .. 'L:' .. tag .. ',' return v end\nlocal function r(tag, v) trace = trace .. 'R:' .. tag .. ',' return v end\nlocal d0 = l('d0', 0) / r('d0', 0)\nlocal dx = l('dx', 7) / r('dx', 0)\nlocal m0 = l('m0', 0) % r('m0', 0)\nlocal mx = l('mx', 7) % r('mx', 0)\nlocal ok = (d0 ~= d0) and (dx == 1 / 0) and (m0 ~= m0) and (mx ~= mx)\nreturn (ok and 'OK:' or 'BAD:') .. trace".into(),
+    ));
     cases.push(("nan-le".into(), "local n = 0 / 0\nreturn n <= n".into()));
+    cases.push((
+        "nan-ge-one".into(),
+        "local n = 0 / 0\nreturn n >= 1.0".into(),
+    ));
+    cases.push((
+        "nan-le-one".into(),
+        "local n = 0 / 0\nreturn n <= 1.0".into(),
+    ));
+    cases.push((
+        "nan-lt-one".into(),
+        "local n = 0 / 0\nreturn n < 1.0".into(),
+    ));
+    cases.push((
+        "nan-gt-one".into(),
+        "local n = 0 / 0\nreturn n > 1.0".into(),
+    ));
+    cases.push((
+        "nan-eq-one".into(),
+        "local n = 0 / 0\nreturn n == 1.0".into(),
+    ));
+    cases.push((
+        "nan-ne-one".into(),
+        "local n = 0 / 0\nreturn n ~= 1.0".into(),
+    ));
+    cases.push((
+        "one-ge-nan".into(),
+        "local n = 0 / 0\nreturn 1.0 >= n".into(),
+    ));
+    cases.push((
+        "one-le-nan".into(),
+        "local n = 0 / 0\nreturn 1.0 <= n".into(),
+    ));
+    cases.push(("nan-eq-nan".into(), "local n = 0 / 0\nreturn n == n".into()));
+    cases.push(("nan-ne-nan".into(), "local n = 0 / 0\nreturn n ~= n".into()));
+    cases.push(("nan-ge-nan".into(), "local n = 0 / 0\nreturn n >= n".into()));
     cases.push((
         "nan-not-gt".into(),
         "local n = 0 / 0\nreturn not (n > n)".into(),
+    ));
+    cases.push((
+        "nan-cmp-side-effects".into(),
+        "local trace = ''\nlocal function l(tag, v) trace = trace .. 'L:' .. tag .. ',' return v end\nlocal function r(tag, v) trace = trace .. 'R:' .. tag .. ',' return v end\nlocal n = 0 / 0\nlocal ge = l('ge', n) >= r('ge', 1.0)\nlocal le = l('le', n) <= r('le', 1.0)\nlocal lt = l('lt', n) < r('lt', 1.0)\nlocal gt = l('gt', n) > r('gt', 1.0)\nlocal eq = l('eq', n) == r('eq', n)\nlocal ne = l('ne', n) ~= r('ne', n)\nlocal ok = (not ge) and (not le) and (not lt) and (not gt) and (not eq) and ne\nreturn (ok and 'OK:' or 'BAD:') .. trace".into(),
     ));
     cases.push(("truth-zero".into(), "return 0 and true or false".into()));
     cases.push(("truth-empty".into(), "return \"\" or \"no\"".into()));
@@ -452,7 +517,43 @@ fn production_disasm_keeps_add_and_branch() {
     assert_disasm_call_and_branch(&text);
 }
 
-fn assert_disasm_call_and_branch(text: &str) {
+fn emit_and_disasm(label: &str, source_text: &str) -> String {
+    let dir = lease_tmp().join("lua52-expression-disasm");
+    fs::create_dir_all(&dir).expect("disasm dir");
+    let source = dir.join(format!("{label}.lua"));
+    fs::write(&source, source_text).unwrap();
+    let vmbc = dir.join(format!("{label}.vmbc"));
+    let emitted = Command::new(cli())
+        .arg("--emit-vmbc")
+        .arg(&vmbc)
+        .arg(&source)
+        .output()
+        .expect("emit vmbc");
+    assert!(
+        emitted.status.success(),
+        "{label}: emit failed: {}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let disasm = Command::new(cli())
+        .arg("--disasm-vmbc")
+        .arg(&vmbc)
+        .output()
+        .expect("disasm");
+    assert!(
+        disasm.status.success(),
+        "{label}: disasm failed: {}",
+        String::from_utf8_lossy(&disasm.stderr)
+    );
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&disasm.stdout),
+        String::from_utf8_lossy(&disasm.stderr)
+    )
+}
+
+fn parse_disasm_calls_and_branches(
+    text: &str,
+) -> (Vec<String>, Vec<usize>, Vec<usize>, Vec<usize>) {
     let mut imports = Vec::new();
     let mut starts = Vec::new();
     let mut calls = Vec::new();
@@ -508,11 +609,17 @@ fn assert_disasm_call_and_branch(text: &str) {
             branches.push(target);
         }
     }
+    (imports, starts, calls, branches)
+}
+
+fn assert_disasm_call_and_branch(text: &str) {
+    let (imports, starts, calls, branches) = parse_disasm_calls_and_branches(text);
     assert!(
-        calls
-            .iter()
-            .any(|index| imports.get(*index).map(String::as_str) == Some("lua_value::add")),
-        "no call opcode targets import lua_value::add\nimports: {imports:?}\ncalls: {calls:?}\n{text}"
+        calls.iter().any(|index| matches!(
+            imports.get(*index).map(String::as_str),
+            Some("lua_value::add" | "lua_call::guest_bin")
+        )),
+        "no call opcode targets import lua_value::add or lua_call::guest_bin\nimports: {imports:?}\ncalls: {calls:?}\n{text}"
     );
     assert!(
         branches.iter().any(|target| starts.contains(target)),
@@ -521,7 +628,50 @@ fn assert_disasm_call_and_branch(text: &str) {
 }
 
 #[test]
-fn generic_for_names_the_open_call_junction() {
+fn production_disasm_keeps_dynamic_product_and_next_table_reads() {
+    // Non-folding arithmetic over locals: multiplication/division emit real
+    // runtime host calls rather than folding to a bare literal constant.
+    let product_src = "local x = 2\nlocal y = 3\nlocal z = 2 * x * y\nreturn z / 2\n";
+    let product_disasm = emit_and_disasm("dynamic-product", product_src);
+    let (prod_imports, _, prod_calls, _) = parse_disasm_calls_and_branches(&product_disasm);
+    assert!(
+        prod_calls.iter().any(|index| matches!(
+            prod_imports.get(*index).map(String::as_str),
+            Some("lua_value::mul" | "lua_call::guest_bin")
+        )),
+        "dynamic product must invoke runtime arithmetic, not constant-fold:\nimports: {prod_imports:?}\n{product_disasm}"
+    );
+    assert_same("dynamic-product-exec", product_src);
+
+    // Generic-for over `next, t`: emits real table + call/stdlib runtime
+    // imports rather than folding, and evaluates each entry dynamically once.
+    let next_src = "local t = {}\nt[1] = 7\nlocal total = 0\nfor k, v in next, t do\n  total = total + v\nend\nreturn total\n";
+    let next_disasm = emit_and_disasm("next-table-sum", next_src);
+    let (next_imports, _, next_calls, _) = parse_disasm_calls_and_branches(&next_disasm);
+    assert!(
+        next_calls.iter().any(|index| {
+            next_imports
+                .get(*index)
+                .is_some_and(|name| name.starts_with("lua_table::"))
+        }),
+        "next-table-sum must emit real table operations:\nimports: {next_imports:?}\n{next_disasm}"
+    );
+    assert!(
+        next_calls.iter().any(|index| {
+            next_imports.get(*index).is_some_and(|name| {
+                name.starts_with("lua_call::") || name.starts_with("lua_stdlib::")
+            })
+        }),
+        "next-table-sum must invoke runtime iterator/stdlib calls:\nimports: {next_imports:?}\n{next_disasm}"
+    );
+    assert_same(
+        "next-table-single-read",
+        "local t = { [1] = 7, [4] = 9 }\nlocal reads = 0\nlocal function spy_next(tbl, k)\n  reads = reads + 1\n  return next(tbl, k)\nend\nlocal total = 0\nfor k, v in spy_next, t do\n  total = total + v\nend\nreturn total * 100 + reads\n",
+    );
+}
+
+#[test]
+fn generic_for_non_callable_iterator_raises_guest_error() {
     let path = write_source(
         "generic-for",
         "local a, b, c = 1, 2, 3\nfor k, v in a, b, c do\n  return k\nend\n",
@@ -534,37 +684,45 @@ fn generic_for_names_the_open_call_junction() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         !output.status.success(),
-        "open generic-for must not return a value:\n{stdout}{stderr}"
+        "non-callable generic-for iterator must fail at runtime:\n{stdout}{stderr}"
     );
     let joined = format!("{stdout}{stderr}");
     assert!(
         !joined.contains("vm halted"),
-        "a refusal is not a completed generic-for:\n{joined}"
+        "non-callable generic-for iterator must not halt normally:\n{joined}"
     );
     assert!(
-        joined.contains("uncomposed:") && joined.contains("call work package"),
-        "missing call interface was not named:\n{joined}"
+        !joined.contains("uncomposed:"),
+        "generic-for must no longer fail with old uncomposed compile refusal:\n{joined}"
+    );
+    assert!(
+        joined.contains("runtime error") || joined.contains("attempt to call"),
+        "expected runtime failure for non-callable iterator:\n{joined}"
+    );
+    let ok = cli_outcome(
+        "generic-for-valid",
+        "local t = { 10, 20 }\nlocal sum = 0\nfor k, v in ipairs(t) do sum = sum + v end\nreturn sum\n",
+    );
+    assert_eq!(
+        ok,
+        Outcome::Number {
+            bits: 30.0f64.to_bits(),
+            negative_zero: false,
+            nan: false,
+        }
     );
 }
 
 #[test]
-fn mixed_table_keeps_the_composition_error() {
-    let path = write_source("table-mix", "local t = {}\nreturn 1 + 1\n");
-    let output = Command::new(cli()).arg(&path).output().expect("table mix");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let joined = format!("{stdout}{stderr}");
-    assert!(
-        !output.status.success(),
-        "mixed table must not run 1 + 1:\n{joined}"
-    );
-    assert!(
-        joined.contains("uncomposed:") && joined.contains("table constructor"),
-        "table junction was not named:\n{joined}"
-    );
-    assert!(
-        !joined.contains("UnsupportedExpression") && !joined.contains("non-call return value"),
-        "old planner refusal of 1 + 1 leaked:\n{joined}"
+fn mixed_table_and_arithmetic_executes() {
+    let outcome = cli_outcome("table-mix", "local t = {}\nreturn 1 + 1\n");
+    assert_eq!(
+        outcome,
+        Outcome::Number {
+            bits: 2.0f64.to_bits(),
+            negative_zero: false,
+            nan: false,
+        }
     );
 }
 
@@ -589,5 +747,89 @@ fn nil_coal_returns_the_right_operand() {
             negative_zero: false,
             nan: false,
         }
+    );
+}
+
+#[test]
+fn migrated_retired_shape_semantics_matrix() {
+    // Semantic assertions preserved from the retired per-literal/per-shape
+    // strict ticket suites, executed through the production CLI pipeline.
+    for (label, source, expected) in [
+        ("double-paren-local", "local x = 5\nreturn ((x))\n", 5.0f64),
+        ("negated-local", "local x = 5\nreturn -x\n", -5.0),
+        (
+            "self-add-assign",
+            "local x = 5\nx = x + x\nreturn x\n",
+            10.0,
+        ),
+        ("power-right-assoc", "return 2^3^2\n", 512.0),
+        ("negated-power", "return -2^2\n", -4.0),
+        (
+            "local-swap",
+            "local a, b = 1, 2\na, b = b, a\nreturn a * 10 + b\n",
+            21.0,
+        ),
+        (
+            "two-name-local",
+            "local a, b = 1, 2\nlocal c = a + b\nreturn c\n",
+            3.0,
+        ),
+        (
+            "two-param-sum",
+            "local function add(a, b) return a + b end\nreturn add(3, 4)\n",
+            7.0,
+        ),
+        (
+            "recursive-sum",
+            "local function sum(n) if n <= 0 then return 0 else return n + sum(n - 1) end end\nreturn sum(5)\n",
+            15.0,
+        ),
+        (
+            "recursive-accum",
+            "local function acc(n, s) if n <= 0 then return s else return acc(n - 1, s + n) end end\nreturn acc(5, 0)\n",
+            15.0,
+        ),
+        (
+            "numeric-for-local-bounds",
+            "local first, last = 1, 5\nlocal s = 0\nfor i = first, last, 2 do s = s + i end\nreturn s\n",
+            9.0,
+        ),
+        (
+            "terminal-branch-names",
+            "local a = 1\nlocal b = 2\nif a == b then return a else return b end\n",
+            2.0,
+        ),
+        (
+            "next-table-sum",
+            "local t = { a = 3, b = 4 }\nlocal s = 0\nfor k, v in next, t do s = s + v end\nreturn s\n",
+            7.0,
+        ),
+    ] {
+        let outcome = cli_outcome(label, source);
+        assert_eq!(
+            outcome,
+            Outcome::Number {
+                bits: expected.to_bits(),
+                negative_zero: expected.is_sign_negative() && expected == 0.0,
+                nan: false,
+            },
+            "{label}"
+        );
+    }
+    assert_eq!(
+        cli_outcome("concat-chain", "return \"a\" .. \"b\" .. \"c\"\n"),
+        Outcome::Bytes(b"abc".to_vec())
+    );
+    assert_eq!(
+        cli_outcome("nil-or-yes", "return nil or \"yes\"\n"),
+        Outcome::Bytes(b"yes".to_vec())
+    );
+    assert_eq!(
+        cli_outcome("false-and-yes", "return false and \"yes\"\n"),
+        Outcome::Bool(false)
+    );
+    assert_eq!(
+        cli_outcome("missing-key-read", "local t = {}\nreturn t.k\n"),
+        Outcome::Nil
     );
 }

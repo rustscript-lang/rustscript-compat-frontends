@@ -9,12 +9,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pd_vm_compat_frontends::{
-    register_lua_hosts, strict_lua_compile_options, LuaCollection,
-};
-use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, Value, Vm, VmStatus,
-};
+use pd_vm_compat_frontends::{LuaCollection, register_lua_hosts, strict_lua_compile_options};
+use vm::{HostFunctionRegistry, Value, Vm, VmStatus, compile_source_file_with_options};
 
 fn exclusive_dir(label: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -63,7 +59,11 @@ fn values(name: &str, source: &str) -> Vec<Value> {
 
 fn guest_error(name: &str, source: &str) -> String {
     let error = run_chunk(name, source).expect_err(name);
-    assert_eq!(LuaCollection::fault_class(&error), "guest", "{name}: {error}");
+    assert_eq!(
+        LuaCollection::fault_class(&error),
+        "guest",
+        "{name}: {error}"
+    );
     error.to_string()
 }
 
@@ -174,7 +174,11 @@ fn run_luajit_oracle(name: &str, source: &str) -> Option<Result<Vec<OracleVal>, 
     }
     let stdout = String::from_utf8(output.stdout).expect("oracle stdout utf8");
     let mut lines = stdout.lines();
-    assert_eq!(lines.next(), Some("OK"), "oracle header for {name}: {stdout}");
+    assert_eq!(
+        lines.next(),
+        Some("OK"),
+        "oracle header for {name}: {stdout}"
+    );
     let count: usize = lines
         .next()
         .expect("oracle count")
@@ -199,9 +203,7 @@ fn run_luajit_oracle(name: &str, source: &str) -> Option<Result<Vec<OracleVal>, 
         } else if let Some(rest) = line.strip_prefix("S ") {
             let mut parts = rest.split_whitespace();
             let len: usize = parts.next().expect("len").parse().expect("len usize");
-            let bytes: Vec<u8> = parts
-                .map(|p| p.parse::<u8>().expect("byte"))
-                .collect();
+            let bytes: Vec<u8> = parts.map(|p| p.parse::<u8>().expect("byte")).collect();
             assert_eq!(bytes.len(), len);
             out.push(OracleVal::Bytes(bytes));
         } else {
@@ -451,7 +453,10 @@ fn iterators_family_matches_luajit_oracle() {
     assert_fixture_matches_oracle("iterators/ipairs_sequence_and_meta.lua");
     assert_fixture_matches_oracle("iterators/alias_and_shadow.lua");
     assert_fixture_matches_oracle("iterators/invalid_next_key_and_bad_arg.lua");
-    assert_fixture_error_matches_oracle("iterators/pairs_no_arg_error.lua", "bad argument #1 to 'pairs'");
+    assert_fixture_error_matches_oracle(
+        "iterators/pairs_no_arg_error.lua",
+        "bad argument #1 to 'pairs'",
+    );
 }
 
 #[test]
@@ -459,7 +464,10 @@ fn table_lib_family_matches_luajit_oracle() {
     assert_fixture_matches_oracle("table_lib/pack_n_and_holes.lua");
     assert_fixture_matches_oracle("table_lib/unpack_default_range_multi.lua");
     assert_fixture_matches_oracle("table_lib/concat_numbers_bytes_range.lua");
-    assert_fixture_error_matches_oracle("table_lib/concat_invalid_value_error.lua", "invalid value");
+    assert_fixture_error_matches_oracle(
+        "table_lib/concat_invalid_value_error.lua",
+        "invalid value",
+    );
     assert_fixture_matches_oracle("table_lib/insert_remove_sequence.lua");
     assert_fixture_matches_oracle("table_lib/insert_remove_bounds_pcall.lua");
     assert_fixture_matches_oracle("table_lib/maxn_and_move_sequence.lua");
@@ -541,10 +549,7 @@ fn bounded_move_range_is_rejected_before_copying() {
     // GREEN-only by design: the copy ceiling is checked before any element moves,
     // so a range over it costs one validation instead of host work. The pre-fix
     // candidate would copy these elements, so this case is not a RED input.
-    let message = guest_error(
-        "move-count.lua",
-        "return table.move({}, 1, 300000, 1)\n",
-    );
+    let message = guest_error("move-count.lua", "return table.move({}, 1, 300000, 1)\n");
     assert!(
         message.contains("table.move range is too large"),
         "{message}"
@@ -556,7 +561,10 @@ fn string_lib_family_matches_luajit_oracle() {
     assert_fixture_matches_oracle("string_lib/byte_nul_ff_ranges.lua");
     assert_fixture_matches_oracle("string_lib/char_binary_and_empty.lua");
     assert_fixture_matches_oracle("string_lib/len_and_sub_binary_edges.lua");
-    assert_fixture_error_matches_oracle("string_lib/char_oob_error.lua", "bad argument #1 to 'char'");
+    assert_fixture_error_matches_oracle(
+        "string_lib/char_oob_error.lua",
+        "bad argument #1 to 'char'",
+    );
     assert_fixture_matches_oracle("string_lib/pcall_type_errors.lua");
 }
 
@@ -565,7 +573,10 @@ fn math_num_family_matches_luajit_oracle() {
     assert_fixture_matches_oracle("math_num/scalar_floor_ceil_abs_minmax.lua");
     assert_fixture_matches_oracle("math_num/sqrt_pow_log_exp_trig.lua");
     assert_fixture_matches_oracle("math_num/tonumber_tostring_edges.lua");
-    assert_fixture_error_matches_oracle("math_num/tonumber_bad_base_error.lua", "base out of range");
+    assert_fixture_error_matches_oracle(
+        "math_num/tonumber_bad_base_error.lua",
+        "base out of range",
+    );
 }
 
 #[test]

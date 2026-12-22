@@ -27,7 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pd_vm_compat_frontends::{LuaPlugin, STRICT_LUA_PLUGIN, strict_lua_compile_options};
+use pd_vm_compat_frontends::{STRICT_LUA_PLUGIN, strict_lua_compile_options};
 use vm::{ModuleImport, SourcePlugin};
 
 const MODULE_NAME: &str = "cross_module_cache";
@@ -212,10 +212,8 @@ fn load_path_ignores_require_in_comments_and_strings() {
             .with_file_name(ABSENT)
             .exists()
     );
-    for plugin in [&LuaPlugin as &dyn SourcePlugin, &STRICT_LUA_PLUGIN] {
-        assert_no_absent_edge(plugin, "comment-require.lua");
-        assert_no_absent_edge(plugin, "string-require.lua");
-    }
+    assert_no_absent_edge(&STRICT_LUA_PLUGIN, "comment-require.lua");
+    assert_no_absent_edge(&STRICT_LUA_PLUGIN, "string-require.lua");
 
     let comment = fixture("comment-require.lua");
     vm::compile_source_file_with_options(&comment, strict_lua_compile_options().unwrap())
@@ -223,17 +221,21 @@ fn load_path_ignores_require_in_comments_and_strings() {
     assert_halted(&[&comment], "[Float(17.0)]");
 
     let source = read_fixture("static-plus-comment.lua");
-    let imports = LuaPlugin
-        .parse_module_imports(&source, &fixture("static-plus-comment.lua"))
-        .expect("the real rss link still admits");
+    let admitted = analysis::admit_production(&source).expect("the real rss link still admits");
     assert_eq!(
-        imports
+        admitted
+            .projected()
             .iter()
             .map(|edge| edge.spec.as_str())
             .collect::<Vec<_>>(),
         vec!["./present.rss"]
     );
-    assert!(imports.iter().all(|edge| !edge.spec.contains(ABSENT)));
+    assert!(
+        admitted
+            .projected()
+            .iter()
+            .all(|edge| !edge.spec.contains(ABSENT))
+    );
 }
 
 #[test]
@@ -254,14 +256,14 @@ fn ordinary_require_call_is_not_a_static_dependency_or_deleted_statement() {
             "ordinary require was classified as a static link: {specs:?}"
         );
     }
-    for plugin in [&LuaPlugin as &dyn SourcePlugin, &STRICT_LUA_PLUGIN] {
-        if let Ok(edges) = plugin.parse_module_imports(&source, &fixture("ordinary-require.lua")) {
-            for spec in ORDINARY {
-                assert!(
-                    edges.iter().all(|edge| edge.spec != *spec),
-                    "ordinary require was published as a dependency: {edges:?}"
-                );
-            }
+    if let Ok(edges) =
+        STRICT_LUA_PLUGIN.parse_module_imports(&source, &fixture("ordinary-require.lua"))
+    {
+        for spec in ORDINARY {
+            assert!(
+                edges.iter().all(|edge| edge.spec != *spec),
+                "ordinary require was published as a dependency: {edges:?}"
+            );
         }
     }
 

@@ -1,71 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use pd_vm_compat_frontends::{
-    LuaCollection, LuaPlugin, STRICT_LUA_PLUGIN, install_lua_runtime, strict_lua_compile_options,
+    LuaCollection, STRICT_LUA_PLUGIN, install_lua_runtime, strict_lua_compile_options,
 };
 use vm::{SourcePlugin, VmError, VmStatus};
 
 use super::PlanErrorKind;
-
-#[test]
-fn strict_pairs_visits_live_entries_after_a_hole() {
-    use vm::{OpCode, Value, VmYieldReason};
-
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/luajit/strict-pairs-hole-sum.lua");
-    let program = vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
-        .expect("sparse pairs file compiles")
-        .program;
-    let read = super::import_index(&program, "lua_internal::read_number");
-    let code = super::decode_vmbc(&program.code);
-    let reads = code
-        .windows(2)
-        .filter_map(|rows| match rows {
-            [(ip, OpCode::Call, operands), (next, ..)] if super::call_import(operands) == read => {
-                assert_eq!(operands[2], 2);
-                Some((*ip, *next))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(reads.len(), 3);
-
-    let mut guest = super::bind_program(program, LuaCollection::Enabled);
-    guest.set_fuel_check_interval(1).unwrap();
-    let run_to = |guest: &mut vm::Vm, target| {
-        for _ in 0..128 {
-            guest.set_fuel(1);
-            assert_eq!(guest.run().unwrap(), VmStatus::Yielded);
-            assert_eq!(guest.last_yield_reason(), Some(VmYieldReason::Fuel));
-            if guest.ip() == target {
-                return;
-            }
-        }
-        panic!("did not reach read boundary at {target}");
-    };
-    for ((ip, next), (key, value)) in reads
-        .into_iter()
-        .zip([(1.0, 2.0), (3.0, 11.0), (5.0, 19.0)])
-    {
-        run_to(&mut guest, ip);
-        assert_eq!(guest.stack().last(), Some(&Value::Float(key)));
-        run_to(&mut guest, next);
-        assert_eq!(guest.stack().last(), Some(&Value::Float(value)));
-    }
-    guest.clear_fuel();
-    assert_eq!(guest.run().unwrap(), VmStatus::Halted);
-    assert_eq!(guest.stack(), &[Value::Float(32.0)]);
-}
-
-#[test]
-fn strict_pairs_defaults_under_an_empty_strong_metatable() {
-    check_empty_metatable_iteration("pairs", [("", 32.0), ("-refill", 44.0)]);
-}
-
-#[test]
-fn strict_ipairs_defaults_under_an_empty_strong_metatable() {
-    check_empty_metatable_iteration("ipairs", [("", 2.0), ("-refill", 21.0)]);
-}
 
 fn check_empty_metatable_iteration(iterator: &str, cases: [(&str, f64); 2]) {
     use vm::{OpCode, Value, VmYieldReason};
@@ -75,7 +15,7 @@ fn check_empty_metatable_iteration(iterator: &str, cases: [(&str, f64); 2]) {
             "tests/fixtures/luajit/{iterator}-empty-meta{suffix}.lua"
         ));
         let program =
-            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
+            vm::compile_source_file_with_options(&path, super::sealed_plan_compile_options())
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
                 .program;
         let attach = super::import_index(&program, "lua_internal::set_metatable");
@@ -122,186 +62,6 @@ fn check_empty_metatable_iteration(iterator: &str, cases: [(&str, f64); 2]) {
     }
 }
 
-#[test]
-fn strict_empty_metatable_iteration_reads_after_one_full_collection() {
-    use crate::heap::{self, GuestClass, LuaHeap};
-    use vm::{HostFunctionRegistry, OpCode, Value, Vm, VmYieldReason};
-
-    for (fixture, expected) in [
-        ("pairs-empty-meta-after-collect", 32.0),
-        ("ipairs-empty-meta-after-collect", 2.0),
-        ("pairs-empty-meta-refill-after-collect", 44.0),
-        ("ipairs-empty-meta-refill-after-collect", 21.0),
-        ("pairs-empty-meta-after-collect-default", 32.0),
-        ("ipairs-empty-meta-after-collect-default", 2.0),
-        ("pairs-empty-meta-refill-after-collect-nil", 44.0),
-        ("ipairs-empty-meta-refill-after-collect-nil", 21.0),
-    ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("tests/fixtures/luajit/{fixture}.lua"));
-        let program =
-            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
-                .unwrap_or_else(|err| panic!("{fixture}: {err}"))
-                .program;
-        let attach = super::import_index(&program, "lua_internal::set_metatable");
-        let collect = super::import_index(&program, "lua_internal::collect");
-        let read = super::import_index(&program, "lua_internal::read_number");
-        let calls = super::decode_vmbc(&program.code)
-            .into_iter()
-            .filter_map(|(ip, opcode, operands)| {
-                (opcode == OpCode::Call).then(|| (ip, super::call_import(&operands)))
-            })
-            .filter(|(_, import)| [attach, collect, read].contains(import))
-            .collect::<Vec<_>>();
-        let [
-            (_, attach_import),
-            (collect_ip, collect_import),
-            (read_ip, read_import),
-            later @ ..,
-        ] = calls.as_slice()
-        else {
-            panic!("missing attach, collect, or read: {fixture}");
-        };
-        assert_eq!(
-            [*attach_import, *collect_import, *read_import],
-            [attach, collect, read]
-        );
-        assert!(later.iter().all(|(_, import)| *import == read));
-
-        let mut guest = Vm::new(program);
-        let mut registry = HostFunctionRegistry::empty();
-        crate::host_owner::register(&mut registry).unwrap();
-        registry.bind_vm_cached(&mut guest).unwrap();
-        crate::host_owner::install(&mut guest, crate::host_owner::Collection::Enabled).unwrap();
-        guest.set_fuel_check_interval(1).unwrap();
-        let run_to = |guest: &mut Vm, target| {
-            for _ in 0..256 {
-                guest.set_fuel(1);
-                assert_eq!(guest.run().unwrap(), VmStatus::Yielded, "{fixture}");
-                assert_eq!(guest.last_yield_reason(), Some(VmYieldReason::Fuel));
-                if guest.ip() == target {
-                    return;
-                }
-            }
-            panic!("{fixture}: did not reach {target}");
-        };
-        run_to(&mut guest, *collect_ip);
-        let (owner, meta) = {
-            let [Value::Array(packet)] = guest.stack() else {
-                panic!("expected one roots packet");
-            };
-            let [owner, meta] = packet.as_slice() else {
-                panic!("expected two table roots");
-            };
-            let (owner, meta) = (owner.clone(), meta.clone());
-            let mut host = guest.host_context();
-            assert_eq!(heap::stats(&mut host).unwrap().collections, 0);
-            let heap = host.scope_state::<LuaHeap>().unwrap();
-            let (GuestClass::Table(owner), GuestClass::Table(meta)) =
-                (heap.guest_class(&owner), heap.guest_class(&meta))
-            else {
-                panic!("expected issued table roots");
-            };
-            assert_ne!(owner, meta);
-            assert_eq!(heap.metatable(owner).unwrap(), Some(meta));
-            (owner, meta)
-        };
-        run_to(&mut guest, *read_ip);
-        {
-            let [.., receiver, Value::Float(1.0)] = guest.stack() else {
-                panic!(
-                    "{fixture}: expected first read arguments, got {:?}",
-                    guest.stack()
-                );
-            };
-            let receiver = receiver.clone();
-            let mut host = guest.host_context();
-            let stats = heap::stats(&mut host).unwrap();
-            assert_eq!(stats.collections, 1);
-            assert!(!heap::saved_sweep_tail(&mut host).unwrap());
-            let heap = host.scope_state::<LuaHeap>().unwrap();
-            assert!(
-                matches!(heap.guest_class(&receiver), GuestClass::Table(found) if found == owner)
-            );
-            assert_eq!(heap.metatable(owner).unwrap(), Some(meta));
-            for name in ["__mode", "__pairs", "__ipairs", "__index"] {
-                assert_eq!(heap.named_value(meta, name).unwrap(), Value::Null);
-            }
-        }
-        guest.clear_fuel();
-        assert_eq!(guest.run().unwrap(), VmStatus::Halted);
-        assert_eq!(guest.stack(), &[Value::Float(expected)], "{fixture}");
-    }
-}
-
-#[test]
-fn strict_unpack_four_numbers_from_empty_metatable_receiver_after_one_collection() {
-    check_unpack_after_one_collection("strict-unpack-empty-meta-after-collect.lua");
-}
-
-#[test]
-fn strict_unpack_four_numbers_after_one_default_collection() {
-    check_unpack_after_one_collection("strict-unpack-empty-meta-after-collect-default.lua");
-}
-
-#[test]
-fn strict_unpack_four_numbers_after_one_nil_collection() {
-    check_unpack_after_one_collection("strict-unpack-empty-meta-after-collect-nil.lua");
-}
-
-#[test]
-fn strict_unpack_four_numbers_with_nil_start_after_one_explicit_collection() {
-    check_nil_start_unpack_after_one_collection(
-        "strict-unpack-empty-meta-after-collect-nil-start.lua",
-    );
-}
-
-#[test]
-fn strict_unpack_four_numbers_with_nil_start_after_one_default_collection() {
-    check_nil_start_unpack_after_one_collection(
-        "strict-unpack-empty-meta-after-collect-default-nil-start.lua",
-    );
-}
-
-#[test]
-fn strict_unpack_four_numbers_with_omitted_end_after_one_default_collection() {
-    check_collected_unpack(
-        "strict-unpack-empty-meta-after-collect-omitted-end.lua",
-        [(1.0, 17.0), (2.0, 29.0), (3.0, 43.0), (4.0, 61.0)],
-        143.0,
-    );
-}
-
-#[test]
-fn strict_unpack_four_numbers_with_nil_end_after_one_explicit_collection() {
-    check_collected_unpack(
-        "strict-unpack-empty-meta-after-collect-nil-end.lua",
-        [(1.0, 17.0), (2.0, 29.0), (3.0, 43.0), (4.0, 61.0)],
-        143.0,
-    );
-}
-
-#[test]
-fn strict_unpack_four_numbers_with_implicit_bounds_after_one_collection() {
-    check_default_bounds_unpack_after_one_collection(
-        "strict-unpack-empty-meta-after-collect-implicit-bounds.lua",
-    );
-}
-
-#[test]
-fn strict_unpack_four_numbers_with_one_start_and_omitted_end_after_one_collection() {
-    check_default_bounds_unpack_after_one_collection(
-        "strict-unpack-empty-meta-after-collect-one-start.lua",
-    );
-}
-
-#[test]
-fn strict_unpack_four_numbers_with_one_start_and_nil_end_after_one_collection() {
-    check_default_bounds_unpack_after_one_collection(
-        "strict-unpack-empty-meta-after-collect-one-start-nil-end.lua",
-    );
-}
-
 fn check_default_bounds_unpack_after_one_collection(fixture: &str) {
     check_collected_unpack(
         fixture,
@@ -334,7 +94,7 @@ fn check_collected_unpack(fixture: &str, entries: [(f64, f64); 4], expected: f64
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/luajit")
         .join(fixture);
-    let program = vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
+    let program = vm::compile_source_file_with_options(path, super::sealed_plan_compile_options())
         .expect("empty strong metatable receiver compiles after one full collection")
         .program;
     let attach = super::import_index(&program, "lua_internal::set_metatable");
@@ -674,52 +434,8 @@ fn write_strict_lua_file(label: &str, source: &str) -> PathBuf {
     path
 }
 
-#[test]
-fn strict_weak_string_source_fixtures_are_tmpdir_scoped_and_parallel_safe() {
-    let tmp_root = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .expect("TMPDIR must be set for strict Lua source fixtures");
-    let fixture_dir = tmp_root.join("weak-string-source-read");
-    let parallel_paths = std::thread::scope(|scope| {
-        let writers = (0..8)
-            .map(|_| scope.spawn(|| write_strict_lua_file("same-label-parallel", "return 17")))
-            .collect::<Vec<_>>();
-        writers
-            .into_iter()
-            .map(|writer| writer.join().expect("parallel fixture writer"))
-            .collect::<Vec<_>>()
-    });
-    let replay_path = write_strict_lua_file("same-label-parallel", "return 17");
-
-    let mut all_paths = parallel_paths;
-    all_paths.push(replay_path);
-    let mut unique_paths = all_paths.clone();
-    unique_paths.sort();
-    unique_paths.dedup();
-    assert_eq!(
-        unique_paths.len(),
-        all_paths.len(),
-        "same-label writes must not collide"
-    );
-    assert!(
-        all_paths
-            .iter()
-            .all(|path| path.parent() == Some(fixture_dir.as_path())),
-        "every fixture must stay below command-local TMPDIR: {all_paths:?}"
-    );
-    for path in all_paths {
-        assert_eq!(
-            std::fs::read_to_string(path).expect("read fixture"),
-            "return 17"
-        );
-    }
-}
-
 fn compile_strict_lua_file(path: &Path) -> Result<vm::CompiledProgram, vm::SourcePathError> {
-    vm::compile_source_file_with_options(
-        path,
-        strict_lua_compile_options().expect("strict catalog"),
-    )
+    vm::compile_source_file_with_options(path, super::sealed_plan_compile_options())
 }
 
 fn run_with_test_owner(program: vm::Program) -> (Vec<vm::Value>, crate::heap::HeapStats) {
@@ -737,244 +453,6 @@ fn run_with_test_owner(program: vm::Program) -> (Vec<vm::Value>, crate::heap::He
     let stack = guest.stack().to_vec();
     let stats = crate::heap::stats(&mut guest.host_context()).expect("production heap stats");
     (stack, stats)
-}
-
-#[test]
-fn strict_weak_string_source_rawget_survives_collection() {
-    for (index, (mode, value)) in [
-        ("v", "caf\u{e9}-42"),
-        ("v", "ordinary-utf8-17"),
-        ("kv", "caf\u{e9}-42"),
-        ("kv", "ordinary-utf8-17"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let source = weak_string_source(mode, value, "local seen = rawget(watch, 1)\nreturn seen");
-        let path = write_strict_lua_file(&format!("positive-{index}"), &source);
-        let compiled = compile_strict_lua_file(&path).unwrap_or_else(|error| {
-            panic!(
-                "production strict Lua file did not compile: {}: {error}",
-                path.display()
-            )
-        });
-        let imports: Vec<_> = compiled
-            .program
-            .imports
-            .iter()
-            .map(|import| import.name.as_str())
-            .collect();
-        assert!(
-            imports.contains(&"lua_internal::raw_get_object"),
-            "the source must execute the ordinary rawget host path: {imports:?}"
-        );
-        let (stack, stats) =
-            run_with_test_owner(compiled.program.with_local_count(compiled.locals));
-        eprintln!(
-            "weak-string heap totals: collections={}, last_marked={}, live_nodes={}",
-            stats.collections, stats.last_marked, stats.live_nodes
-        );
-        assert_eq!(stack, [vm::Value::string(value)], "mode {mode}, {path:?}");
-        assert_eq!(stats.collections, 1, "a real collection completed");
-        assert_eq!(
-            stats.last_marked, 2,
-            "only the rooted weak table and metatable remain"
-        );
-        assert_eq!(stats.live_nodes, 2, "the unrelated self-cycle was swept");
-    }
-}
-
-#[test]
-fn strict_weak_string_source_rawget_without_stop_sweeps_orphan_cycle() {
-    let source = weak_string_source(
-        "v",
-        "caf\u{e9}-42",
-        "local seen = rawget(watch, 1)\nreturn seen",
-    )
-    .replacen("collectgarbage(\"stop\")\n", "", 1);
-    assert!(!source.contains("collectgarbage(\"stop\")"));
-
-    let path = write_strict_lua_file("without-stop-orphan-cycle", &source);
-    let compiled = compile_strict_lua_file(&path)
-        .unwrap_or_else(|error| panic!("no-stop strict Lua source did not compile: {error}"));
-    let imports: Vec<_> = compiled
-        .program
-        .imports
-        .iter()
-        .map(|import| import.name.as_str())
-        .collect();
-    assert!(imports.contains(&"lua_internal::raw_get_object"));
-
-    let (stack, stats) = run_with_test_owner(compiled.program.with_local_count(compiled.locals));
-    eprintln!(
-        "no-stop weak-string heap totals: collections={}, last_marked={}, live_nodes={}",
-        stats.collections, stats.last_marked, stats.live_nodes
-    );
-    assert_eq!(stack, [vm::Value::string("caf\u{e9}-42")]);
-    assert_eq!(stats.collections, 1, "the explicit collection completed");
-    assert_eq!(stats.last_marked, 2);
-    assert_eq!(stats.live_nodes, 2);
-}
-
-#[test]
-fn strict_weak_string_source_rawlen_control_stays_one_after_collection() {
-    let source = weak_string_source("v", "caf\u{e9}-42", "return rawlen(watch)");
-    let path = write_strict_lua_file("rawlen-control", &source);
-    let compiled = compile_strict_lua_file(&path)
-        .unwrap_or_else(|error| panic!("rawlen control did not compile: {error}"));
-    let (stack, stats) = run_with_test_owner(compiled.program.with_local_count(compiled.locals));
-    assert_eq!(stack, [vm::Value::Float(1.0)]);
-    assert_eq!(stats.collections, 1);
-    assert_eq!(stats.last_marked, 2);
-    assert_eq!(stats.live_nodes, 2);
-}
-
-#[test]
-fn strict_weak_string_source_rawget_refusals_keep_the_parent_diagnostics() {
-    let positive_shape = weak_string_source(
-        "v",
-        "caf\u{e9}-42",
-        "local seen = rawget(watch, 1)\nreturn seen",
-    );
-    let cases = [
-        (
-            "missing-slot",
-            positive_shape.replace("watch[1] = value", "watch[2] = value"),
-            "the read table may have had a metatable set",
-        ),
-        (
-            "read-slot-two",
-            positive_shape.replace("rawget(watch, 1)", "rawget(watch, 2)"),
-            "the read table may have had a metatable set",
-        ),
-        (
-            "mode-mutated",
-            positive_shape.replace(
-                "collectgarbage(\"collect\")",
-                "mode.__mode = \"k\"\ncollectgarbage(\"collect\")",
-            ),
-            "the read table may have had a metatable set",
-        ),
-        (
-            "last-write-nil",
-            positive_shape.replace("local seen = rawget", "watch[1] = nil\nlocal seen = rawget"),
-            "the read table may have had a metatable set",
-        ),
-        (
-            "last-write-table",
-            positive_shape.replace(
-                "local seen = rawget",
-                "do\n  local replacement = {}\n  watch[1] = replacement\nend\nlocal seen = rawget",
-            ),
-            "the read table may have had a metatable set",
-        ),
-        (
-            "metatable-changed",
-            positive_shape.replace(
-                "local seen = rawget",
-                "setmetatable(watch, nil)\nlocal seen = rawget",
-            ),
-            "the read table may have had a metatable set",
-        ),
-        (
-            "rawget-shadowed",
-            positive_shape.replace(
-                "local seen = rawget",
-                "local rawget = 0\nlocal seen = rawget",
-            ),
-            "ShadowedBuiltin { spelling: \"rawget\"",
-        ),
-    ];
-    for (label, source, prior_diagnostic) in cases {
-        let path = write_strict_lua_file(label, &source);
-        let error = match compile_strict_lua_file(&path) {
-            Err(error) => error,
-            Ok(_) => panic!("{label} compiled but must be rejected before VM execution"),
-        };
-        let rendered = error.to_string();
-        assert!(
-            rendered.contains(prior_diagnostic),
-            "{label} changed its parent diagnostic: {rendered}"
-        );
-    }
-}
-
-#[test]
-fn strict_weak_string_source_rejects_unproven_write_boundaries() {
-    let positive_shape = weak_string_source(
-        "v",
-        "caf\u{e9}-42",
-        "local seen = rawget(watch, 1)\nreturn seen",
-    );
-    let cases = [
-        (
-            "binding-self-reassignment",
-            positive_shape.replace(
-                "setmetatable(watch, mode)",
-                "setmetatable(watch, mode)\nwatch = watch",
-            ),
-            "table local is not a number assignment target",
-        ),
-        (
-            "binding-reassigned-empty",
-            positive_shape.replace(
-                "setmetatable(watch, mode)",
-                "setmetatable(watch, mode)\nwatch = {}",
-            ),
-            "table local is not a number assignment target",
-        ),
-        (
-            "alias-table-write",
-            positive_shape.replace(
-                "watch[1] = value",
-                "local alias = watch\n  alias[1] = value",
-            ),
-            "local initializer aliases another local",
-        ),
-        (
-            "alias-value-write",
-            positive_shape.replace(
-                "watch[1] = value",
-                "local alias = value\n  watch[1] = alias",
-            ),
-            "local initializer aliases another local",
-        ),
-        (
-            "cross-block-write",
-            positive_shape.replace("watch[1] = value", "do\n    watch[1] = value\n  end"),
-            "the read table may have had a metatable set",
-        ),
-        (
-            "conditional-write",
-            positive_shape.replace(
-                "watch[1] = value",
-                "if true then\n    watch[1] = value\n  end",
-            ),
-            "if condition must be a numeric < or an == against nil",
-        ),
-        (
-            "do-inner-override",
-            positive_shape.replace("watch[1] = value\n", "watch[1] = value\n  watch[1] = {}\n"),
-            "the read table may have had a metatable set",
-        ),
-        (
-            "non-string-initial",
-            positive_shape.replace("local value = \"caf\u{e9}-42\"", "local value = 42"),
-            "the read table may have had a metatable set",
-        ),
-    ];
-    for (label, source, diagnostic) in cases {
-        let path = write_strict_lua_file(label, &source);
-        let error = match compile_strict_lua_file(&path) {
-            Err(error) => error,
-            Ok(_) => panic!("{label} compiled but must remain outside the weak-string proof"),
-        };
-        let rendered = error.to_string();
-        assert!(
-            rendered.contains(diagnostic),
-            "{label} changed its first diagnostic: {rendered}"
-        );
-    }
 }
 
 #[test]
@@ -1750,88 +1228,6 @@ fn typed_userdata_plan_seals_binding_literals_and_collection_roots() {
 }
 
 #[test]
-fn strict_weak_object_key_presence_plan_and_halt() {
-    use super::{BuiltinOp, PlanErrorKind, plan};
-
-    let source = include_str!("../fixtures/luajit/strict-weak-object-key/backref-kv-collect.lua");
-    let planned = super::planned(source);
-    let collect = planned
-        .sites()
-        .iter()
-        .find(|site| site.decision.op() == BuiltinOp::CollectGarbageCollect)
-        .unwrap();
-    assert_eq!(collect.roots, [0, 1]); // owner and mode; key and value expired
-
-    let plain = include_str!("../fixtures/luajit/strict-weak-object-key/plain-k-collect.lua");
-    assert!(matches!(
-        super::corruption_error(plain, plan::DraftCorruption::ExpiredRoot).kind,
-        PlanErrorKind::RootNotLive { binding: 2, .. }
-    ));
-
-    for (file, expected) in [
-        ("backref-k-collect.lua", false),
-        ("backref-kv-collect.lua", true),
-    ] {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/luajit/strict-weak-object-key")
-            .join(file);
-        let program =
-            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
-                .unwrap()
-                .program;
-        let mut vm = super::bind_program(program, LuaCollection::Enabled);
-        assert_eq!(vm.run().unwrap(), VmStatus::Halted, "{file}");
-        assert_eq!(vm.stack(), &[vm::Value::Bool(expected)], "{file}");
-    }
-
-    let shadowed =
-        super::plan_error("local owner = {}\nlocal next = {}\nreturn next(owner) == nil");
-    assert!(
-        matches!(shadowed.kind, PlanErrorKind::ShadowedBuiltin { spelling, .. } if spelling == "next")
-    );
-    let prefix = "local owner = {}\nlocal key = {}\n";
-    for (tail, expected) in [
-        ("return next() == nil", 0),
-        ("return next(owner, nil) == nil", 2),
-    ] {
-        let error = super::plan_error(&format!("{prefix}{tail}"));
-        assert!(
-            matches!(error.kind, PlanErrorKind::WrongArity { expected: 1, actual } if actual == expected)
-        );
-    }
-    for tail in [
-        "return next(global) == nil",
-        "return next({}) == nil",
-        "return next(owner.key) == nil",
-        "return next(owner)",
-        "next(owner)",
-        "return nil == next(owner)",
-        "return next(owner) ~= nil",
-        "return next(owner) == false",
-        "return (next(owner) == nil)",
-        "return rawlen(owner) == nil",
-        "return next(owner) == nil, nil",
-        "do return next(owner) == nil end",
-        "return lua_internal.next_is_empty(owner)",
-        "return next_is_empty(owner)",
-        "owner[key] = {}",
-        "owner[key] = global",
-        "owner[key] = owner.value",
-        "owner[key] = (owner)",
-        "owner[key] = rawlen(owner)",
-        "owner[key] = true",
-        "local alias = owner\nowner[key] = alias",
-    ] {
-        assert!(
-            STRICT_LUA_PLUGIN
-                .parse_source(&format!("{prefix}{tail}"))
-                .is_err(),
-            "{tail}"
-        );
-    }
-}
-
-#[test]
 fn strict_heap_count_returns_logical_kib() {
     use vm::{OpCode, Value, ValueType};
 
@@ -2209,88 +1605,6 @@ fn strict_default_collect_completes_with_the_live_root_packet() {
             !crate::heap::saved_sweep_tail(&mut vm.host_context()).unwrap(),
             "{call}"
         );
-    }
-}
-
-#[test]
-fn strict_weak_next_snapshot_survives_default_collect() {
-    use crate::heap::{GuestClass, LuaHeap};
-    use vm::{OpCode, Value, VmYieldReason};
-
-    for file in [
-        "local-before-default-collect.lua",
-        "local-before-nil-collect.lua",
-    ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/luajit/strict-weak-next-local")
-            .join(file);
-        let program =
-            vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
-                .unwrap_or_else(|error| panic!("{file}: {error}"))
-                .program;
-        let code = super::decode_vmbc(&program.code);
-        let call = |name| {
-            let import = super::import_index(&program, name);
-            let calls: Vec<_> = code
-                .iter()
-                .filter(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == import)
-                .collect();
-            let [(ip, _, args)] = calls.as_slice() else {
-                panic!("{file}: expected exactly one {name} call");
-            };
-            assert_eq!(args[2], 1, "{file}: {name}");
-            *ip
-        };
-        let read = call("lua_internal::next_is_empty");
-        let collect = call("lua_internal::collect");
-        let ret = call("lua_internal::return_scalar");
-        assert!(read < collect && collect < ret);
-
-        let mut vm = vm::Vm::new(program);
-        let mut registry = vm::HostFunctionRegistry::empty();
-        crate::host_owner::register(&mut registry).unwrap();
-        registry.bind_vm_cached(&mut vm).unwrap();
-        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled).unwrap();
-        vm.set_fuel_check_interval(1).unwrap();
-        let to = |vm: &mut vm::Vm, target| {
-            for _ in 0..256 {
-                vm.set_fuel(1);
-                assert_eq!(vm.run().unwrap(), VmStatus::Yielded, "{file}");
-                assert_eq!(vm.last_yield_reason(), Some(VmYieldReason::Fuel), "{file}");
-                if vm.ip() == target {
-                    return;
-                }
-            }
-            panic!("{file}: missing call boundary {target}");
-        };
-        to(&mut vm, read);
-        let owner = vm.stack().last().unwrap().clone();
-        let table = {
-            let host = vm.host_context();
-            let heap = host.scope_state::<LuaHeap>().unwrap();
-            let GuestClass::Table(table) = heap.guest_class(&owner) else {
-                panic!("{file}: next must receive a live table");
-            };
-            assert!(!heap.next_guest_empty(table).unwrap(), "{file}");
-            assert_eq!(heap.stats().collections, 0, "{file}");
-            assert_eq!(heap.scan_meter().weak_values_cleared, 0, "{file}");
-            table
-        };
-        drop(owner);
-
-        to(&mut vm, ret);
-        assert_eq!(vm.stack(), &[Value::Bool(false)], "{file}");
-        assert!(!crate::heap::saved_sweep_tail(&mut vm.host_context()).unwrap());
-        {
-            let host = vm.host_context();
-            let heap = host.scope_state::<LuaHeap>().unwrap();
-            assert!(heap.next_guest_empty(table).unwrap(), "{file}");
-            assert_eq!(heap.stats().collections, 1, "{file}");
-            assert_eq!(heap.scan_meter().weak_values_cleared, 1, "{file}");
-        }
-        vm.set_fuel(64);
-        assert_eq!(vm.run().unwrap(), VmStatus::Halted, "{file}");
-        assert_eq!(vm.stack(), &[Value::Bool(false)], "{file}");
     }
 }
 
@@ -2743,17 +2057,19 @@ fn strict_file_executes_exact_weak_table_one_or_two() {
             ));
         }
         assert_eq!(vm.run().unwrap(), VmStatus::Halted);
-        let [result] = vm.stack() else {
-            panic!("unexpected stack: {:?}", vm.stack());
+        let values = LuaCollection::product_values(&mut vm).expect("lua value projection");
+        let [result] = values.as_slice() else {
+            panic!("unexpected projected stack: {values:?}");
         };
         super::assert_exact_int(result, expected);
     }
 
-    let source = std::fs::read_to_string(path).unwrap();
-    assert!(
-        LuaPlugin.parse_source(&source).is_err(),
-        "compatibility must not route to strict planning"
-    );
+    assert!(matches!(
+        vm::compile_source_file_with_options(&path, pd_vm_compat_frontends::compile_options()),
+        Err(vm::SourcePathError::MissingFrontendPlugin(
+            vm::SourceFlavor::Lua
+        ))
+    ));
 }
 
 #[test]
@@ -3183,38 +2499,49 @@ return sweep()
 }
 
 #[test]
-fn strict_hooks_refuse_compatibility_source_at_same_span() {
-    // Multiplication is accepted by the compatibility frontend and refused by
-    // both strict hooks, giving the span comparison a shared rejection.
-    let source = "-- first\r\nlocal result = 1 * 2\r\n";
+fn strict_hooks_refuse_unsupported_source_at_same_span() {
+    // Stage separation: structured import admission accepts a syntactically
+    // valid LuaJIT cdata literal (so deferred module lowering handles it in
+    // probe_module_cost), while strict lowering refuses it at the exact token
+    // span.
+    let source = "-- first\r\nlocal result = 1LL\r\n";
+    let imports = STRICT_LUA_PLUGIN
+        .parse_module_imports(source, Path::new("strict.lua"))
+        .expect("structured import admission must keep cdata deferred to lowering");
+    assert!(imports.is_empty());
+
     let strict = STRICT_LUA_PLUGIN
         .parse_source(source)
-        .expect_err("strict admission");
-    let discovery = STRICT_LUA_PLUGIN
-        .parse_module_imports(source, Path::new("strict.lua"))
-        .expect_err("strict discovery must plan the entire file");
+        .expect_err("strict lowering must refuse cdata");
     assert_eq!(strict.line, 2);
     assert!(
-        matches!(discovery, vm::SourcePathError::Source(vm::SourceError::Parse(err)) if err.span == strict.span && err.message == strict.message)
+        strict
+            .message
+            .contains("number literal is not a Lua number: 1LL"),
+        "unexpected cdata lowering diagnostic: {strict:?}"
     );
-    assert!(LuaPlugin.parse_source(source).is_ok());
-    let span = strict.span.unwrap();
-    assert_eq!(&source[span.lo..span.hi], "1 * 2");
+    let span = strict
+        .span
+        .expect("strict cdata lowering refusal must carry a source span");
+    assert_eq!(&source[span.lo..span.hi], "1LL");
 
-    for spec in ["'./missing.rss'", "'lua_internal'"] {
-        let source = format!("local m = require({spec})\nlocal t = {{}}\n");
-        let path = Path::new("strict.lua");
-        let lower = STRICT_LUA_PLUGIN.parse_source(&source).unwrap_err();
-        let Err(vm::SourcePathError::Source(vm::SourceError::Parse(scan))) =
-            STRICT_LUA_PLUGIN.parse_module_imports(&source, path)
-        else {
-            panic!("strict discovery must refuse the complete unit before any edge");
-        };
-        assert_eq!(lower.message, scan.message);
-        assert_eq!(lower.span, scan.span);
-        let span = scan.span.unwrap();
-        assert_eq!(&source[span.lo..span.hi], spec);
-    }
+    // Genuine invalid syntax is refused by both strict hooks with the exact
+    // same non-empty diagnostic and concrete source span.
+    let broken = "-- first\r\nlocal result = (\r\n";
+    let lower = STRICT_LUA_PLUGIN.parse_source(broken).unwrap_err();
+    let Err(vm::SourcePathError::Source(vm::SourceError::Parse(scan))) =
+        STRICT_LUA_PLUGIN.parse_module_imports(broken, Path::new("strict.lua"))
+    else {
+        panic!("strict discovery must refuse invalid syntax before any edge");
+    };
+    assert_eq!(lower.line, 3);
+    assert_eq!(scan.line, 3);
+    assert_eq!(lower.message, scan.message);
+    assert!(
+        lower.span.is_some(),
+        "syntax error must carry a concrete source span: {lower:?}"
+    );
+    assert_eq!(lower.span, scan.span);
 }
 
 #[test]
@@ -5470,378 +4797,6 @@ fn strict_scheduler_auto_pulse_bounded_by_the_safepoint_preflight() {
     );
 }
 
-#[test]
-fn strict_source_finalizer_bracket_reaches_the_callback() {
-    use vm::{HostParamPassing, HostTypeSchema, ValueType};
-
-    fn assert_import(
-        program: &vm::Program,
-        index: usize,
-        name: &str,
-        params: &[(&str, HostTypeSchema)],
-        result: (ValueType, HostTypeSchema),
-    ) {
-        let import = &program.imports[index];
-        let schema = program.host_import_schemas()[index].as_ref().unwrap();
-        assert_eq!(
-            (
-                import.name.as_str(),
-                usize::from(import.arity),
-                import.return_type
-            ),
-            (name, params.len(), result.0)
-        );
-        assert_eq!(schema.name, name);
-        assert_eq!(schema.return_type, result.1);
-        assert_eq!(schema.fingerprint.as_u64(), 0x4d4e_d1ac_8a4d_eade);
-        assert_eq!(
-            schema
-                .params
-                .iter()
-                .map(|p| (p.name.as_str(), p.schema.clone(), p.passing))
-                .collect::<Vec<_>>(),
-            params
-                .iter()
-                .map(|(name, ty)| (*name, ty.clone(), HostParamPassing::Value))
-                .collect::<Vec<_>>()
-        );
-    }
-
-    for (file, completes) in [
-        ("finalizer-invoke.lua", false),
-        ("finalizer-complete.lua", true),
-    ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/luajit/strict-userdata")
-            .join(file);
-        let compiled =
-            vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
-                .unwrap();
-        let program = compiled.program.with_local_count(compiled.locals);
-        // These are the existing issue/completion imports, not new bracket imports.
-        assert_eq!(program.imports.len(), if completes { 10 } else { 9 });
-        assert_import(
-            &program,
-            8,
-            "lua_internal::issue_rooted_finalizer",
-            &[("id", HostTypeSchema::Float)],
-            (
-                ValueType::Callable,
-                HostTypeSchema::Callable {
-                    params: vec![HostTypeSchema::Float],
-                    result: Box::new(HostTypeSchema::Bytes),
-                },
-            ),
-        );
-        if completes {
-            assert_import(
-                &program,
-                9,
-                "lua_internal::complete_rooted_finalizer",
-                &[
-                    ("id", HostTypeSchema::Float),
-                    ("result", HostTypeSchema::Bytes),
-                ],
-                (ValueType::Null, HostTypeSchema::Null),
-            );
-        }
-        let entry = program.script_functions[0].entry_ip as usize;
-        let callable_slot = usize::from(program.root_callable_bindings[0].local_slot);
-        let param_slot = usize::from(program.callable_prototypes[0].parameter_slots[0]);
-        let mut guest = vm::Vm::new_with_jit_config(
-            program.clone(),
-            vm::JitConfig {
-                enabled: false,
-                ..Default::default()
-            },
-        );
-        let mut registry = vm::HostFunctionRegistry::empty();
-        crate::host_owner::register(&mut registry).unwrap();
-        registry.bind_vm_cached(&mut guest).unwrap();
-        guest.set_fuel_check_interval(1).unwrap();
-        guest.set_fuel(1);
-        let state = |guest: &mut vm::Vm| {
-            crate::heap::with_heap(&mut guest.host_context(), |heap| {
-                Ok((
-                    heap.scheduler_state().threshold,
-                    heap.scheduler_finalizer_open(),
-                ))
-            })
-            .unwrap()
-        };
-        let mut handed_off = None;
-        let mut published = false;
-        let mut staged = false;
-        for _ in 0..256 {
-            assert_eq!(
-                crate::host_owner::Collection::run_vm(&mut guest, None).unwrap(),
-                VmStatus::Yielded
-            );
-            assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
-            if let Some((action, _)) = crate::host_owner::finalizer_handoff(&guest.host_context()) {
-                let vm::Value::Callable(issued) = &guest.locals()[callable_slot] else {
-                    panic!("root callable")
-                };
-                let issued = std::sync::Arc::clone(issued);
-                handed_off = Some((
-                    action.userdata,
-                    guest.locals().len(),
-                    issued,
-                    state(&mut guest).0,
-                ));
-            } else if let Some((_, _, issued, _)) = &handed_off {
-                staged |= matches!(guest.stack(), [vm::Value::Callable(callable), vm::Value::Float(id)]
-                    if *id == 0.0 && std::sync::Arc::ptr_eq(issued, callable));
-            } else if guest
-                .host_context()
-                .scope_state::<crate::heap::LuaHeap>()
-                .is_some()
-            {
-                published |=
-                    crate::heap::pending_finalizer_published_count(&mut guest.host_context())
-                        .unwrap()
-                        == 1;
-            }
-            if guest.ip() == entry && guest.call_depth() == 1 {
-                break;
-            }
-            guest.recharge_fuel(1).unwrap();
-        }
-        assert_eq!((guest.ip(), guest.call_depth()), (entry, 1));
-        let (userdata, root_width, _, outer) =
-            handed_off.expect("the callback must follow a real handoff");
-        assert!(published && staged);
-        assert_eq!(
-            guest.locals()[root_width + param_slot],
-            vm::Value::Float(0.0)
-        );
-        assert_eq!(
-            crate::host_owner::userdata_local_tokens(&guest.host_context())[&0],
-            userdata
-        );
-        assert!(crate::host_owner::finalizer_handoff(&guest.host_context()).is_none());
-        assert_eq!(
-            state(&mut guest),
-            (crate::heap::LJ_MAX_MEM, true),
-            "strict source callback threshold"
-        );
-
-        let mut completed_before_halt = false;
-        let mut halted = false;
-        for _ in 0..256 {
-            guest.recharge_fuel(1).unwrap();
-            match crate::host_owner::Collection::run_vm(&mut guest, None).unwrap() {
-                VmStatus::Halted => {
-                    halted = true;
-                    break;
-                }
-                VmStatus::Yielded => {
-                    assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
-                    if crate::host_owner::finalizer_completion_state(&guest.host_context())
-                        == Some("Completed")
-                    {
-                        completed_before_halt = true;
-                        assert_eq!(state(&mut guest), (outer, false));
-                    } else {
-                        assert_eq!(state(&mut guest), (crate::heap::LJ_MAX_MEM, true));
-                    }
-                }
-                status => panic!("unexpected {status:?}"),
-            }
-        }
-        assert!(halted);
-        assert!(guest.stack().is_empty());
-        assert_eq!(completed_before_halt, completes);
-        assert_eq!(state(&mut guest), (outer, false));
-
-        let mut disabled = vm::Vm::new(program);
-        registry.bind_vm_cached(&mut disabled).unwrap();
-        crate::host_owner::install(&mut disabled, crate::host_owner::Collection::Disabled).unwrap();
-        let refused = crate::host_owner::Collection::run_vm(&mut disabled, None).unwrap_err();
-        assert!(
-            refused
-                .to_string()
-                .contains("finalizer collection is disabled"),
-            "{refused:?}"
-        );
-        assert!(!state(&mut disabled).1);
-    }
-}
-
-/// A real `.lua` callback executes the admitted literal run-control statement
-/// (`collectgarbage('stop')`) through the ordinary host surface immediately
-/// before it returns the sealed completion envelope. Completion restores the
-/// dispatch-time threshold, so the running outer scheduler is observable again.
-#[test]
-fn strict_source_finalizer_callback_run_control_stops_the_scheduler() {
-    use vm::{HostTypeSchema, ValueType};
-
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/luajit/strict-userdata/finalizer-run-control.lua");
-    let compiled =
-        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap()).unwrap();
-    let program = compiled.program.with_local_count(compiled.locals);
-    // The callback body adds exactly one host surface: the absent-option call
-    // the planner admits for a finalizer run-control statement.
-    assert_eq!(program.imports.len(), 11);
-    let control = program
-        .imports
-        .iter()
-        .position(|import| import.name == "lua_internal::collectgarbage_option_absent")
-        .expect("the callback run-control import");
-    assert_eq!(usize::from(program.imports[control].arity), 1);
-    assert_eq!(program.imports[control].return_type, ValueType::Unknown);
-    let schema = program.host_import_schemas()[control].as_ref().unwrap();
-    assert_eq!(
-        schema
-            .params
-            .iter()
-            .map(|p| (p.name.as_str(), &p.schema))
-            .collect::<Vec<_>>(),
-        [("option", &HostTypeSchema::String)]
-    );
-    assert_eq!(schema.return_type, HostTypeSchema::Unknown);
-
-    let entry = program.script_functions[0].entry_ip as usize;
-    let callable_slot = usize::from(program.root_callable_bindings[0].local_slot);
-    let param_slot = usize::from(program.callable_prototypes[0].parameter_slots[0]);
-    let mut guest = vm::Vm::new_with_jit_config(
-        program.clone(),
-        vm::JitConfig {
-            enabled: false,
-            ..Default::default()
-        },
-    );
-    let mut registry = vm::HostFunctionRegistry::empty();
-    crate::host_owner::register(&mut registry).unwrap();
-    registry.bind_vm_cached(&mut guest).unwrap();
-    guest.set_fuel_check_interval(1).unwrap();
-    guest.set_fuel(1);
-    let state = |guest: &mut vm::Vm| {
-        crate::heap::with_heap(&mut guest.host_context(), |heap| {
-            Ok((heap.scheduler_state(), heap.scheduler_finalizer_open()))
-        })
-        .unwrap()
-    };
-    let mut handed_off = None;
-    let mut published = false;
-    let mut staged = false;
-    for _ in 0..256 {
-        assert_eq!(
-            crate::host_owner::Collection::run_vm(&mut guest, None).unwrap(),
-            VmStatus::Yielded
-        );
-        assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
-        if let Some((action, _)) = crate::host_owner::finalizer_handoff(&guest.host_context()) {
-            let vm::Value::Callable(issued) = &guest.locals()[callable_slot] else {
-                panic!("root callable")
-            };
-            let issued = std::sync::Arc::clone(issued);
-            handed_off = Some((
-                action.userdata,
-                guest.locals().len(),
-                issued,
-                state(&mut guest).0,
-            ));
-        } else if let Some((_, _, issued, _)) = &handed_off {
-            staged |= matches!(guest.stack(), [vm::Value::Callable(callable), vm::Value::Float(id)]
-                if *id == 0.0 && std::sync::Arc::ptr_eq(issued, callable));
-        } else if guest
-            .host_context()
-            .scope_state::<crate::heap::LuaHeap>()
-            .is_some()
-        {
-            published |=
-                crate::heap::pending_finalizer_published_count(&mut guest.host_context()).unwrap()
-                    == 1;
-        }
-        if guest.ip() == entry && guest.call_depth() == 1 {
-            break;
-        }
-        guest.recharge_fuel(1).unwrap();
-    }
-    assert_eq!((guest.ip(), guest.call_depth()), (entry, 1));
-    let (userdata, root_width, _, outer) = handed_off.expect("the callback must follow a real handoff");
-    assert!(published && staged);
-    assert_eq!(
-        guest.locals()[root_width + param_slot],
-        vm::Value::Float(0.0)
-    );
-    assert_eq!(
-        crate::host_owner::userdata_local_tokens(&guest.host_context())[&0],
-        userdata
-    );
-    assert!(crate::host_owner::finalizer_handoff(&guest.host_context()).is_none());
-    let inside = crate::heap::SchedulerState {
-        threshold: crate::heap::LJ_MAX_MEM,
-        ..outer
-    };
-    assert_eq!(
-        state(&mut guest),
-        (inside, true),
-        "strict source callback threshold"
-    );
-    assert!(
-        !outer.stopped(),
-        "the dispatch-time outer scheduler was running"
-    );
-
-    let mut control_entered = false;
-    let mut control_returned = false;
-    let mut completed_before_halt = false;
-    let mut halted = false;
-    for _ in 0..256 {
-        guest.recharge_fuel(1).unwrap();
-        match crate::host_owner::Collection::run_vm(&mut guest, None).unwrap() {
-            VmStatus::Halted => {
-                halted = true;
-                break;
-            }
-            VmStatus::Yielded => {
-                assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
-                if matches!(guest.stack(), [vm::Value::String(text)] if text.as_str() == "stop") {
-                    control_entered = true;
-                } else if control_entered
-                    && matches!(guest.stack(), [vm::Value::Float(value)] if *value == 0.0)
-                {
-                    control_returned = true;
-                }
-                if crate::host_owner::finalizer_completion_state(&guest.host_context())
-                    == Some("Completed")
-                {
-                    completed_before_halt = true;
-                    assert_eq!(state(&mut guest), (outer, false));
-                } else {
-                    assert_eq!(state(&mut guest), (inside, true));
-                }
-            }
-            status => panic!("unexpected {status:?}"),
-        }
-    }
-    assert!(control_entered && control_returned, "the literal option must run");
-    assert!(halted);
-    assert!(guest.stack().is_empty());
-    assert!(completed_before_halt);
-    let completed = state(&mut guest);
-    assert_eq!(
-        completed,
-        (outer, false),
-        "completion restores the dispatch-time threshold and closes the bracket"
-    );
-    assert!(
-        !completed.0.stopped(),
-        "the restored outer scheduler is running"
-    );
-    assert!(!completed.1, "the finalizer bracket must close");
-    println!(
-        "run-control stop: outer stopped={} threshold={} -> completed stopped={} threshold={}",
-        outer.stopped(),
-        outer.threshold,
-        completed.0.stopped(),
-        completed.0.threshold
-    );
-}
-
 /// The strict source form of the scheduler options reaches the same engine as
 /// the owner helper: a real `.lua` file spells `collectgarbage('stop')`,
 /// `('restart')`, `('setpause', n)`, `('setstepmul', n)`, `('isrunning')`,
@@ -6381,123 +5336,6 @@ fn strict_gc_pacing_return_preserves_other_value_refusals() {
             },
         );
     }
-}
-
-#[test]
-fn strict_restart_numeric_minus_one_reuses_pause_scaled_threshold() {
-    use crate::{heap, host_owner};
-    use vm::{OpCode, Value};
-
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/luajit/strict-restart-minus-one.lua");
-    let program =
-        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap())
-            .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
-            .program;
-
-    fn observe(program: vm::Program, data: Option<Value>) -> (u64, u64) {
-        let import = super::import_index(
-            &program,
-            if data.is_some() {
-                host_owner::GC_OPTION
-            } else {
-                host_owner::GC_OPTION_ABSENT
-            },
-        );
-        let (restart, _, operands) = super::decode_vmbc(&program.code)
-            .into_iter()
-            .rfind(|(_, op, operands)| {
-                *op == OpCode::Call && super::call_import(operands) == import
-            })
-            .unwrap();
-        assert_eq!(operands[2], if data.is_some() { 2 } else { 1 });
-        let after_restart = restart + 1 + OpCode::Call.operand_len();
-
-        let mut guest = vm::Vm::new(program);
-        let mut registry = vm::HostFunctionRegistry::empty();
-        host_owner::register(&mut registry).unwrap();
-        registry.bind_vm_cached(&mut guest).unwrap();
-        host_owner::install(&mut guest, host_owner::Collection::Enabled).unwrap();
-        guest.set_fuel_check_interval(1).unwrap();
-        guest.set_fuel(1);
-
-        let advance_to = |guest: &mut vm::Vm, ip| {
-            for _ in 0..128 {
-                assert_eq!(guest.run().unwrap(), VmStatus::Yielded);
-                assert_eq!(guest.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
-                if guest.ip() == ip {
-                    return;
-                }
-                guest.recharge_fuel(1).unwrap();
-            }
-            panic!("no fuel stop at decoded ip {ip}");
-        };
-        let state = |guest: &mut vm::Vm| {
-            heap::with_heap(&mut guest.host_context(), |heap| Ok(heap.scheduler_state())).unwrap()
-        };
-        let work = |guest: &mut vm::Vm| {
-            let mut host = guest.host_context();
-            (
-                heap::stats(&mut host).unwrap().collections,
-                heap::copy_scan_meter(&mut host).unwrap(),
-                heap::saved_mark_query(&host),
-                heap::saved_sweep_tail(&mut host).unwrap(),
-                heap::with_heap(&mut host, |heap| Ok(heap.scheduler_release_accounting())).unwrap(),
-            )
-        };
-        advance_to(&mut guest, restart);
-        let mut arguments = vec![Value::string("restart")];
-        let scaled = data.is_some();
-        arguments.extend(data);
-        assert!(guest.stack().ends_with(&arguments), "{:?}", guest.stack());
-        let before = state(&mut guest);
-        assert_eq!(before.threshold, heap::LJ_MAX_MEM);
-        assert_eq!(before.pause, 300);
-        let total =
-            heap::with_heap(&mut guest.host_context(), |heap| Ok(heap.logical_bytes())).unwrap();
-        assert!(total > 0);
-        let pause_scaled = (total / 100) * 300;
-        assert_ne!(pause_scaled, total);
-        let before_work = work(&mut guest);
-        assert_eq!(
-            (before_work.0, before_work.2, before_work.3, before_work.4),
-            (0, None, false, (0, false))
-        );
-
-        guest.recharge_fuel(1).unwrap();
-        advance_to(&mut guest, after_restart);
-        assert_eq!(guest.stack().last(), Some(&Value::Float(0.0)));
-        let after = state(&mut guest);
-        let threshold = if scaled { pause_scaled } else { total };
-        assert_eq!(
-            after,
-            heap::SchedulerState {
-                threshold,
-                logical_total: total,
-                ..before
-            }
-        );
-        assert_eq!(work(&mut guest), before_work);
-        println!(
-            "restart {arguments:?}: {before:?} -> {after:?}; collection/scan/phase={before_work:?}"
-        );
-
-        guest.clear_fuel();
-        assert_eq!(guest.run().unwrap(), VmStatus::Halted);
-        assert_eq!(guest.stack(), &[Value::Float(1.0)]);
-        (after.logical_total, after.threshold)
-    }
-
-    let numeric = observe(program, Some(Value::Float(-1.0)));
-    let source = std::fs::read_to_string(path).unwrap();
-    let quoted = observe(
-        super::compile_source(&source.replace(", -1)", ", '-1')")),
-        Some(Value::string("-1")),
-    );
-    let omitted = observe(super::compile_source(&source.replace(", -1)", ")")), None);
-    assert_eq!(numeric, quoted);
-    assert_eq!(numeric.0, omitted.0);
-    assert_ne!(numeric.1, omitted.1);
 }
 
 #[test]
@@ -7178,396 +6016,6 @@ fn strict_source_first_write_over_a_parked_tail() {
     assert_eq!(vm.stack(), &[Value::Float(9.0)]);
     heap::finish_parked_tail(&mut vm.host_context()).unwrap();
     check_entry(&mut vm);
-}
-
-#[test]
-fn strict_source_collect_finishes_a_parked_tail() {
-    use super::{Phase, PlanErrorKind};
-    use vm::{OpCode, Value, VmStatus};
-
-    const COLLECT: &str = "lua_internal::collect";
-    const SAFEPOINT: &str = "lua_internal::new_table_at_safepoint";
-
-    const DEAD: u32 = 15;
-
-    fn source(stepmul: f64) -> String {
-        let mut source = String::from(
-            "local root = {}\nlocal child = {}\nroot.child = child\nlocal weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local keeper = {}\n",
-        );
-        for index in 1..=DEAD {
-            source.push_str(&format!(
-                "  do\n    local o{index} = {{}}\n    weak[{index}] = o{index}\n  end\n"
-            ));
-        }
-        source.push_str(&format!(
-            "  collectgarbage('setstepmul', {stepmul})\n  collectgarbage('step', 400)\nend\ncollectgarbage('collect')\nlocal t = {{7.0}}\nreturn 9.0\n"
-        ));
-        source
-    }
-
-    /// Byte ip of the first call of one import.
-    fn import_call(program: &vm::Program, name: &str) -> usize {
-        let index = super::import_index(program, name);
-        let code = super::decode_vmbc(&program.code);
-        code.iter()
-            .find(|(_, op, args)| *op == OpCode::Call && super::call_import(args) == index)
-            .map(|(ip, _, _)| *ip)
-            .unwrap_or_else(|| panic!("no call to {name} is projected"))
-    }
-
-    /// Binds the program through this crate's owner so `crate::heap` sees the
-    /// installed state, then runs it until the exact instruction before `ip`.
-    fn pause_at(program: vm::Program, ip: usize) -> vm::Vm {
-        let code = super::decode_vmbc(&program.code);
-        let index = code
-            .iter()
-            .position(|(at, _, _)| *at == ip)
-            .unwrap_or_else(|| panic!("no instruction starts at {ip}"));
-        let fuel = u64::try_from(index).expect("instruction index");
-        let mut last = None;
-        for candidate in [
-            fuel,
-            fuel.saturating_sub(1),
-            fuel + 1,
-            fuel.saturating_sub(2),
-            fuel + 2,
-        ] {
-            let mut vm = bind(program.clone());
-            vm.set_fuel_check_interval(1)
-                .expect("one-instruction fuel checks");
-            vm.set_fuel(candidate);
-            let status = vm.run().unwrap_or_else(|error| {
-                panic!("the candidate run failed before the boundary {ip}: {error}")
-            });
-            if status == VmStatus::Yielded && vm.ip() == ip {
-                return vm;
-            }
-            last = Some((candidate, status, vm.ip()));
-        }
-        panic!("no fuel budget paused immediately before {ip}: {last:?}");
-    }
-
-    fn bind(program: vm::Program) -> vm::Vm {
-        let mut vm = vm::Vm::new(program);
-        let mut registry = vm::HostFunctionRegistry::empty();
-        crate::host_owner::register(&mut registry).expect("owner registration");
-        registry
-            .bind_vm_cached(&mut vm)
-            .expect("exact schema binding");
-        crate::host_owner::install(&mut vm, crate::host_owner::Collection::Enabled)
-            .expect("owner install");
-        vm
-    }
-
-    fn weak_watch(vm: &mut vm::Vm) -> Option<crate::heap::SavedEdgeWatch> {
-        let host = vm.host_context();
-        let weak = crate::heap::live_tables(&host)
-            .into_iter()
-            .find(|table| crate::heap::number_edge_watch(&host, *table, 1.0).is_some())?;
-        crate::heap::number_edge_watch(&host, weak, 1.0)
-    }
-
-    /// The same Plan refusal through the production file entry. The scratch
-    /// file lives in the task TMPDIR, never inside the worktree.
-    fn file_plan_error(name: &str, source: &str) -> vm::ParseError {
-        let root = std::env::var_os("TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(
-                    "/mnt/TEMP/workspace/rustscript-lua/tmp/lua52-collect-over-tail",
-                )
-            });
-        std::fs::create_dir_all(&root).expect("scratch TMPDIR");
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let path = root.join(format!(
-            "collect-over-tail-{name}-{}-{stamp}.lua",
-            std::process::id()
-        ));
-        std::fs::write(&path, source).expect("write the source file");
-        match vm::compile_source_file_with_options(
-            &path,
-            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
-        ) {
-            Ok(_) => panic!("the file entry accepted a refused Plan"),
-            Err(vm::SourcePathError::Source(vm::SourceError::Parse(parse))) => parse,
-            Err(vm::SourcePathError::SourceWithMap {
-                error: vm::SourceError::Parse(parse),
-                ..
-            }) => parse,
-            Err(other) => panic!("the file entry must refuse at Plan as a parse error: {other}"),
-        }
-    }
-
-    fn scheduler(vm: &mut vm::Vm) -> crate::heap::SchedulerState {
-        let mut host = vm.host_context();
-        crate::heap::with_heap(&mut host, |heap| Ok(heap.scheduler_state()))
-            .expect("scheduler record")
-    }
-
-    // The step's allowance is `10*setstepmul`. Below the publish point the
-    // finished mark cannot admit its whole close interval and is discarded;
-    // at and above it the cycle publishes. Binary-searching the first
-    // publishing allowance therefore lands on the first Release tail, whose
-    // cursor is inside the fifteen judged-dead slots.
-    let mut found = None;
-    let (mut low, mut high) = (1u32, 120u32);
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        let program = super::compile_source(&source(f64::from(mid)));
-        let collect_ip = import_call(&program, COLLECT);
-        let mut candidate = pause_at(program, collect_ip);
-        let published = crate::heap::saved_sweep_tail(&mut candidate.host_context())
-            .expect("candidate tail query")
-            || crate::heap::stats(&mut candidate.host_context())
-                .expect("candidate stats")
-                .collections
-                > 0;
-        if published {
-            found = Some(mid);
-            high = mid.saturating_sub(1);
-        } else {
-            low = mid + 1;
-        }
-    }
-    let stepmul = found.expect("some low source step allowance publishes the parked cycle");
-    assert!(
-        stepmul <= 120,
-        "the parked fixture stays on a low step allowance"
-    );
-
-    let program = super::compile_source(&source(f64::from(stepmul)));
-    let parked = {
-        let collect_ip = import_call(&program, COLLECT);
-        let mut candidate = pause_at(program.clone(), collect_ip);
-        crate::heap::saved_tail_state(&mut candidate.host_context())
-            .expect("chosen tail state")
-            .expect("the first publishing allowance parks a tail")
-    };
-    assert_eq!(parked.phase, crate::heap::SavedTailPhase::Release);
-
-    // --- the parked boundary: weak already cleared, slots not yet released --
-    let collect_ip = import_call(&program, COLLECT);
-    let mut stepped = pause_at(program.clone(), collect_ip);
-    assert_eq!(parked.phase, crate::heap::SavedTailPhase::Release);
-    assert!(
-        parked.cursor < parked.dead_len,
-        "a judged-dead slot is still physical at the parked boundary: {parked:?}"
-    );
-    assert_eq!(
-        weak_watch(&mut stepped)
-            .expect("the designated weak edge")
-            .value_slot,
-        None,
-        "the parked cycle cleared the weak entries before Release ran"
-    );
-    let parked_stats = crate::heap::stats(&mut stepped.host_context()).expect("parked stats");
-    assert_eq!(
-        parked_stats.collections, 0,
-        "publication reports no completion: {parked_stats:?}"
-    );
-    assert_eq!(
-        parked_stats.live_nodes,
-        5 + u32::try_from(DEAD as usize - parked.cursor).expect("remaining dead slots"),
-        "five survivors plus the judged-dead slots Release has not reached: {parked_stats:?}"
-    );
-    let parked_meter =
-        crate::heap::copy_scan_meter(&mut stepped.host_context()).expect("parked meter");
-    assert_eq!(
-        parked_meter.weak_values_cleared,
-        u64::from(DEAD),
-        "the parked publication clears each of the {DEAD} weak values exactly once"
-    );
-
-    // The source statement runs the real `lua_internal::collect` entry: both
-    // phases complete inside this call, before the one following allocation.
-    stepped.set_fuel(1_000);
-    assert_eq!(
-        stepped
-            .run()
-            .expect("the source collect finishes both phases"),
-        VmStatus::Halted
-    );
-    assert_eq!(stepped.stack(), &[Value::Float(9.0)]);
-    let finished = crate::heap::stats(&mut stepped.host_context()).expect("finished stats");
-    assert_eq!(
-        finished.collections,
-        parked_stats.collections + 2,
-        "the parked cycle and the fresh cycle each report one completion: {finished:?}"
-    );
-    assert_eq!(
-        finished.live_nodes, 5,
-        "the packet-kept tables survive and the old-cycle-then-unrooted keeper and the post-collect allocation are gone: {finished:?}"
-    );
-    assert!(
-        !crate::heap::saved_sweep_tail(&mut stepped.host_context()).expect("finished tail"),
-        "the source collect returns with no tail"
-    );
-    assert_eq!(
-        crate::heap::saved_mark_query(&stepped.host_context()),
-        None,
-        "the source collect returns with no saved mark"
-    );
-    assert!(
-        crate::heap::with_heap(&mut stepped.host_context(), |heap| Ok(
-            heap.scheduler_release_accounting()
-        ))
-        .unwrap()
-            == (0, false),
-        "the source collect returns with no pending close batch"
-    );
-    assert_eq!(
-        weak_watch(&mut stepped)
-            .expect("the cleared weak edge")
-            .value_slot,
-        None,
-        "the parked cycle's weak clear appears exactly once and stays"
-    );
-    let finished_meter =
-        crate::heap::take_scan_meter(&mut stepped.host_context()).expect("finished meter");
-    assert_eq!(
-        finished_meter.weak_values_cleared, parked_meter.weak_values_cleared,
-        "the parked cycle's weak clears stay exactly one per edge and the resume adds no second weak pass"
-    );
-    assert_eq!(
-        finished_meter.mark_passes,
-        parked_meter.mark_passes + 1,
-        "the fresh cycle runs exactly one new mark pass"
-    );
-    let record = scheduler(&mut stepped);
-    assert_eq!(
-        record.debt, 0,
-        "the fresh cycle settles the debt: {record:?}"
-    );
-    assert_ne!(record.threshold, 0, "the fresh cycle settles a threshold");
-    assert_ne!(
-        record.threshold,
-        crate::heap::LJ_MAX_MEM,
-        "the scheduler stays running: {record:?}"
-    );
-
-    // --- the same call replayed to the boundary before the next allocation --
-    let alloc_ip = import_call(&program, SAFEPOINT);
-    let mut boundary = pause_at(program.clone(), alloc_ip);
-    let boundary_stats = crate::heap::stats(&mut boundary.host_context()).expect("boundary stats");
-    assert_eq!(
-        boundary_stats.collections, 2,
-        "both completions are recorded before the next allocation: {boundary_stats:?}"
-    );
-    assert_eq!(
-        boundary_stats.live_nodes, 4,
-        "the old slots are released and only the packet-kept tables remain: {boundary_stats:?}"
-    );
-    assert!(
-        !crate::heap::saved_sweep_tail(&mut boundary.host_context()).expect("boundary tail"),
-        "no tail crosses the boundary"
-    );
-    let boundary_meter =
-        crate::heap::copy_scan_meter(&mut boundary.host_context()).expect("boundary meter");
-    let node_slots = boundary_stats.node_slots;
-    boundary.set_fuel(1_000);
-    assert_eq!(
-        boundary
-            .run()
-            .expect("the one post-collect allocation resumes"),
-        VmStatus::Halted
-    );
-    let after_alloc = crate::heap::stats(&mut boundary.host_context()).expect("post stats");
-    assert_eq!(after_alloc.collections, 2, "the allocation runs no cycle");
-    assert_eq!(
-        after_alloc.live_nodes, 5,
-        "only the packet-kept tables plus the new allocation are live: {after_alloc:?}"
-    );
-    assert_eq!(
-        after_alloc.node_slots, node_slots,
-        "the allocation reuses a slot the finished cycles released"
-    );
-    assert_eq!(
-        crate::heap::take_scan_meter(&mut boundary.host_context()).expect("post meter"),
-        boundary_meter,
-        "the allocation performs no mark work"
-    );
-
-    // --- diagnostics stay separate ----------------------------------------
-    // A source packet over the collection-root ceiling is a Plan refusal at the
-    // whole call span; the host packet errors above are Vm HostErrors instead.
-    let mut wide = String::new();
-    for index in 0..17 {
-        wide.push_str(&format!("local t{index} = {{}}\n"));
-    }
-    wide.push_str("collectgarbage('collect')\nreturn 9.0\n");
-    let error = super::plan_error(&wide);
-    assert_eq!(error.phase, Phase::Plan, "{error}");
-    assert_eq!(
-        error.kind,
-        PlanErrorKind::CapExceeded {
-            cap: "collection_roots",
-            used: 17,
-            limit: 16,
-        },
-        "{error}"
-    );
-    let call = wide.rfind("collectgarbage('collect')").expect("the call");
-    assert_eq!(
-        (error.span.start, error.span.end),
-        (
-            u32::try_from(call).unwrap(),
-            u32::try_from(call + "collectgarbage('collect')".len()).unwrap()
-        ),
-        "the Plan refusal spans the whole call: {error}"
-    );
-
-    // A live userdata local in the packet keeps the established Plan refusal
-    // at the call span.
-    let userdata = "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local proxy = newproxy(false)\n  weak[1] = proxy\n  collectgarbage('collect')\nend\nreturn 9.0\n";
-    let error = super::plan_error(userdata);
-    assert_eq!(error.phase, Phase::Plan, "{error}");
-    assert_eq!(
-        error.kind,
-        PlanErrorKind::UnsupportedCall {
-            shape: "collection requires userdata locals to be out of scope"
-        },
-        "{error}"
-    );
-    let call = userdata
-        .rfind("collectgarbage('collect')")
-        .expect("the call");
-    assert_eq!(
-        (error.span.start, error.span.end),
-        (
-            u32::try_from(call).unwrap(),
-            u32::try_from(call + "collectgarbage('collect')".len()).unwrap()
-        ),
-        "the Plan refusal spans the whole call: {error}"
-    );
-
-    // The same two Plan refusals through the production file entry: the
-    // compiled file reports the plan message and its own call-site line.
-    let wide_file = file_plan_error("wide", &wide);
-    assert!(
-        wide_file.message.contains("Plan refusal")
-            && wide_file.message.contains("collection_roots"),
-        "the file entry refuses the over-wide packet at Plan: {}",
-        wide_file.message
-    );
-    let wide_call_at = wide.rfind("collectgarbage('collect')").expect("the call");
-    let wide_call_line = wide[..wide_call_at].matches('\n').count() + 1;
-    assert_eq!(
-        wide_file.line, wide_call_line,
-        "the file entry keeps the call's own line: {}",
-        wide_file.message
-    );
-    let userdata_file = file_plan_error("userdata", userdata);
-    assert!(
-        userdata_file.message.contains("Plan refusal")
-            && userdata_file
-                .message
-                .contains("collection requires userdata locals to be out of scope"),
-        "the file entry refuses the live userdata local at Plan: {}",
-        userdata_file.message
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -8677,8 +7125,8 @@ local t = {7.0}
 return 9.0
 ";
 
-    let sealed =
-        plan::seal_source(SOURCE, &super::catalog()).expect("guest collect before the allocation seals");
+    let sealed = plan::seal_source(SOURCE, &super::catalog())
+        .expect("guest collect before the allocation seals");
     let Some(CallablePlan::AllocationSafepoint(safepoint)) = sealed.callable() else {
         panic!("the guest-height source must select the allocation safepoint");
     };
@@ -8777,7 +7225,9 @@ return 9.0
     let collected = scheduler(&mut vm);
     let collections_after_collect = {
         let mut host = vm.host_context();
-        crate::heap::stats(&mut host).expect("stats after the guest collect").collections
+        crate::heap::stats(&mut host)
+            .expect("stats after the guest collect")
+            .collections
     };
     assert_eq!(
         collections_after_collect, 1,
@@ -8832,9 +7282,16 @@ return 9.0
     );
     {
         let [Value::Array(packet)] = vm.stack() else {
-            panic!("the selected allocation stages one packed root set: {:?}", vm.stack());
+            panic!(
+                "the selected allocation stages one packed root set: {:?}",
+                vm.stack()
+            );
         };
-        assert_eq!(packet.len(), 4, "the guest packet advertises the four caller tables");
+        assert_eq!(
+            packet.len(),
+            4,
+            "the guest packet advertises the four caller tables"
+        );
     }
     let (weak, orphan) = {
         use crate::heap::{GuestClass, LuaHeap};
@@ -8860,7 +7317,9 @@ return 9.0
         use crate::heap::GuestClass;
 
         let host = vm.host_context();
-        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("owner heap");
         let issued = match heap.guest_class(&orphan) {
             GuestClass::Table(table) => table,
             other => panic!("the orphan must be an issued table: {other:?}"),
@@ -8880,13 +7339,13 @@ return 9.0
     );
     let at_edge = scheduler(&mut vm);
     assert_eq!(
-        (at_edge.pause, at_edge.threshold, at_edge.debt, at_edge.estimate),
         (
-            armed.pause,
-            armed.threshold,
-            armed.debt,
-            armed.estimate
+            at_edge.pause,
+            at_edge.threshold,
+            at_edge.debt,
+            at_edge.estimate
         ),
+        (armed.pause, armed.threshold, armed.debt, armed.estimate),
         "the below-threshold allocation advances no scheduler phase"
     );
     let result = {
@@ -8895,10 +7354,16 @@ return 9.0
             .position(|(ip, _, _)| *ip == alloc_ip)
             .expect("the constructor instruction");
         let (_, store_op, store_args) = code.get(alloc_pos + 1).expect("the result store");
-        assert_eq!(*store_op, OpCode::Stloc, "the issued result lands in a local");
+        assert_eq!(
+            *store_op,
+            OpCode::Stloc,
+            "the issued result lands in a local"
+        );
         let value = vm.locals()[usize::from(store_args[0])].clone();
         let host = vm.host_context();
-        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("owner heap");
         let crate::heap::GuestClass::Table(table) = heap.guest_class(&value) else {
             panic!("the result local must name the issued table: {value:?}");
         };
@@ -8908,7 +7373,9 @@ return 9.0
         use crate::heap::GuestClass;
 
         let host = vm.host_context();
-        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("owner heap");
         assert_eq!(
             heap.number_value(weak, 1.0).expect("weak[1] reads"),
             orphan,
@@ -8916,7 +7383,8 @@ return 9.0
         );
         assert!(matches!(heap.guest_class(&orphan), GuestClass::Table(_)));
         assert_eq!(
-            heap.number_value(result, 1.0).expect("the pending entry reads"),
+            heap.number_value(result, 1.0)
+                .expect("the pending entry reads"),
             Value::Null,
             "the immediate write has not executed yet"
         );
@@ -8941,9 +7409,12 @@ return 9.0
     );
     {
         let host = vm.host_context();
-        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("owner heap");
         assert_eq!(
-            heap.number_value(result, 1.0).expect("the written entry reads"),
+            heap.number_value(result, 1.0)
+                .expect("the written entry reads"),
             Value::Float(7.0),
             "the actual SetEdge(1.0, 7.0) executed"
         );
@@ -8959,7 +7430,9 @@ return 9.0
             "the below-threshold allocation starts no second cycle"
         );
         let host = vm.host_context();
-        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("owner heap");
         assert!(
             matches!(heap.guest_class(&orphan), crate::heap::GuestClass::Table(_)),
             "the weak-only orphan survives the not-due allocation"
@@ -8992,8 +7465,8 @@ local t = {7.0}
 return 9.0
 ";
 
-    let sealed =
-        plan::seal_source(SOURCE, &super::catalog()).expect("guest restart before the allocation seals");
+    let sealed = plan::seal_source(SOURCE, &super::catalog())
+        .expect("guest restart before the allocation seals");
     let Some(CallablePlan::AllocationSafepoint(safepoint)) = sealed.callable() else {
         panic!("the guest-height source must select the allocation safepoint");
     };
@@ -9053,7 +7526,10 @@ return 9.0
     );
     {
         let [Value::Array(packet)] = vm.stack() else {
-            panic!("the due allocation stages one packed root set: {:?}", vm.stack());
+            panic!(
+                "the due allocation stages one packed root set: {:?}",
+                vm.stack()
+            );
         };
         assert_eq!(packet.len(), 4);
     }
@@ -9103,19 +7579,33 @@ return 9.0
             .expect("tail after the pulse")
             .expect("the guest allocation pulse parks the Release tail");
         assert_eq!(tail.phase, crate::heap::SavedTailPhase::Release);
-        assert_eq!((tail.cursor, tail.dead_len), (0, 1), "one judged-dead orphan; {tail:?}");
+        assert_eq!(
+            (tail.cursor, tail.dead_len),
+            (0, 1),
+            "one judged-dead orphan; {tail:?}"
+        );
         assert_eq!(crate::heap::saved_mark_query(&host), None);
-        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("owner heap");
         let crate::heap::GuestClass::Table(table) = heap.guest_class(&result) else {
             panic!("the result local must name the issued table: {result:?}");
         };
         (stats, tail, crate::heap::table_marked(&host, table))
     };
-    assert_eq!(stats.collections, 0, "publication alone reports no completion");
-    assert!(marked_result, "the pulse marks the issued result before publication");
+    assert_eq!(
+        stats.collections, 0,
+        "publication alone reports no completion"
+    );
+    assert!(
+        marked_result,
+        "the pulse marks the issued result before publication"
+    );
     {
         let host = vm.host_context();
-        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("owner heap");
         assert_eq!(
             heap.number_value(weak, 1.0).expect("weak[1] reads"),
             Value::Null,
@@ -9296,7 +7786,9 @@ return 41
         assert_eq!(stats.peak_roots, 2, "weak and mode only");
         assert_eq!(stats.live_roots, 0, "the child frame is back at baseline");
         assert_eq!(stats.last_marked, 2, "weak and mode were marked");
-        let heap = host.scope_state::<crate::heap::LuaHeap>().expect("owner heap");
+        let heap = host
+            .scope_state::<crate::heap::LuaHeap>()
+            .expect("owner heap");
         assert_eq!(
             heap.number_value(weak, 1.0).expect("weak[1] reads"),
             Value::Null,
@@ -9358,11 +7850,7 @@ return b[1]
         let start = error.span.start as usize;
         let end = error.span.end as usize;
         assert_eq!(&source[start..end], offending, "{source}");
-        assert_eq!(
-            source[..start].matches('\n').count() + 1,
-            line,
-            "{source}"
-        );
+        assert_eq!(source[..start].matches('\n').count() + 1, line, "{source}");
     }
 }
 

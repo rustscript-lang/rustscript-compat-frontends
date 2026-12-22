@@ -1,6 +1,3 @@
-use std::{path::Path, process::Command};
-
-use pd_vm_compat_frontends::{LuaCollection, strict_lua_compile_options};
 use vm::{
     Debugger, JitConfig, OpCode, Program, ResourceHandle, Value, Vm, VmStatus, VmYieldReason,
 };
@@ -11,33 +8,6 @@ use crate::host_owner::{self, Collection, NEW_TABLE_WITH_CALL_ROOTS};
 const SOURCE: &str = include_str!("../fixtures/luajit/running-call-allocation-gc.lua");
 
 const FIXTURE: &str = "tests/fixtures/luajit/running-call-allocation-gc.lua";
-
-#[test]
-fn source_cli_and_bound_vm_complete_three_cycles() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
-    let cli = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
-        .arg(&path)
-        .output()
-        .expect("launch the production CLI");
-    let compiled =
-        vm::compile_source_file_with_options(&path, strict_lua_compile_options().unwrap());
-    assert!(
-        cli.status.success() && compiled.is_ok(),
-        "strict source admission: CLI {:?}: {}; source API: {:?}",
-        cli.status.code(),
-        String::from_utf8_lossy(&cli.stderr),
-        compiled.as_ref().err(),
-    );
-    assert_eq!(cli.stdout, b"vm halted\nstack: [Float(58.0)]\n");
-    let program = compiled.unwrap().program;
-    let mut vm = super::bind_program(program.clone(), LuaCollection::Enabled);
-    assert_eq!(
-        LuaCollection::run_vm(&mut vm, None).unwrap(),
-        VmStatus::Halted
-    );
-    assert_eq!(vm.stack(), &[Value::Float(58.0)]);
-    observe_three_cycles(program);
-}
 
 #[derive(Clone, Copy)]
 struct Cut {

@@ -538,20 +538,13 @@ fn common_helpers_are_referenced() {
 /// happens to call the helper.
 ///
 /// JavaScript and RustScript keep the public `compile_options()` entry so the
-/// shared helpers still cover public plugin registration; only the retiring
-/// Lua dialect goes through the stage-one harness.
+/// shared helpers still cover public plugin registration; Lua uses the
+/// production `strict_lua_compile_options()` entry.
 pub fn compile_options_for(flavor: SourceFlavor) -> CompileSourceFileOptions {
     match flavor {
-        SourceFlavor::Lua => legacy_lua_compile_options(),
+        SourceFlavor::Lua => {
+            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict Lua options")
+        }
         _ => pd_vm_compat_frontends::compile_options(),
     }
-}
-
-/// Legacy permissive Lua dialect, built without any public entry point.
-/// Stage-one harness only: deleted together with `LuaPlugin` at switchover.
-pub fn legacy_lua_compile_options() -> CompileSourceFileOptions {
-    static LEGACY_LUA_PLUGIN: pd_vm_compat_frontends::LuaPlugin = pd_vm_compat_frontends::LuaPlugin;
-    CompileSourceFileOptions::new()
-        .with_source_plugin(&pd_vm_compat_frontends::JAVASCRIPT_PLUGIN)
-        .with_source_plugin(&LEGACY_LUA_PLUGIN)
 }

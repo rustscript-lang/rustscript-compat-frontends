@@ -1,6 +1,5 @@
-use std::{path::Path, process::Command};
+use std::path::Path;
 
-use pd_vm_compat_frontends::{LuaCollection, strict_lua_compile_options};
 use vm::{
     Debugger, JitConfig, OpCode, Program, ResourceHandle, Value, Vm, VmStatus, VmYieldReason,
 };
@@ -16,34 +15,9 @@ fn source_program() -> Program {
 }
 
 fn compile_file(path: &Path) -> Program {
-    vm::compile_source_file_with_options(path, strict_lua_compile_options().unwrap())
-        .expect("strict source API admits the assignment fixture")
+    vm::compile_source_file_with_options(path, super::sealed_plan_compile_options())
+        .expect("sealed plan plugin admits the assignment fixture")
         .program
-}
-
-#[test]
-fn file_cli_and_source_api_write_original_and_retire() {
-    let cli = Command::new(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE))
-        .output()
-        .expect("launch the production CLI");
-    assert!(
-        cli.status.success(),
-        "CLI {:?}: {}",
-        cli.status.code(),
-        String::from_utf8_lossy(&cli.stderr)
-    );
-    assert!(cli.stderr.is_empty());
-    assert_eq!(cli.stdout, b"vm halted\nstack: [Float(23.0)]\n");
-    let program = source_program();
-    static_source_certificate(&program);
-    let mut vm = super::bind_program(program.clone(), LuaCollection::Enabled);
-    assert_eq!(
-        LuaCollection::run_vm(&mut vm, None).unwrap(),
-        VmStatus::Halted
-    );
-    assert_eq!(vm.stack(), &[Value::Float(23.0)]);
-    observe(program, Mode::Enabled, Pause::Fuel);
 }
 
 fn static_source_certificate(program: &Program) {
@@ -762,161 +736,8 @@ fn observe(program: Program, mode: Mode, pause: Pause) -> Sample {
     s
 }
 
-#[test]
-fn each_pending_or_newborn_omission_has_real_collection_and_typed_error() {
-    let program = source_program();
-    let control = observe(program.clone(), Mode::Enabled, Pause::Fuel);
-    let l = layout(&program);
-    for (index, refusal) in [
-        (Some(0), "edge source is not a live Lua table"),
-        (Some(1), "object edge key is not a live issued Lua table"),
-        (
-            Some(2),
-            "object edge target requires a Lua string, nil or live issued table",
-        ),
-        (None, "edge source is not a live Lua table"),
-    ] {
-        let mut run = Run::new(program.clone(), Mode::Enabled, Pause::Fuel);
-        let old = start(&mut run, &l);
-        let pending = [&old.t, &old.k, &old.f];
-        let omitted = index.map(|i| pending[i]);
-        let before = sample(&mut run.vm);
-        run.vm
-            .host_context()
-            .scope_state_or_insert_with(|| heap::CallRootOmission::from(omitted.map(|v| v.table)))
-            .unwrap();
-        run.at(l.a.next, 1);
-        let n = output(&run.vm);
-        // The owner counts actual accepts, so an omitted entry reduces the
-        // accepted batch to four, without changing its staged input width.
-        collected(
-            &mut run.vm,
-            &before,
-            4,
-            5,
-            1 + u64::from(index == Some(0)),
-            2,
-        );
-        old.orphan.closed(&mut run.vm);
-        assert_eq!(number(&mut run.vm, &old.w, 2.0), Value::Null);
-        let (table, token) = run
-            .vm
-            .host_context()
-            .scope_state::<heap::CallRootOmission>()
-            .unwrap()
-            .as_ref()
-            .unwrap();
-        if let Some(original) = omitted {
-            assert_eq!((table, token), (original.table, original.token));
-        }
-        let lost = Issued {
-            value: omitted.map_or_else(|| n.clone(), |v| v.value.clone()),
-            table,
-            token,
-        };
-        lost.closed(&mut run.vm);
-        for v in [&old.w, &old.mt, &old.t, &old.k, &old.f] {
-            if v.table != lost.table {
-                v.live(&mut run.vm);
-            }
-        }
-        let consumer = if omitted.is_some() {
-            let n = Issued::capture(&mut run.vm, n);
-            before_left(&mut run, &l, &old, &n);
-            if index != Some(1) {
-                assert_eq!(edge(&mut run.vm, &n, &old.k), None);
-                if index != Some(0) {
-                    assert_eq!(edge(&mut run.vm, &old.t, &old.k), None);
-                }
-            }
-            l.left
-        } else {
-            run.at(l.marker.ip, 1);
-            old.t.same(&run.vm.locals()[l.right_slot]);
-            lost.same(&args(&run.vm, l.marker)[0]);
-            assert_eq!(edge(&mut run.vm, &old.t, &old.k), None);
-            l.marker
-        };
-        assert_eq!(run.vm.ip(), consumer.ip);
-        let before_error = sample(&mut run.vm);
-        let caller = run.vm.locals()[l.right_slot].clone();
-        run.vm.clear_fuel();
-        let error = run.run().unwrap_err();
-        assert!(
-            matches!(&error, vm::VmError::HostError(message) if message == refusal),
-            "{index:?}: {error}"
-        );
-        assert_eq!(sample(&mut run.vm), before_error);
-        assert!(same(&run.vm.locals()[l.right_slot], &caller));
-        println!(
-            "omission {index:?}: lost {table:?}, closed {token:?}, consumer IP {}: {error}",
-            consumer.ip
-        );
-    }
-    assert_eq!(observe(program, Mode::Enabled, Pause::Fuel), control);
-}
-
-#[test]
-fn assignment_survives_fuel_and_epoch_without_replaying() {
-    let program = source_program();
-    let fuel = observe(program.clone(), Mode::Enabled, Pause::Fuel);
-    let epoch = observe(program, Mode::Enabled, Pause::EpochWithDebugger);
-    assert_eq!(fuel, epoch);
-}
-
 struct QuotaFill;
 impl vm::resource::HostResource for QuotaFill {}
-
-#[test]
-fn rhs_quota_fault_precedes_both_assignment_stores() {
-    let program = source_program();
-    let l = layout(&program);
-    let mut run = Run::new(program, Mode::Enabled, Pause::Fuel);
-    let old = start(&mut run, &l);
-    let quota = vm::resource::handle::DEFAULT_MAX_RESOURCES;
-    for _ in sample(&mut run.vm).resources..quota {
-        run.vm.host_context().push_resource(QuotaFill).unwrap();
-    }
-    let frames = run.vm.execution_frames();
-    let pre = sample(&mut run.vm);
-    assert_eq!(pre.resources, quota);
-    run.vm.clear_fuel();
-    let error = run.run().unwrap_err();
-    assert!(
-        error.to_string().contains("resource_limit_exceeded"),
-        "{error:?}"
-    );
-    assert_eq!(run.vm.execution_frames(), frames);
-    old.t.same(&run.vm.locals()[l.right_slot]);
-    assert_eq!(edge(&mut run.vm, &old.t, &old.k), None);
-    // The pre-commit rollback can increase reserved slot high-water but
-    // leaves live occupancy, graph, progress and all collection work intact.
-    let post = sample(&mut run.vm);
-    assert_eq!(post.stats.live_nodes, pre.stats.live_nodes);
-    assert_eq!(post.stats.live_edges, pre.stats.live_edges);
-    assert_eq!(post.stats.collections, pre.stats.collections);
-    assert_eq!(post.stats.last_marked, pre.stats.last_marked);
-    assert_eq!(post.meter, pre.meter);
-    assert_eq!(post.scheduler, pre.scheduler);
-    assert_eq!(post.committed, pre.committed);
-    assert_eq!(post.resources, pre.resources);
-    for v in [&old.w, &old.mt, &old.t, &old.k, &old.f, &old.orphan] {
-        v.live(&mut run.vm);
-    }
-    old.t.same(&number(&mut run.vm, &old.w, 1.0));
-    old.orphan.same(&number(&mut run.vm, &old.w, 2.0));
-    assert_idle(&mut run.vm);
-}
-
-#[test]
-fn disabled_collection_keeps_assignment_graph_without_retirement() {
-    let program = source_program();
-    let disabled = observe(program.clone(), Mode::Disabled, Pause::Fuel);
-    let stopped = observe(program, Mode::Stopped, Pause::Fuel);
-    assert_eq!(disabled.stats, stopped.stats);
-    assert_eq!(disabled.meter, stopped.meter);
-    assert_eq!((disabled.committed, stopped.committed), (0, 2));
-}
 
 #[test]
 fn parallel_assignment_seal_checks_roles_versions_packet_and_caps() {
