@@ -2301,3 +2301,188 @@ overflowSource;
         &[("overflowSource", true)],
     );
 }
+
+/// Capture-heavy `split` through the kernel compiler. Thirty-two nested
+/// groups around `.` over a 64-character subject produce 2,113 elements
+/// (length and spot positions checked against pinned MicroQuickJS `6d4d7eb6`).
+/// The same source then parses the 256-group/256-character split (65,793
+/// elements): the host heap is a single 65,536-cell backing and a tagged
+/// Array element is five cells, so the adapter must refuse that result
+/// through its managed failure path instead of aborting on an internal
+/// assertion. The refusal carries the same catchable InternalError("out of
+/// memory") fields MicroQuickJS raises under `--memory-limit 200000`,
+/// verified below when `REGEXP_MICRO_MQJS` is set; the same oracle run also
+/// checks that MicroQuickJS returns the full 65,791-element Array for the
+/// 254-group/258-character capture-heavy split and stops at the same limit
+/// boundary. A small `limit` still truncates before the capacity check on the
+/// 256-group literal.
+#[test]
+fn regexp_cew38_split_capture_heavy_capacity_oracle() {
+    const FIT_GROUPS: usize = 32;
+    const SUBJECT_UNITS: usize = 64;
+    let base = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let subject: String = base.chars().cycle().take(SUBJECT_UNITS).collect();
+    let last_char = subject.chars().last().expect("nonempty subject");
+    let fit_pattern = format!("{}{}", "(".repeat(FIT_GROUPS), format!(".{}", ")".repeat(FIT_GROUPS)));
+    let pattern254 = format!("{}{}", "(".repeat(254), format!(".{}", ")".repeat(254)));
+    let pattern256 = format!("{}{}", "(".repeat(256), format!(".{}", ")".repeat(256)));
+    let fit_len = SUBJECT_UNITS * (FIT_GROUPS + 1) + 1;
+    let second_at = FIT_GROUPS + 1;
+    let last_at = (SUBJECT_UNITS - 1) * (FIT_GROUPS + 1);
+    let mut fit_defs = String::new();
+    write!(
+        fit_defs,
+        r#"
+var splitFitParts = "{subject}".split(/{fit_pattern}/);
+var splitFitLength = splitFitParts.length === {fit_len};
+var splitFitFirst = splitFitParts[0] === "" && splitFitParts[1] === "a" && splitFitParts[{FIT_GROUPS}] === "a";
+var splitFitSecond = splitFitParts[{second_at}] === "" && splitFitParts[{second_at_plus_one}] === "b" && splitFitParts[{second_last}] === "b";
+var splitFitLast = splitFitParts[{last_at}] === "" && splitFitParts[{last_at_plus_one}] === "{last_char}" && splitFitParts[{last_capture}] === "{last_char}" && splitFitParts[splitFitParts.length - 1] === "";
+"#,
+        second_at_plus_one = second_at + 1,
+        second_last = 2 * FIT_GROUPS + 1,
+        last_at_plus_one = last_at + 1,
+        last_capture = last_at + FIT_GROUPS,
+    )
+    .unwrap();
+    let fit_script = format!(
+        "{fit_defs}splitFitLength;\nsplitFitFirst;\nsplitFitSecond;\nsplitFitLast;\n"
+    );
+    let fit_points = [
+        ("splitFitLength", true),
+        ("splitFitFirst", true),
+        ("splitFitSecond", true),
+        ("splitFitLast", true),
+    ];
+    check_micro(&fit_script, &fit_points);
+
+    let mut script = String::new();
+    script.push_str(&fit_defs);
+    write!(
+        script,
+        r#"
+var splitSubject256 = "a".repeat(256);
+var splitCap256Refused = false;
+try {{
+    var splitOversize256 = splitSubject256.split(/{pattern256}/);
+    splitCap256Refused = false;
+}} catch (splitError256) {{
+    splitCap256Refused = splitError256.name === "InternalError"
+        && splitError256.message === "out of memory"
+        && typeof splitError256 === "object"
+        && Object.prototype.toString.call(splitError256) === "[object Error]"
+        && splitError256.toString() === "InternalError: out of memory";
+}}
+var splitCap256Limit = false;
+try {{
+    var splitLimited256 = splitSubject256.split(/{pattern256}/, 100);
+    splitCap256Limit = splitLimited256.length === 100
+        && splitLimited256[0] === ""
+        && splitLimited256[1] === "a"
+        && splitLimited256[99] === "a";
+}} catch (splitLimitError256) {{
+    splitCap256Limit = false;
+}}
+var splitCap256Expected = 256 * 257 + 1 === 65793;
+var splitCaptureAll = splitFitLength && splitFitFirst && splitFitSecond && splitFitLast
+    && splitCap256Refused && splitCap256Limit && splitCap256Expected;
+splitCaptureAll;
+"#
+    )
+    .unwrap();
+    check_compat_at_fuel(&script, &[("splitCaptureAll", true)], 1_000_000_000);
+
+    if let Some(mqjs) = std::env::var_os("REGEXP_MICRO_MQJS") {
+        assert!(Path::new(&mqjs).is_absolute(), "REGEXP_MICRO_MQJS must be an absolute path");
+        // MicroQuickJS accepts the 254-group literal at default memory and
+        // returns the full 65,791-element Array, with the limit=256 prefix
+        // stopping at the same boundary this adapter uses.
+        let mut micro254 = String::new();
+        write!(
+            micro254,
+            r#"
+var microSrc = /{pattern254}/;
+var microParts = "a".repeat(258).split(microSrc);
+var microLength = microParts.length === 65791;
+microLength;
+var microSpots = microParts[0] === "" && microParts[1] === "a" && microParts[254] === "a" && microParts[255] === "" && microParts[65535] === "" && microParts[65536] === "a" && microParts[65790] === "";
+microSpots;
+var microLimited = "a".repeat(258).split(microSrc, 256);
+var microLimit = microLimited.length === 256 && microLimited[0] === "" && microLimited[1] === "a" && microLimited[254] === "a" && microLimited[255] === "";
+microLimit;
+"#
+        )
+        .unwrap();
+        check_micro(
+            &micro254,
+            &[("microLength", true), ("microSpots", true), ("microLimit", true)],
+        );
+        // The same source under a memory limit refuses inside split with a
+        // catchable InternalError("out of memory"). The managed Compat error
+        // above must carry that exact visible shape.
+        let mut oom = String::new();
+        write!(
+            oom,
+            r#"
+var oomShape = false;
+try {{
+    var oomRx = /{pattern254}/;
+    var oomParts = "a".repeat(258).split(oomRx);
+    oomShape = false;
+}} catch (oomError) {{
+    oomShape = oomError.name === "InternalError"
+        && oomError.message === "out of memory"
+        && typeof oomError === "object"
+        && Object.prototype.toString.call(oomError) === "[object Error]"
+        && oomError.toString() === "InternalError: out of memory"
+        && oomError instanceof InternalError;
+}}
+print("oomShape=" + oomShape);
+"#
+        )
+        .unwrap();
+        let output = Command::new(&mqjs)
+            .args(["--memory-limit", "200000", "-e", &oom])
+            .output()
+            .expect("run pinned mqjs with memory limit");
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "mqjs memory-limit probe failed: status={}, stdout={:?}, stderr={:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "oomShape=true",
+            "MicroQuickJS memory-limit error shape"
+        );
+    }
+}
+
+/// When the source names `InternalError`, the realm installs the public
+/// constructor and the split capacity refusal uses its prototype, so the
+/// caught error's prototype is `InternalError.prototype` exactly as it is for
+/// the MicroQuickJS memory-limit refusal. A 14,000-unit empty-separator split
+/// needs 70,008 tagged-array cells and cannot fit the 65,536-cell heap.
+#[test]
+fn regexp_cew38_split_capacity_internal_error_binding() {
+    check_compat(
+        r#"
+var splitInternalBinding = false;
+try {
+    var splitInternalSubject = "a".repeat(14000);
+    var splitInternalParts = splitInternalSubject.split("");
+    splitInternalBinding = false;
+} catch (splitInternalError) {
+    splitInternalBinding = Object.getPrototypeOf(splitInternalError) === InternalError.prototype
+        && splitInternalError.name === "InternalError"
+        && splitInternalError.message === "out of memory"
+        && Object.prototype.toString.call(splitInternalError) === "[object Error]"
+        && splitInternalError.toString() === "InternalError: out of memory";
+}
+splitInternalBinding;
+"#,
+        &[("splitInternalBinding", true)],
+    );
+}

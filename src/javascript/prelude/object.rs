@@ -8232,7 +8232,7 @@ fn append_string_char_code_at(
             vec![branch(eq(var(split_needle_len), int(0)),
                 vec![assign(split_count, choose(lt(num(var(split_length)), var(split_limit)), var(split_length), call(decode, vec![var(split_limit)])), l)],
                 std::mem::take(&mut split_count_search), l)], l)], l));
-    split_count_steps.extend([
+    split_count_steps.push(
         // Oracle-derived lastIndex value from the count pass: a limit
         // truncation leaves `active == 1` and the last accepted match end;
         // otherwise the scan stopped at `q >= s`, which is the receiver
@@ -8245,23 +8245,21 @@ fn append_string_char_code_at(
             var(split_start),
             choose(eq(var(split_start), var(split_length)), var(split_length), int(0)),
         ), l),
-        // The UTF-16 bridge bounds the receiver; this also bounds all result
-        // elements. A capacity refusal remains an internal fatal assertion.
-        assert_stmt(not(lt(int(65_536), var(split_count))), l),
-        assign(split_cells, add(int(layout::ARRAY_HEADER_CELLS), mul(int(5), var(split_count))), l),
+    );
+    let mut split_success = vec![
         assign(split_alloc, call(heap.node_begin, vec![var(c), var(split_cells), int(layout::KIND_TAGGED_ARRAY)]), l),
         assign(split_base, field(var(split_alloc), "base"), l),
         assign(split_proto, call(e.lower.intrinsics.expect("intrinsics").array_proto, vec![var(c)]), l),
-    ]);
+    ];
     for (offset, payload) in [
         (2i64, var(split_count)),
         (3, num(value::field(split_proto, "ref_slot"))),
         (4, num(value::field(split_proto, "generation"))),
         (layout::ARRAY_PRESENT_OFFSET, add(var(split_count), int(1))),
     ] {
-        split_count_steps.push(e.write(add(var(split_base), int(offset)), payload)?);
+        split_success.push(e.write(add(var(split_base), int(offset)), payload)?);
     }
-    split_count_steps.extend([
+    split_success.extend([
         assign(split_copy, int(0), l),
         S::While {
             condition: lt(var(split_copy), mul(int(5), var(split_count))),
@@ -8426,7 +8424,7 @@ fn append_string_char_code_at(
             l,
         ),
     ]);
-    split_count_steps.extend([
+    split_success.extend([
         S::While { condition: lt(var(split_kept), var(split_count)), body: split_fill, line: l },
         // F1: the count-stage failure flag is not enough. A kernel status
         // 2..4 in the fill stage must terminate through the module's own
@@ -8462,6 +8460,124 @@ fn append_string_char_code_at(
             search_fail.clone(),
             l,
         ),
+    ]);
+    // The result Array is one tagged node: eight header cells plus five cells
+    // per element. The single physical backing has 65,536 cells, so a
+    // capture-heavy split can legitimately count past the old 65,536 fixed
+    // cap while no legal Array node can ever fit it. Refuse the allocation
+    // before `node_begin` when the current heap high-water plus the node's
+    // extent, raw header and a possible directory page cannot fit the
+    // physical ceiling, and deliver the refusal through the adapter's managed
+    // result path instead of an uncatchable host assertion. MicroQuickJS
+    // raises the same catchable InternalError("out of memory") shape when its
+    // own heap cannot hold the split result.
+    let split_capacity_ok = not(lt(
+        int(layout::PHYSICAL_CEILING),
+        add(
+            add(e.decoded(int(layout::HDR_HEAP_END)), var(split_cells)),
+            int(layout::RAW_HEADER_CELLS + layout::DIR_PAGE_CELLS),
+        ),
+    ));
+    let split_capacity_fail = {
+        let mut fail_steps = Vec::new();
+        let intrinsics = e.lower.intrinsics.expect("intrinsics");
+        if super::intrinsics::OptionalError::Internal.is_selected(e.lower) {
+            // The source names InternalError, so the realm installed the
+            // public prototype. Build a real InternalError instance so its
+            // prototype identity matches MicroQuickJS.
+            let constructor =
+                super::intrinsics::OptionalError::Internal.constructor_root(e.lower);
+            let message = super::intrinsics::string(
+                &mut e,
+                "out of memory",
+                frame,
+                3,
+                &mut fail_steps,
+            )?;
+            super::intrinsics::text_error_with_constructor(
+                &mut e,
+                message,
+                Some(constructor),
+                err,
+                frame,
+                5,
+                &mut fail_steps,
+            )?;
+        } else {
+            // No public InternalError binding exists in this realm. Publish
+            // the same Error-branded instance shape on Error.prototype with
+            // own non-enumerable `name` and private message edge, matching
+            // the MicroQuickJS error fields (`name`, `message`, `toString`,
+            // `[object Error]`) without adding a realm constructor.
+            let key = e.boxed()?;
+            let name = e.boxed()?;
+            let message = e.boxed()?;
+            let name_key = super::intrinsics::string(
+                &mut e,
+                "name",
+                frame,
+                3,
+                &mut fail_steps,
+            )?;
+            fail_steps.push(assign(key, var(name_key), l));
+            let name_text = super::intrinsics::string(
+                &mut e,
+                "InternalError",
+                frame,
+                4,
+                &mut fail_steps,
+            )?;
+            fail_steps.push(assign(name, var(name_text), l));
+            fail_steps.push(assign(
+                err,
+                call(
+                    intrinsics.allocate,
+                    vec![
+                        var(c),
+                        int(layout::KIND_OBJECT),
+                        call(intrinsics.root, vec![var(c), int(2)]),
+                        int(1),
+                        int(0),
+                        int(0),
+                        int(layout::OBJECT_LEGACY_ERROR_FLAG
+                            | layout::OBJECT_ERROR_INSTANCE_FLAG),
+                        var(frame),
+                        int(5),
+                        E::Float(0.0),
+                    ],
+                ),
+                l,
+            ));
+            super::intrinsics::trusted_data(
+                &mut e,
+                var(err),
+                0,
+                var(key),
+                var(name),
+                (true, false, true),
+                &mut fail_steps,
+            )?;
+            let message_text = super::intrinsics::string(
+                &mut e,
+                "out of memory",
+                frame,
+                3,
+                &mut fail_steps,
+            )?;
+            fail_steps.push(assign(message, var(message_text), l));
+            super::intrinsics::trusted_error_message(
+                &mut e,
+                err,
+                message,
+                &mut fail_steps,
+            )?;
+        }
+        fail_steps.push(assign(out, value::result_err(var(err), sp), l));
+        fail_steps
+    };
+    split_count_steps.extend([
+        assign(split_cells, add(int(layout::ARRAY_HEADER_CELLS), mul(int(5), var(split_count))), l),
+        branch(split_capacity_ok, split_success, split_capacity_fail, l),
     ]);
     let split_separator_steps = {
         // Brand gate before any separator ToString. The admitted separator
