@@ -6,15 +6,13 @@
 
 use std::path::{Path, PathBuf};
 
-use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, ResourceHandle, Value, Vm, VmStatus,
-};
+use vm::{ResourceHandle, Value, Vm, VmStatus, compile_source_file_with_options};
 
 use super::super::heap::{self, HeapLimits, LuaHeap};
 use super::call_runtime;
 use super::stdlib_runtime::TestUserdataHostAdapter;
 use super::value_carrier::Payload;
-use super::{install, register, Collection};
+use super::{Collection, install, register};
 
 fn fixture_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -33,7 +31,7 @@ fn build_bound_vm(
         pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
     )
     .unwrap_or_else(|error| panic!("{} failed to compile: {error}", path.display()));
-    let mut registry = HostFunctionRegistry::empty();
+    let mut registry = super::empty_registry_for_test();
     register(&mut registry).expect("register lua hosts");
     let mut vm = Vm::new(compiled.program);
     let imports = vm.program().imports.clone();
@@ -110,7 +108,11 @@ fn finalizer_userdata_gc_once_and_second_collect_adapted() {
         ]
     );
     let created = created_userdata(&mut vm);
-    assert_eq!(created.len(), 2, "must allocate 2 genuine LuaUserdataResource objects");
+    assert_eq!(
+        created.len(),
+        2,
+        "must allocate 2 genuine LuaUserdataResource objects"
+    );
     let (live_ud, live_token) = created[0];
     let (dead_ud, dead_token) = created[1];
     assert_ne!(live_token, dead_token);
@@ -123,7 +125,10 @@ fn finalizer_userdata_gc_once_and_second_collect_adapted() {
         .expect("inspect heap")
     };
     assert!(live_alive, "live userdata must remain alive at Halt");
-    assert!(!dead_alive, "dead userdata must be collected after second collect");
+    assert!(
+        !dead_alive,
+        "dead userdata must be collected after second collect"
+    );
     Collection::close_vm(&mut vm).expect("explicit close");
 }
 
@@ -147,7 +152,10 @@ fn finalizer_userdata_resurrection_and_drop_adapted() {
         let mut host = vm.host_context();
         heap::with_heap(&mut host, |h| Ok(h.userdata_alive(ud))).expect("inspect heap")
     };
-    assert!(!still_alive, "resurrected userdata must be collected after final drop");
+    assert!(
+        !still_alive,
+        "resurrected userdata must be collected after final drop"
+    );
     Collection::close_vm(&mut vm).expect("explicit close");
 }
 
@@ -232,8 +240,7 @@ fn finalizer_plain_table_gc_luajit_behavior_adapted() {
 
 #[test]
 fn close_phase_normal_exit_runs_live_userdata_gc_adapted() {
-    let (mut vm, values) =
-        run_adapted_fixture("close_phase/normal_exit_runs_live_userdata_gc.lua");
+    let (mut vm, values) = run_adapted_fixture("close_phase/normal_exit_runs_live_userdata_gc.lua");
     assert_eq!(values, vec![Value::Bool(false), Value::Bool(true)]);
     // Halt MUST NOT have run close finalizers yet!
     assert!(
@@ -291,8 +298,7 @@ fn close_phase_error_in_close_finalizer_adapted() {
 
 #[test]
 fn close_phase_multiple_live_finalizers_on_close_adapted() {
-    let (mut vm, values) =
-        run_adapted_fixture("close_phase/multiple_live_finalizers_on_close.lua");
+    let (mut vm, values) = run_adapted_fixture("close_phase/multiple_live_finalizers_on_close.lua");
     assert_eq!(values, vec![Value::Float(1.0), Value::Float(2.0)]);
     assert!(close_markers(&mut vm).is_empty());
 
@@ -346,9 +352,16 @@ fn internal_measurements_scan_work_and_second_vm_isolation() {
         let host = vm1.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap installed");
         let stats = h.stats();
-        (h.scan_meter().node_slot_visits, stats.live_nodes, stats.collections)
+        (
+            h.scan_meter().node_slot_visits,
+            stats.live_nodes,
+            stats.collections,
+        )
     };
-    assert!(scan1 > 0, "real GC collection must record non-zero node_slot_visits");
+    assert!(
+        scan1 > 0,
+        "real GC collection must record non-zero node_slot_visits"
+    );
     assert!(live1 > 0, "live globals/anchor must remain");
     assert!(collections1 >= 2, "must record real collections");
     Collection::close_vm(&mut vm1).expect("close vm1");
@@ -551,8 +564,13 @@ return _G
             other => panic!("expected weak table, got {other:?}"),
         };
         for idx in [1.0_f64, 50.0_f64, 90.0_f64] {
-            match h.read_guest(weak_tbl, &heap::GuestKey::Number(idx)).unwrap() {
-                heap::StoredField::Table(t) => assert!(h.alive(t), "weak[{idx}] must be live before tested cycle"),
+            match h
+                .read_guest(weak_tbl, &heap::GuestKey::Number(idx))
+                .unwrap()
+            {
+                heap::StoredField::Table(t) => {
+                    assert!(h.alive(t), "weak[{idx}] must be live before tested cycle")
+                }
                 other => panic!("expected live weak[{idx}] before tested cycle, got {other:?}"),
             }
         }
@@ -619,12 +637,18 @@ return _G
         );
         steps += 1;
     }
-    assert!(completed, "bounded steps must eventually complete the cycle");
+    assert!(
+        completed,
+        "bounded steps must eventually complete the cycle"
+    );
     assert!(
         saw_close_publish_pause,
         "must pause in bounded ClosePublish when close_bound > lim"
     );
-    assert!(mutator_wrote_mid_close, "must exercise mutator write while ClosePublish paused");
+    assert!(
+        mutator_wrote_mid_close,
+        "must exercise mutator write while ClosePublish paused"
+    );
     assert!(max_delta > 0, "must perform real metered scan work");
     Collection::close_vm(&mut vm).expect("close_vm");
 }
@@ -660,7 +684,10 @@ return sum
         }
         vm.set_fuel(20);
     }
-    assert!(suspended, "must suspend with userdata created and active frames");
+    assert!(
+        suspended,
+        "must suspend with userdata created and active frames"
+    );
     assert!(!vm.execution_frames().is_empty(), "must have active frames");
     let (_, ud_token) = created_userdata(&mut vm)[0];
     let ud_handle = ResourceHandle::from_raw(ud_token as u64).expect("valid handle");
@@ -723,8 +750,14 @@ return true
 
     let markers = close_markers_handle(&mut vm);
     let first = Collection::close_vm(&mut vm);
-    assert!(first.is_err(), "close_vm must fail when edge capacity blocks retain_hold");
-    assert!(markers.lock().expect("lock").is_empty(), "callback must not have run");
+    assert!(
+        first.is_err(),
+        "close_vm must fail when edge capacity blocks retain_hold"
+    );
+    assert!(
+        markers.lock().expect("lock").is_empty(),
+        "callback must not have run"
+    );
 
     // Restore edge capacity and retry close_vm: the userdata must NOT have been settled!
     {
@@ -806,7 +839,10 @@ return true
 "#,
     );
     let mut vm2 = build_bound_vm(&path_many, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm2, None).expect("run_vm2"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm2, None).expect("run_vm2"),
+        VmStatus::Halted
+    );
     let records2 = call_runtime::finalizer_error_records(&mut vm2);
     assert!(
         records2.len() <= 32,
@@ -827,10 +863,16 @@ return u ~= nil
     );
     let path_base = write_scratch_lua("e_ud_base.lua", "return true");
     let mut base_vm = build_bound_vm(&path_base, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut base_vm, None).expect("base"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut base_vm, None).expect("base"),
+        VmStatus::Halted
+    );
     let base_nodes = {
         let host = base_vm.host_context();
-        host.scope_state::<LuaHeap>().expect("heap").stats().live_nodes
+        host.scope_state::<LuaHeap>()
+            .expect("heap")
+            .stats()
+            .live_nodes
     };
     // Find the exact tight node cap where __host_new_userdata(true) allocates the userdata
     // (1 slot) and then fails on metatable allocation (2nd slot). Verify transactional rollback
@@ -846,7 +888,10 @@ return u ~= nil
             Err(vm::VmError::HostError(msg)) if msg.contains("capacity") => {
                 let live_after = {
                     let host = vm.host_context();
-                    host.scope_state::<LuaHeap>().expect("heap").stats().live_nodes
+                    host.scope_state::<LuaHeap>()
+                        .expect("heap")
+                        .stats()
+                        .live_nodes
                 };
                 // If live_after + 1 == cap, we hit the exact 1-slot-left boundary where
                 // userdata succeeded and meta failed; rollback must have freed the userdata slot.
@@ -860,11 +905,12 @@ return u ~= nil
                     let mut host = vm.host_context();
                     let (ud, _) = heap::publish_userdata_production(&mut host)
                         .expect("rolled-back slot must be immediately reusable");
-                    assert!(host
-                        .scope_state::<LuaHeap>()
-                        .expect("heap")
-                        .bound_userdata_token(ud)
-                        .is_ok());
+                    assert!(
+                        host.scope_state::<LuaHeap>()
+                            .expect("heap")
+                            .bound_userdata_token(ud)
+                            .is_ok()
+                    );
                     break;
                 }
             }
@@ -876,7 +922,10 @@ return u ~= nil
             Ok(other) => panic!("unexpected status at cap={cap}: {other:?}"),
         }
     }
-    assert!(hit_boundary, "must reach exact 1-slot-left boundary for __host_new_userdata(true)");
+    assert!(
+        hit_boundary,
+        "must reach exact 1-slot-left boundary for __host_new_userdata(true)"
+    );
 }
 
 fn collect_next_keys(h: &LuaHeap, tbl: heap::TableRef) -> Vec<String> {
@@ -947,7 +996,10 @@ return _G
 "#,
     );
     let mut vm = build_bound_vm(&path, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm, None).expect("run_vm"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm, None).expect("run_vm"),
+        VmStatus::Halted
+    );
 
     let g = {
         let top = vm.stack()[0].clone();
@@ -975,28 +1027,47 @@ return _G
         let strong_mt = get_tbl("strong_mt");
         let strong_ctrl = get_tbl("strong_ctrl");
         let ctrl_token = h.bound_token(strong_ctrl).expect("ctrl token");
-        (w_replace, w_shared, mt_shared, strong_mt, strong_ctrl, ctrl_token)
+        (
+            w_replace,
+            w_shared,
+            mt_shared,
+            strong_mt,
+            strong_ctrl,
+            ctrl_token,
+        )
     };
 
     // Record dead table/userdata tokens before collection starts.
     let (dead_tbl, dead_tbl_tok, dead_ud, dead_ud_tok, dead_tbl2, dead_ud2) = {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
-        let dt1 = match h.read_guest(w_replace, &heap::GuestKey::Bytes(b"tbl".to_vec())).unwrap() {
+        let dt1 = match h
+            .read_guest(w_replace, &heap::GuestKey::Bytes(b"tbl".to_vec()))
+            .unwrap()
+        {
             heap::StoredField::Table(t) => t,
             other => panic!("expected dead_tbl, got {other:?}"),
         };
         let dt1_tok = h.bound_token(dt1).expect("dead_tbl token");
-        let du1 = match h.read_guest(w_replace, &heap::GuestKey::Bytes(b"ud".to_vec())).unwrap() {
+        let du1 = match h
+            .read_guest(w_replace, &heap::GuestKey::Bytes(b"ud".to_vec()))
+            .unwrap()
+        {
             heap::StoredField::Userdata(u) => u,
             other => panic!("expected dead_ud, got {other:?}"),
         };
         let du1_tok = h.bound_userdata_token(du1).expect("dead_ud token");
-        let dt2 = match h.read_guest(w_shared, &heap::GuestKey::Bytes(b"tbl".to_vec())).unwrap() {
+        let dt2 = match h
+            .read_guest(w_shared, &heap::GuestKey::Bytes(b"tbl".to_vec()))
+            .unwrap()
+        {
             heap::StoredField::Table(t) => t,
             other => panic!("expected dead_tbl2, got {other:?}"),
         };
-        let du2 = match h.read_guest(w_shared, &heap::GuestKey::Bytes(b"ud".to_vec())).unwrap() {
+        let du2 = match h
+            .read_guest(w_shared, &heap::GuestKey::Bytes(b"ud".to_vec()))
+            .unwrap()
+        {
             heap::StoredField::Userdata(u) => u,
             other => panic!("expected dead_ud2, got {other:?}"),
         };
@@ -1077,10 +1148,11 @@ return _G
                 h.set_metatable_production(strong_ctrl, Some(dead_tbl)),
                 Err(heap::HeapError::SweepPending)
             );
-            assert!(h
-                .read_guest(strong_ctrl, &heap::GuestKey::Bytes(b"bad".to_vec()))
-                .unwrap()
-                .is_absent());
+            assert!(
+                h.read_guest(strong_ctrl, &heap::GuestKey::Bytes(b"bad".to_vec()))
+                    .unwrap()
+                    .is_absent()
+            );
             Ok(())
         })
         .expect("valid Lua setmetatable and rawset(__mode) must succeed while ClosePublish paused");
@@ -1114,7 +1186,8 @@ return _G
         assert_eq!(collect_next_keys(h, w_replace), vec!["ctrl".to_string()]);
         assert_eq!(collect_next_keys(h, w_shared), vec!["ctrl".to_string()]);
         assert_eq!(
-            h.read_guest(w_replace, &heap::GuestKey::Bytes(b"ctrl".to_vec())).unwrap(),
+            h.read_guest(w_replace, &heap::GuestKey::Bytes(b"ctrl".to_vec()))
+                .unwrap(),
             heap::StoredField::Table(strong_ctrl)
         );
     }
@@ -1128,7 +1201,10 @@ return _G
             break;
         }
     }
-    assert!(completed, "cycle must complete after ClosePublish mode mutations");
+    assert!(
+        completed,
+        "cycle must complete after ClosePublish mode mutations"
+    );
 
     // 5. After completion: dead targets collected & tokens retired; strong_ctrl intact.
     {
@@ -1200,8 +1276,14 @@ return _G
     {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
-        assert!(h.alive(next_strong1), "w_replace must act strong on next cycle");
-        assert!(h.alive(next_strong2), "w_shared must act strong on next cycle");
+        assert!(
+            h.alive(next_strong1),
+            "w_replace must act strong on next cycle"
+        );
+        assert!(
+            h.alive(next_strong2),
+            "w_shared must act strong on next cycle"
+        );
     }
     Collection::close_vm(&mut vm).expect("close_vm");
 }
@@ -1225,7 +1307,10 @@ return _G
 "#,
     );
     let mut vm = build_bound_vm(&path, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm, None).expect("run_vm"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm, None).expect("run_vm"),
+        VmStatus::Halted
+    );
 
     let g = {
         let top = vm.stack()[0].clone();
@@ -1240,11 +1325,17 @@ return _G
     let (g, u, mt_late, mt_tok) = {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
-        let u = match h.read_guest(g, &heap::GuestKey::Bytes(b"u".to_vec())).unwrap() {
+        let u = match h
+            .read_guest(g, &heap::GuestKey::Bytes(b"u".to_vec()))
+            .unwrap()
+        {
             heap::StoredField::Userdata(u) => u,
             other => panic!("expected userdata, got {other:?}"),
         };
-        let mt_late = match h.read_guest(g, &heap::GuestKey::Bytes(b"mt_late".to_vec())).unwrap() {
+        let mt_late = match h
+            .read_guest(g, &heap::GuestKey::Bytes(b"mt_late".to_vec()))
+            .unwrap()
+        {
             heap::StoredField::Table(t) => t,
             other => panic!("expected mt_late, got {other:?}"),
         };
@@ -1310,7 +1401,10 @@ return _G
             break;
         }
     }
-    assert!(linked, "must hit window where u is marked and mt_fresh is unmarked");
+    assert!(
+        linked,
+        "must hit window where u is marked and mt_fresh is unmarked"
+    );
 
     // Complete the GC cycle.
     let mut completed = false;
@@ -1377,7 +1471,10 @@ return _G
 "#,
     );
     let mut vm = build_bound_vm(&path, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm, None).expect("run_vm"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm, None).expect("run_vm"),
+        VmStatus::Halted
+    );
 
     let g = {
         let top = vm.stack()[0].clone();
@@ -1471,14 +1568,22 @@ return _G
     {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
-        assert!(h.alive(t1), "w_replace target must survive after ordinary-mark strengthening");
-        assert!(h.alive(t2), "w_shared target must survive after ordinary-mark strengthening");
+        assert!(
+            h.alive(t1),
+            "w_replace target must survive after ordinary-mark strengthening"
+        );
+        assert!(
+            h.alive(t2),
+            "w_shared target must survive after ordinary-mark strengthening"
+        );
         assert_eq!(
-            h.read_guest(w_replace, &heap::GuestKey::Bytes(b"t".to_vec())).unwrap(),
+            h.read_guest(w_replace, &heap::GuestKey::Bytes(b"t".to_vec()))
+                .unwrap(),
             heap::StoredField::Table(t1)
         );
         assert_eq!(
-            h.read_guest(w_shared, &heap::GuestKey::Bytes(b"t".to_vec())).unwrap(),
+            h.read_guest(w_shared, &heap::GuestKey::Bytes(b"t".to_vec()))
+                .unwrap(),
             heap::StoredField::Table(t2)
         );
     }
@@ -1528,7 +1633,10 @@ return _G
 "#,
         );
         let mut vm = build_bound_vm(&path, Collection::Enabled, None, false);
-        assert_eq!(Collection::run_vm(&mut vm, None).expect("run_vm"), VmStatus::Halted);
+        assert_eq!(
+            Collection::run_vm(&mut vm, None).expect("run_vm"),
+            VmStatus::Halted
+        );
 
         let g = {
             let top = vm.stack()[0].clone();
@@ -1543,7 +1651,10 @@ return _G
         let weak_tbl = {
             let host = vm.host_context();
             let h = host.scope_state::<LuaHeap>().expect("heap");
-            match h.read_guest(g, &heap::GuestKey::Bytes(b"weak".to_vec())).unwrap() {
+            match h
+                .read_guest(g, &heap::GuestKey::Bytes(b"weak".to_vec()))
+                .unwrap()
+            {
                 heap::StoredField::Table(t) => t,
                 other => panic!("expected weak table, got {other:?}"),
             }
@@ -1589,7 +1700,11 @@ return _G
             let (after_charged, after_scan, now_in_cp) = {
                 let host = vm.host_context();
                 let h = host.scope_state::<LuaHeap>().expect("heap");
-                (h.scheduler_charged_work(), h.scan_meter(), h.has_close_publish())
+                (
+                    h.scheduler_charged_work(),
+                    h.scan_meter(),
+                    h.has_close_publish(),
+                )
             };
             let charged_delta = after_charged.saturating_sub(before_charged);
             assert!(
@@ -1617,7 +1732,10 @@ return _G
             calls += 1;
         }
         assert!(completed, "{case_name}: must eventually complete");
-        assert!(total_charged > 0 && max_charged > 0, "{case_name}: must charge real work");
+        assert!(
+            total_charged > 0 && max_charged > 0,
+            "{case_name}: must charge real work"
+        );
         if data == 0 {
             assert!(
                 saw_close_publish,
@@ -1665,7 +1783,10 @@ return finished, w.keep ~= nil, w.dead == nil
 "#,
     );
     let mut vm = build_bound_vm(&guest_path, Collection::Enabled, None, false);
-    assert_eq!(Collection::run_vm(&mut vm, None).expect("run_vm"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm, None).expect("run_vm"),
+        VmStatus::Halted
+    );
     assert_eq!(vm.stack().len(), 1);
     Collection::close_vm(&mut vm).expect("close_vm");
 }
@@ -1709,7 +1830,10 @@ return _G
 "#,
     );
     let mut vm = build_bound_vm(&path, Collection::Enabled, None, false);
-    assert_eq!(Collection::run_vm(&mut vm, None).expect("run_vm"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm, None).expect("run_vm"),
+        VmStatus::Halted
+    );
 
     let g = {
         let top = vm.stack()[0].clone();
@@ -1763,9 +1887,15 @@ return _G
     let (close_bound, lim) = {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
-        (h.scheduler_close_bound(), h.scheduler_state().lim().min(2000))
+        (
+            h.scheduler_close_bound(),
+            h.scheduler_state().lim().min(2000),
+        )
     };
-    assert!(close_bound > lim * 3, "require close_bound ({close_bound}) > 3 * lim ({lim})");
+    assert!(
+        close_bound > lim * 3,
+        "require close_bound ({close_bound}) > 3 * lim ({lim})"
+    );
 
     // Drive real allocation + safepoint pulses until ClosePublish pauses,
     // mutate both mode paths, then keep pulsing until the cycle completes.
@@ -1833,9 +1963,18 @@ return _G
         heap::record_safepoint_commit(&mut host);
     }
 
-    assert!(saw_cp && mutated_in_cp, "safepoint must pause in ClosePublish and apply mutation");
-    assert!(completed_after_cp, "safepoint pulses must eventually complete the cycle");
-    assert!(max_safepoint_charged > 0, "safepoint must perform real charged work");
+    assert!(
+        saw_cp && mutated_in_cp,
+        "safepoint must pause in ClosePublish and apply mutation"
+    );
+    assert!(
+        completed_after_cp,
+        "safepoint pulses must eventually complete the cycle"
+    );
+    assert!(
+        max_safepoint_charged > 0,
+        "safepoint must perform real charged work"
+    );
     {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
@@ -1900,7 +2039,10 @@ return true
         let before_ledger = call_runtime::transport_ledger_counts(&mut vm);
         let before_edges = {
             let host = vm.host_context();
-            host.scope_state::<LuaHeap>().expect("heap").stats().live_edges
+            host.scope_state::<LuaHeap>()
+                .expect("heap")
+                .stats()
+                .live_edges
         };
         let created = created_userdata(&mut vm);
         assert_eq!(created.len(), 2, "{name}: expected 2 created userdata");
@@ -1922,7 +2064,10 @@ return true
         );
         let after_fail_edges = {
             let host = vm.host_context();
-            host.scope_state::<LuaHeap>().expect("heap").stats().live_edges
+            host.scope_state::<LuaHeap>()
+                .expect("heap")
+                .stats()
+                .live_edges
         };
         assert_eq!(
             after_fail_edges, before_edges,
@@ -1980,7 +2125,10 @@ return true
 "#,
     );
     let mut vm = build_bound_vm(&path_id, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm, None).expect("run_vm"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm, None).expect("run_vm"),
+        VmStatus::Halted
+    );
     let recs = call_runtime::finalizer_error_records(&mut vm);
     assert_eq!(recs.len(), 2);
     let closure_ref = match &recs[0].payload {
@@ -1994,28 +2142,44 @@ return true
     {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
-        assert!(h.closure_alive(closure_ref), "retained closure error must survive GC");
-        assert!(h.userdata_alive(ud_ref), "retained userdata error must survive GC");
+        assert!(
+            h.closure_alive(closure_ref),
+            "retained closure error must survive GC"
+        );
+        assert!(
+            h.userdata_alive(ud_ref),
+            "retained userdata error must survive GC"
+        );
     }
-    assert!(vm
-        .execution_scope()
-        .resources()
-        .validate_resource_type_key(
-            ResourceHandle::from_raw(ud_tok as u64).unwrap(),
-            &heap::LuaUserdataResource::key()
-        )
-        .is_ok());
+    assert!(
+        vm.execution_scope()
+            .resources()
+            .validate_resource_type_key(
+                ResourceHandle::from_raw(ud_tok as u64).unwrap(),
+                &heap::LuaUserdataResource::key()
+            )
+            .is_ok()
+    );
 
     // Drain resets log & releases holds so subsequent GC actually collects them.
     let drained = call_runtime::drain_finalizer_error_records(&mut vm);
     assert_eq!(drained.len(), 2);
-    assert_eq!(call_runtime::finalizer_error_log_stats(&mut vm).retained_records, 0);
+    assert_eq!(
+        call_runtime::finalizer_error_log_stats(&mut vm).retained_records,
+        0
+    );
     {
         let mut host = vm.host_context();
         heap::scheduler_collect_production(&mut host).expect("collect after drain");
         let h = host.scope_state::<LuaHeap>().expect("heap");
-        assert!(!h.closure_alive(closure_ref), "drained closure must be collected");
-        assert!(!h.userdata_alive(ud_ref), "drained userdata must be collected");
+        assert!(
+            !h.closure_alive(closure_ref),
+            "drained closure must be collected"
+        );
+        assert!(
+            !h.userdata_alive(ud_ref),
+            "drained userdata must be collected"
+        );
     }
     Collection::close_vm(&mut vm).expect("close_vm");
 
@@ -2051,17 +2215,29 @@ return true
 "#,
     );
     let mut vm2 = build_bound_vm(&path_cap, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm2, None).expect("run_vm2"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm2, None).expect("run_vm2"),
+        VmStatus::Halted
+    );
     let stats = call_runtime::finalizer_error_log_stats(&mut vm2);
-    assert_eq!(stats.dropped_oversized, 1, "oversized entry must increment dropped_oversized");
+    assert_eq!(
+        stats.dropped_oversized, 1,
+        "oversized entry must increment dropped_oversized"
+    );
     assert!(
         stats.retained_bytes <= call_runtime::FINALIZER_ERROR_LOG_MAX_RETAINED_BYTES,
         "retained_bytes ({}) must respect byte cap",
         stats.retained_bytes
     );
-    assert!(stats.evicted_records >= 2, "byte cap must FIFO-evict older medium entries");
+    assert!(
+        stats.evicted_records >= 2,
+        "byte cap must FIFO-evict older medium entries"
+    );
     let close_diag = Collection::close_vm_with_error_diagnostics(&mut vm2).expect("close_diag");
-    assert_eq!(close_diag.dropped_oversized, 1, "shutdown must preserve dropped_oversized");
+    assert_eq!(
+        close_diag.dropped_oversized, 1,
+        "shutdown must preserve dropped_oversized"
+    );
     assert_eq!(
         close_diag.evicted_records, stats.evicted_records,
         "shutdown must preserve evicted_records"
@@ -2081,7 +2257,10 @@ return true
 "#,
     );
     let mut vm3 = build_bound_vm(&path_evict, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm3, None).expect("run_vm3"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm3, None).expect("run_vm3"),
+        VmStatus::Halted
+    );
     let recs3 = call_runtime::finalizer_error_records(&mut vm3);
     assert_eq!(recs3.len(), 1);
     let (evicted_tbl, evicted_tok) = match &recs3[0].payload {
@@ -2127,7 +2306,10 @@ return _G
 "#,
     );
     let mut vm4 = build_bound_vm(&path_evict_gc, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm4, None).expect("run_vm4"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm4, None).expect("run_vm4"),
+        VmStatus::Halted
+    );
     let g4 = {
         let top = vm4.stack()[0].clone();
         match call_runtime::expand_root(&mut vm4, &top)
@@ -2142,12 +2324,14 @@ return _G
         let host = vm4.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
         assert_eq!(
-            h.read_guest(g4, &heap::GuestKey::Bytes(b"alive_before_evict".to_vec())).unwrap(),
+            h.read_guest(g4, &heap::GuestKey::Bytes(b"alive_before_evict".to_vec()))
+                .unwrap(),
             heap::StoredField::Scalar(Value::Bool(true)),
             "error table must survive GC while retained in error log"
         );
         assert_eq!(
-            h.read_guest(g4, &heap::GuestKey::Bytes(b"alive_after_evict".to_vec())).unwrap(),
+            h.read_guest(g4, &heap::GuestKey::Bytes(b"alive_after_evict".to_vec()))
+                .unwrap(),
             heap::StoredField::Scalar(Value::Bool(false)),
             "error table must be collected by real GC after FIFO eviction"
         );
@@ -2165,7 +2349,10 @@ return _G
 "#,
     );
     let mut vm5 = build_bound_vm(&path_unret, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm5, None).expect("run_vm5"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm5, None).expect("run_vm5"),
+        VmStatus::Halted
+    );
     let g5 = {
         let top = vm5.stack()[0].clone();
         match call_runtime::expand_root(&mut vm5, &top)
@@ -2179,7 +2366,10 @@ return _G
     let (err_tbl5, err_tok5) = {
         let host = vm5.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
-        let t = match h.read_guest(g5, &heap::GuestKey::Bytes(b"err_tbl".to_vec())).unwrap() {
+        let t = match h
+            .read_guest(g5, &heap::GuestKey::Bytes(b"err_tbl".to_vec()))
+            .unwrap()
+        {
             heap::StoredField::Table(t) => t,
             other => panic!("expected err_tbl, got {other:?}"),
         };
@@ -2305,7 +2495,10 @@ return _G
     );
     let path = write_scratch_lua(&format!("conv_p1_shared_mode_{}.lua", spec.name), &lua_src);
     let mut vm = build_bound_vm(&path, Collection::Enabled, None, true);
-    assert_eq!(Collection::run_vm(&mut vm, None).expect("run_vm"), VmStatus::Halted);
+    assert_eq!(
+        Collection::run_vm(&mut vm, None).expect("run_vm"),
+        VmStatus::Halted
+    );
 
     let g = {
         let top = vm.stack()[0].clone();
@@ -2323,12 +2516,26 @@ return _G
         mt_shared,
         owner_scanned,
         owner_pending,
-        k1, k1_child, k1_tok, k1_child_tok,
-        v1, v1_child, v1_tok, v1_child_tok,
-        k2, k2_child, k2_tok, k2_child_tok,
-        v2, v2_child, v2_tok, v2_child_tok,
-        ctrl_weak_v, ctrl_dead_v,
-        ctrl_weak_k, ctrl_dead_k,
+        k1,
+        k1_child,
+        k1_tok,
+        k1_child_tok,
+        v1,
+        v1_child,
+        v1_tok,
+        v1_child_tok,
+        k2,
+        k2_child,
+        k2_tok,
+        k2_child_tok,
+        v2,
+        v2_child,
+        v2_tok,
+        v2_child_tok,
+        ctrl_weak_v,
+        ctrl_dead_v,
+        ctrl_weak_k,
+        ctrl_dead_k,
     ) = {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
@@ -2363,12 +2570,26 @@ return _G
             mt_shared,
             owner_scanned,
             owner_pending,
-            k1, k1_child, h.bound_token(k1).unwrap(), h.bound_token(k1_child).unwrap(),
-            v1, v1_child, h.bound_token(v1).unwrap(), h.bound_token(v1_child).unwrap(),
-            k2, k2_child, h.bound_token(k2).unwrap(), h.bound_token(k2_child).unwrap(),
-            v2, v2_child, h.bound_token(v2).unwrap(), h.bound_token(v2_child).unwrap(),
-            ctrl_weak_v, ctrl_dead_v,
-            ctrl_weak_k, ctrl_dead_k,
+            k1,
+            k1_child,
+            h.bound_token(k1).unwrap(),
+            h.bound_token(k1_child).unwrap(),
+            v1,
+            v1_child,
+            h.bound_token(v1).unwrap(),
+            h.bound_token(v1_child).unwrap(),
+            k2,
+            k2_child,
+            h.bound_token(k2).unwrap(),
+            h.bound_token(k2_child).unwrap(),
+            v2,
+            v2_child,
+            h.bound_token(v2).unwrap(),
+            h.bound_token(v2_child).unwrap(),
+            ctrl_weak_v,
+            ctrl_dead_v,
+            ctrl_weak_k,
+            ctrl_dead_k,
         )
     };
 
@@ -2379,26 +2600,41 @@ return _G
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
         for (label, t) in [
-            ("k1", k1), ("k1_child", k1_child), ("v1", v1), ("v1_child", v1_child),
-            ("k2", k2), ("k2_child", k2_child), ("v2", v2), ("v2_child", v2_child),
-            ("ctrl_dead_v", ctrl_dead_v), ("ctrl_dead_k", ctrl_dead_k),
+            ("k1", k1),
+            ("k1_child", k1_child),
+            ("v1", v1),
+            ("v1_child", v1_child),
+            ("k2", k2),
+            ("k2_child", k2_child),
+            ("v2", v2),
+            ("v2_child", v2_child),
+            ("ctrl_dead_v", ctrl_dead_v),
+            ("ctrl_dead_k", ctrl_dead_k),
         ] {
-            assert!(h.alive(t), "{}: {label} must be live before tested cycle", spec.name);
+            assert!(
+                h.alive(t),
+                "{}: {label} must be live before tested cycle",
+                spec.name
+            );
         }
         assert_eq!(
-            h.read_guest(owner_scanned, &heap::GuestKey::Object(k1)).unwrap(),
+            h.read_guest(owner_scanned, &heap::GuestKey::Object(k1))
+                .unwrap(),
             heap::StoredField::Scalar(Value::Float(101.0))
         );
         assert_eq!(
-            h.read_guest(owner_scanned, &heap::GuestKey::Bytes(b"val".to_vec())).unwrap(),
+            h.read_guest(owner_scanned, &heap::GuestKey::Bytes(b"val".to_vec()))
+                .unwrap(),
             heap::StoredField::Table(v1)
         );
         assert_eq!(
-            h.read_guest(owner_pending, &heap::GuestKey::Object(k2)).unwrap(),
+            h.read_guest(owner_pending, &heap::GuestKey::Object(k2))
+                .unwrap(),
             heap::StoredField::Scalar(Value::Float(202.0))
         );
         assert_eq!(
-            h.read_guest(owner_pending, &heap::GuestKey::Bytes(b"val".to_vec())).unwrap(),
+            h.read_guest(owner_pending, &heap::GuestKey::Bytes(b"val".to_vec()))
+                .unwrap(),
             heap::StoredField::Table(v2)
         );
     }
@@ -2509,115 +2745,165 @@ return _G
             break;
         }
     }
-    assert!(completed, "{}: cycle must complete via bounded continuation", spec.name);
+    assert!(
+        completed,
+        "{}: cycle must complete via bounded continuation",
+        spec.name
+    );
 
     {
         let host = vm.host_context();
         let h = host.scope_state::<LuaHeap>().expect("heap");
         // Owner 1 (already scanned before mutation)
         assert_eq!(
-            h.alive(k1), spec.expect_scanned_key_alive,
-            "{}: owner_scanned key root liveness mismatch", spec.name
+            h.alive(k1),
+            spec.expect_scanned_key_alive,
+            "{}: owner_scanned key root liveness mismatch",
+            spec.name
         );
         assert_eq!(
-            h.alive(k1_child), spec.expect_scanned_key_alive,
-            "{}: owner_scanned key descendant liveness mismatch", spec.name
+            h.alive(k1_child),
+            spec.expect_scanned_key_alive,
+            "{}: owner_scanned key descendant liveness mismatch",
+            spec.name
         );
         assert_eq!(
-            h.alive(v1), spec.expect_scanned_val_alive,
-            "{}: owner_scanned value root liveness mismatch", spec.name
+            h.alive(v1),
+            spec.expect_scanned_val_alive,
+            "{}: owner_scanned value root liveness mismatch",
+            spec.name
         );
         assert_eq!(
-            h.alive(v1_child), spec.expect_scanned_val_alive,
-            "{}: owner_scanned value descendant liveness mismatch", spec.name
+            h.alive(v1_child),
+            spec.expect_scanned_val_alive,
+            "{}: owner_scanned value descendant liveness mismatch",
+            spec.name
         );
         if spec.expect_scanned_key_alive {
             assert_eq!(
-                h.read_guest(owner_scanned, &heap::GuestKey::Object(k1)).unwrap(),
+                h.read_guest(owner_scanned, &heap::GuestKey::Object(k1))
+                    .unwrap(),
                 heap::StoredField::Scalar(Value::Float(101.0)),
-                "{}: owner_scanned key entry must remain intact", spec.name
+                "{}: owner_scanned key entry must remain intact",
+                spec.name
             );
             assert_eq!(
-                h.read_guest(k1, &heap::GuestKey::Bytes(b"child".to_vec())).unwrap(),
+                h.read_guest(k1, &heap::GuestKey::Bytes(b"child".to_vec()))
+                    .unwrap(),
                 heap::StoredField::Table(k1_child),
-                "{}: owner_scanned key descendant identity must match", spec.name
+                "{}: owner_scanned key descendant identity must match",
+                spec.name
             );
         }
         if spec.expect_scanned_val_alive {
             assert_eq!(
-                h.read_guest(owner_scanned, &heap::GuestKey::Bytes(b"val".to_vec())).unwrap(),
+                h.read_guest(owner_scanned, &heap::GuestKey::Bytes(b"val".to_vec()))
+                    .unwrap(),
                 heap::StoredField::Table(v1),
-                "{}: owner_scanned value entry must remain intact", spec.name
+                "{}: owner_scanned value entry must remain intact",
+                spec.name
             );
             assert_eq!(
-                h.read_guest(v1, &heap::GuestKey::Bytes(b"child".to_vec())).unwrap(),
+                h.read_guest(v1, &heap::GuestKey::Bytes(b"child".to_vec()))
+                    .unwrap(),
                 heap::StoredField::Table(v1_child),
-                "{}: owner_scanned value descendant identity must match", spec.name
+                "{}: owner_scanned value descendant identity must match",
+                spec.name
             );
         } else {
             assert_eq!(
-                h.read_guest(owner_scanned, &heap::GuestKey::Bytes(b"val".to_vec())).unwrap(),
+                h.read_guest(owner_scanned, &heap::GuestKey::Bytes(b"val".to_vec()))
+                    .unwrap(),
                 heap::StoredField::Absent,
-                "{}: owner_scanned still-weak value entry must be cleared", spec.name
+                "{}: owner_scanned still-weak value entry must be cleared",
+                spec.name
             );
         }
 
         // Owner 2 (pending/unscanned at mutation time)
         assert_eq!(
-            h.alive(k2), spec.expect_pending_key_alive,
-            "{}: owner_pending key root liveness mismatch", spec.name
+            h.alive(k2),
+            spec.expect_pending_key_alive,
+            "{}: owner_pending key root liveness mismatch",
+            spec.name
         );
         assert_eq!(
-            h.alive(k2_child), spec.expect_pending_key_alive,
-            "{}: owner_pending key descendant liveness mismatch", spec.name
+            h.alive(k2_child),
+            spec.expect_pending_key_alive,
+            "{}: owner_pending key descendant liveness mismatch",
+            spec.name
         );
         assert_eq!(
-            h.alive(v2), spec.expect_pending_val_alive,
-            "{}: owner_pending value root liveness mismatch", spec.name
+            h.alive(v2),
+            spec.expect_pending_val_alive,
+            "{}: owner_pending value root liveness mismatch",
+            spec.name
         );
         assert_eq!(
-            h.alive(v2_child), spec.expect_pending_val_alive,
-            "{}: owner_pending value descendant liveness mismatch", spec.name
+            h.alive(v2_child),
+            spec.expect_pending_val_alive,
+            "{}: owner_pending value descendant liveness mismatch",
+            spec.name
         );
         if spec.expect_pending_key_alive {
             assert_eq!(
-                h.read_guest(owner_pending, &heap::GuestKey::Object(k2)).unwrap(),
+                h.read_guest(owner_pending, &heap::GuestKey::Object(k2))
+                    .unwrap(),
                 heap::StoredField::Scalar(Value::Float(202.0)),
-                "{}: owner_pending key entry must remain intact", spec.name
+                "{}: owner_pending key entry must remain intact",
+                spec.name
             );
             assert_eq!(
-                h.read_guest(k2, &heap::GuestKey::Bytes(b"child".to_vec())).unwrap(),
+                h.read_guest(k2, &heap::GuestKey::Bytes(b"child".to_vec()))
+                    .unwrap(),
                 heap::StoredField::Table(k2_child),
-                "{}: owner_pending key descendant identity must match", spec.name
+                "{}: owner_pending key descendant identity must match",
+                spec.name
             );
         }
         if spec.expect_pending_val_alive {
             assert_eq!(
-                h.read_guest(owner_pending, &heap::GuestKey::Bytes(b"val".to_vec())).unwrap(),
+                h.read_guest(owner_pending, &heap::GuestKey::Bytes(b"val".to_vec()))
+                    .unwrap(),
                 heap::StoredField::Table(v2),
-                "{}: owner_pending value entry must remain intact", spec.name
+                "{}: owner_pending value entry must remain intact",
+                spec.name
             );
             assert_eq!(
-                h.read_guest(v2, &heap::GuestKey::Bytes(b"child".to_vec())).unwrap(),
+                h.read_guest(v2, &heap::GuestKey::Bytes(b"child".to_vec()))
+                    .unwrap(),
                 heap::StoredField::Table(v2_child),
-                "{}: owner_pending value descendant identity must match", spec.name
+                "{}: owner_pending value descendant identity must match",
+                spec.name
             );
         } else {
             assert_eq!(
-                h.read_guest(owner_pending, &heap::GuestKey::Bytes(b"val".to_vec())).unwrap(),
+                h.read_guest(owner_pending, &heap::GuestKey::Bytes(b"val".to_vec()))
+                    .unwrap(),
                 heap::StoredField::Absent,
-                "{}: owner_pending weak value entry must be cleared", spec.name
+                "{}: owner_pending weak value entry must be cleared",
+                spec.name
             );
         }
 
         // Independent weak controls must always collect.
-        assert!(!h.alive(ctrl_dead_v), "{}: independent weak-v control must collect", spec.name);
-        assert_eq!(
-            h.read_guest(ctrl_weak_v, &heap::GuestKey::Bytes(b"t".to_vec())).unwrap(),
-            heap::StoredField::Absent,
-            "{}: independent weak-v control entry must be absent", spec.name
+        assert!(
+            !h.alive(ctrl_dead_v),
+            "{}: independent weak-v control must collect",
+            spec.name
         );
-        assert!(!h.alive(ctrl_dead_k), "{}: independent weak-k control must collect", spec.name);
+        assert_eq!(
+            h.read_guest(ctrl_weak_v, &heap::GuestKey::Bytes(b"t".to_vec()))
+                .unwrap(),
+            heap::StoredField::Absent,
+            "{}: independent weak-v control entry must be absent",
+            spec.name
+        );
+        assert!(
+            !h.alive(ctrl_dead_k),
+            "{}: independent weak-k control must collect",
+            spec.name
+        );
         let _ = ctrl_weak_k;
     }
 
@@ -2642,7 +2928,8 @@ return _G
             .is_ok();
         assert_eq!(
             valid, expect_alive,
-            "{}: token validity mismatch for {label}", spec.name
+            "{}: token validity mismatch for {label}",
+            spec.name
         );
     }
     Collection::close_vm(&mut vm).expect("close_vm");
@@ -2783,4 +3070,147 @@ fn conv_p1_ordinary_mark_shared_mode_strengthening_matrix() {
     for case in cases {
         run_ordinary_mark_shared_mode_case(case);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Feature-exit Observation 4 (ADAPTED authorized private typed-host-adapter
+// observation — separate from unchanged LuaJIT-source differential execution):
+// host root pin + userdata + ordinary require module closure + table.sort
+// library callback + pin release + close-phase finalizer on one production VM.
+// ---------------------------------------------------------------------------
+
+fn handle_host_pin_marker(vm: &mut Vm, marker: &str) -> Result<bool, vm::VmError> {
+    match marker {
+        "pin_last" => {
+            let ud = vm
+                .host_context()
+                .scope_state::<TestUserdataHostAdapter>()
+                .and_then(|adapter| adapter.created_userdata.last().map(|(ud, _)| *ud))
+                .expect("created userdata before pin_last");
+            let frame = {
+                let mut host = vm.host_context();
+                heap::with_heap(&mut host, |h| {
+                    let frame = h.enter_roots(1)?;
+                    h.write_userdata_root(frame, 0, ud)?;
+                    Ok(frame)
+                })
+                .map_err(|err| super::fault(err.to_string()))?
+            };
+            vm.host_context()
+                .scope_state_mut::<TestUserdataHostAdapter>()
+                .expect("userdata adapter installed")
+                .pinned_frames
+                .push((frame, ud));
+            Ok(true)
+        }
+        "unpin_last" => {
+            let (frame, ud) = vm
+                .host_context()
+                .scope_state_mut::<TestUserdataHostAdapter>()
+                .expect("userdata adapter installed")
+                .pinned_frames
+                .pop()
+                .expect("pinned frame before unpin_last");
+            let mut host = vm.host_context();
+            heap::with_heap(&mut host, |h| {
+                assert!(
+                    h.userdata_alive(ud),
+                    "pinned userdata must still be alive immediately before unpin_last"
+                );
+                h.clear_root(frame, 0)?;
+                h.leave_roots(frame)
+            })
+            .map_err(|err| super::fault(err.to_string()))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[test]
+fn obs4_host_pin_userdata_module_closure_and_stdlib_callback_adapted() {
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/luajit/feature_exit/host_pin_userdata_combo/main.lua");
+    let mut vm = build_bound_vm(&entry, Collection::Enabled, None, true);
+    vm.host_context()
+        .scope_state_mut::<TestUserdataHostAdapter>()
+        .expect("userdata adapter installed")
+        .on_marker = Some(handle_host_pin_marker);
+
+    let status = Collection::run_vm(&mut vm, None)
+        .unwrap_or_else(|error| panic!("obs4 run_vm failed: {error}"));
+    assert_eq!(status, VmStatus::Halted, "obs4 must halt");
+    let values = Collection::product_values(&mut vm)
+        .unwrap_or_else(|error| panic!("obs4 product_values failed: {error}"));
+    assert_eq!(
+        values,
+        vec![
+            Value::Bool(true), // same_mod (cached require instance)
+            Value::Bool(true), // phase_a_ok (arg GC + module closure + table.sort callback + sorted)
+            Value::Bool(true), // phase_b_ok (dead_b collected, pinned u alive, gc_runs == 0)
+            Value::Bool(true), // phase_c_ok (unpin + collect cleared weak.u, gc_runs == 1)
+            Value::Float(1.0), // gc_runs after second collect (finalizer ran once)
+        ]
+    );
+
+    let created = created_userdata(&mut vm);
+    assert_eq!(
+        created.len(),
+        2,
+        "must allocate pinned userdata and close-phase userdata"
+    );
+    let (pinned_ud, pinned_token) = created[0];
+    let (live_ud, live_token) = created[1];
+    assert_ne!(pinned_token, live_token);
+
+    let (pinned_alive, live_alive) = {
+        let mut host = vm.host_context();
+        heap::with_heap(&mut host, |h| {
+            Ok((h.userdata_alive(pinned_ud), h.userdata_alive(live_ud)))
+        })
+        .expect("inspect heap")
+    };
+    assert!(
+        !pinned_alive,
+        "unpinned userdata must be collected before Halt"
+    );
+    assert!(live_alive, "close-phase userdata must remain alive at Halt");
+
+    let pinned_handle = ResourceHandle::from_raw(pinned_token as u64).expect("pinned handle");
+    let live_handle = ResourceHandle::from_raw(live_token as u64).expect("live handle");
+    assert!(
+        vm.execution_scope()
+            .resources()
+            .validate_resource_type_key(pinned_handle, &heap::LuaUserdataResource::key())
+            .is_err(),
+        "collected userdata Core token must be invalidated"
+    );
+    assert!(
+        vm.execution_scope()
+            .resources()
+            .validate_resource_type_key(live_handle, &heap::LuaUserdataResource::key())
+            .is_ok(),
+        "live userdata Core token must stay valid at Halt before close_vm"
+    );
+    assert_eq!(
+        close_markers(&mut vm),
+        vec!["pin_target_gc".to_string()],
+        "only the released userdata finalizer may have run before close_vm"
+    );
+
+    let markers = close_markers_handle(&mut vm);
+    let errors = Collection::close_vm_with_error_log(&mut vm).expect("explicit close_vm");
+    assert!(errors.is_empty(), "unexpected finalizer errors: {errors:?}");
+    assert_eq!(
+        *markers.lock().expect("lock"),
+        vec!["pin_target_gc".to_string(), "live_pin_close".to_string()],
+        "close_vm must run the remaining live userdata finalizer"
+    );
+    assert!(
+        vm.execution_scope()
+            .resources()
+            .validate_resource_type_key(live_handle, &heap::LuaUserdataResource::key())
+            .is_err(),
+        "close_vm must invalidate the live userdata Core token"
+    );
 }

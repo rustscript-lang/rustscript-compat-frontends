@@ -38,11 +38,13 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     let Expr::SuffixChain { base, steps, .. } = expr else {
         return None;
     };
-    let [Suffix::Index {
-        key,
-        nav: false,
-        span: index,
-    }] = steps.as_slice()
+    let [
+        Suffix::Index {
+            key,
+            nav: false,
+            span: index,
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -56,13 +58,16 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [Field::Item {
-        span: first_span,
-        value: first_expr,
-    }, Field::Item {
-        span: second_span,
-        value: second_expr,
-    }] = fields.as_slice()
+    let [
+        Field::Item {
+            span: first_span,
+            value: first_expr,
+        },
+        Field::Item {
+            span: second_span,
+            value: second_expr,
+        },
+    ] = fields.as_slice()
     else {
         return None;
     };

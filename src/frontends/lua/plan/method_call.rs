@@ -47,9 +47,11 @@ fn self_field(unit: &Unit<'_>, expr: &Expr, self_role: BindingId) -> Option<Stri
     let Expr::SuffixChain { base, steps, .. } = expr else {
         return None;
     };
-    let [Suffix::Field {
-        name, nav: false, ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Field {
+            name, nav: false, ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -100,15 +102,22 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     if local_name.const_binding {
         return None;
     }
-    let Expr::Table { fields, span: table_span, .. } = table else {
+    let Expr::Table {
+        fields,
+        span: table_span,
+        ..
+    } = table
+    else {
         return None;
     };
-    let [Field::Name {
-        name: field_name,
-        value: field_value,
-        span: field_span,
-        ..
-    }] = fields.as_slice()
+    let [
+        Field::Name {
+            name: field_name,
+            value: field_value,
+            span: field_span,
+            ..
+        },
+    ] = fields.as_slice()
     else {
         return None;
     };
@@ -116,7 +125,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     let init = number(field_value)?;
     let owner = binding(unit, local_name.name.span, resolve::BindingKind::Local)?;
 
-    let Stmt::Function { name, body, span: function_span } = function else {
+    let Stmt::Function {
+        name,
+        body,
+        span: function_span,
+    } = function
+    else {
         return None;
     };
     if name.external {
@@ -158,22 +172,33 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
         _ => return None,
     };
 
-    let Stmt::Return { values, span: return_span } = returned else {
+    let Stmt::Return {
+        values,
+        span: return_span,
+    } = returned
+    else {
         return None;
     };
     let [call] = values.exprs.as_slice() else {
         return None;
     };
-    let Expr::SuffixChain { base, steps, span: call_span } = call else {
+    let Expr::SuffixChain {
+        base,
+        steps,
+        span: call_span,
+    } = call
+    else {
         return None;
     };
-    let [Suffix::Method {
-        method: called,
-        args,
-        receiver_nav: false,
-        method_nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Method {
+            method: called,
+            args,
+            receiver_nav: false,
+            method_nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };

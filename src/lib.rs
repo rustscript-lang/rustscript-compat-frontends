@@ -35,24 +35,12 @@ use vm::{
 
 pub struct JavaScriptPlugin;
 
-/// Legacy permissive Lua dialect: Lua extended with `?.`, `??`, `?:`, `pub fn`,
-/// and bare expression statements.
-///
-/// Hidden compatibility entry kept for the retiring dialect in stage one of the
-/// compatibility-lowering retirement. Neither `plugins()` nor
-/// `compile_options()` selects it, but it is not test-only: any downstream crate
-/// can still construct `LuaPlugin` and pass it to
-/// `CompileSourceFileOptions::with_source_plugin`. It is deleted at switchover
-/// together with the legacy dialect.
-#[doc(hidden)]
-pub struct LuaPlugin;
-
 pub static JAVASCRIPT_PLUGIN: JavaScriptPlugin = JavaScriptPlugin;
 
 /// The default plugin set: JavaScript only.
 ///
-/// `LuaPlugin` is deliberately absent, so a `.lua` path compiled through
-/// `compile_options()` is rejected by the loader with
+/// No Lua plugin is included in the default set, so a `.lua` path compiled
+/// through `compile_options()` is rejected by the loader with
 /// `MissingFrontendPlugin(Lua)` before any frontend runs.
 pub fn plugins() -> [&'static dyn SourcePlugin; 1] {
     [&JAVASCRIPT_PLUGIN]
@@ -88,41 +76,12 @@ impl SourcePlugin for JavaScriptPlugin {
     }
 }
 
-/// Serves the legacy dialect to callers that construct `LuaPlugin` themselves.
-impl SourcePlugin for LuaPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
-        lua::lower_to_ir(source)
-    }
-
-    fn parse_module_imports(
-        &self,
-        source: &str,
-        _path: &Path,
-    ) -> Result<Vec<ModuleImport>, SourcePathError> {
-        lua::module_imports(source)
-    }
-}
-
 /// JavaScript-only compile options.
 ///
 /// This entry selects no Lua plugin, so a `.lua` path is rejected by the loader
 /// with `MissingFrontendPlugin(Lua)` before any frontend runs. The default
-/// entry therefore serves JavaScript alone: Lua reaches this crate either
-/// through `strict_lua_compile_options()` or through the hidden `LuaPlugin`
-/// compatibility entry, which downstream code can still construct for the
-/// retiring dialect.
+/// entry therefore serves JavaScript alone; Lua reaches this crate through
+/// `strict_lua_compile_options()` and `StrictLuaPlugin`.
 pub fn compile_options() -> vm::CompileSourceFileOptions {
     plugins()
         .into_iter()
@@ -131,10 +90,9 @@ pub fn compile_options() -> vm::CompileSourceFileOptions {
         })
 }
 
-/// Explicit opt-in to the sealed S1a weak-table profile. It selects JavaScript
-/// and the sealed strict Lua plugin; the default `compile_options()` entry
-/// serves JavaScript only, and the legacy permissive dialect is reachable only
-/// through the hidden `LuaPlugin` compatibility entry.
+/// Production Lua `SourcePlugin` backed by the general strict Lua lowering
+/// pipeline. Selected explicitly through `strict_lua_compile_options()`; the
+/// default `compile_options()` entry serves JavaScript only.
 #[cfg(not(test))]
 pub struct StrictLuaPlugin;
 

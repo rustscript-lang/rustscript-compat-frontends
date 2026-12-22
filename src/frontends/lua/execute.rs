@@ -6,9 +6,11 @@
 use super::analysis::{self, AnalysisError, AnalyzedLuaUnit};
 use super::ast::{self, AssignTarget, BinOp, Block, Chunk, Expr, Span, Stmt, UnOp};
 use super::resolve::{self, Resolution};
-use super::runtime::host_owner::{self, call_runtime, stdlib_runtime, table_runtime, value_carrier};
+use super::runtime::host_owner::{
+    self, call_runtime, stdlib_runtime, table_runtime, value_carrier,
+};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -67,7 +69,9 @@ fn chunk_reaches_standard_globals(source: &str, resolution: &Resolution) -> bool
     resolution.uses.iter().any(|u| {
         u.binding.is_none()
             && matches!(
-                source.as_bytes().get(u.span.start as usize..u.span.end as usize),
+                source
+                    .as_bytes()
+                    .get(u.span.start as usize..u.span.end as usize),
                 Some(b"require" | b"package" | b"_G" | b"_ENV")
             )
     })
@@ -126,10 +130,7 @@ fn prepare_modules<'a>(scan: &'a ModuleScan) -> Vec<PreparedModule<'a>> {
                     rel: &file.rel,
                     source: text,
                     unit: None,
-                    failure: Some(format!(
-                        "line {}: {}",
-                        error.physical_line, error.message
-                    )),
+                    failure: Some(format!("line {}: {}", error.physical_line, error.message)),
                 }),
             },
         }
@@ -202,7 +203,7 @@ struct Lowerer<'a> {
     discard: LocalSlot,
     loops: Vec<LoopFrame>,
     dispatch_labels: Vec<Vec<usize>>,
-    live: HashSet<LocalSlot>,
+    live: BTreeSet<LocalSlot>,
     temp_seq: u32,
     scratch: FrameScratch,
     open_owned: Vec<OwnedTransport>,
@@ -222,16 +223,32 @@ struct Lowerer<'a> {
     code_seq: u32,
     codes: Vec<ScriptCode>,
     resolved_calls: Vec<(&'static str, Vec<TypeSchema>, ResolvedHostCall)>,
-    allocated_names: HashSet<String>,
+    allocated_names: BTreeSet<String>,
     local_total: usize,
     get_helper: Option<u16>,
     set_helper: Option<u16>,
+    #[cfg(test)]
+    last_catalog_pre_local_total: usize,
+    #[cfg(test)]
+    last_catalog_peak_checked_local_total: usize,
+    #[cfg(test)]
+    last_catalog_post_local_total: usize,
+    #[cfg(test)]
+    last_catalog_over_budget: bool,
+    #[cfg(test)]
+    last_catalog_retained_modules: Vec<String>,
+    #[cfg(test)]
+    last_catalog_deferred_failures: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy)]
 struct Place {
     slot: LocalSlot,
 }
+
+const LOOP_NORMAL: i64 = 0;
+const LOOP_BREAK: i64 = 1;
+const LOOP_CONTINUE: i64 = 2;
 
 #[derive(Clone)]
 struct LoopFrame {
@@ -250,7 +267,7 @@ struct ModuleFrameCheckpoint {
     discard: LocalSlot,
     loops: Vec<LoopFrame>,
     dispatch_labels: Vec<Vec<usize>>,
-    live: HashSet<LocalSlot>,
+    live: BTreeSet<LocalSlot>,
     scratch: FrameScratch,
     open_owned: Vec<OwnedTransport>,
     function_id: u32,
@@ -282,16 +299,20 @@ struct ModuleScope<'a> {
 #[derive(Clone, Default)]
 struct FrameScratch {
     values_free: Vec<Place>,
-    values_out: HashSet<LocalSlot>,
-    lexical: HashSet<LocalSlot>,
+    values_out: BTreeSet<LocalSlot>,
+    values_created: u16,
+    lexical: BTreeSet<LocalSlot>,
     install_free: Vec<LocalSlot>,
+    install_created: u16,
     completion_free: Vec<LocalSlot>,
-    completion_live: HashSet<LocalSlot>,
+    completion_live: BTreeSet<LocalSlot>,
+    completion_created: u16,
     pack_free: Vec<LocalSlot>,
-    pack_live: HashSet<LocalSlot>,
+    pack_live: BTreeSet<LocalSlot>,
+    pack_created: u16,
     env_free: Vec<LocalSlot>,
-    env_live: HashSet<LocalSlot>,
-    loaded_free: Vec<LocalSlot>,
+    env_live: BTreeSet<LocalSlot>,
+    env_created: u16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -299,6 +320,49 @@ enum OwnedTransport {
     Pack(LocalSlot),
     Env(LocalSlot),
     Completion(LocalSlot),
+}
+
+/// Typed frame-local slot roles shared across mutually independent Core
+/// script-function frames. Each role maps to one complete nominal schema so
+/// `LocalIrBuilder::alloc_local_named` reuses the physical slot number across
+/// distinct frames without aliasing distinct schemas or runtime activations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameRoleSlot {
+    CodeEnv,
+    CodePack,
+    CodeTransfer,
+    CodeExited,
+    CodeDiscard,
+    CodeOutcome,
+    CodeFrameEnv,
+    FrameValue(u16),
+    FrameInstall(u16),
+    FramePack(u16),
+    FrameEnv(u16),
+    FrameCompletion(u16),
+    FrameLoaded(u16),
+    HelperLoaded,
+}
+
+impl FrameRoleSlot {
+    fn slot_name(self) -> String {
+        match self {
+            Self::CodeEnv => "$lua_code_env".to_string(),
+            Self::CodePack => "$lua_code_pack".to_string(),
+            Self::CodeTransfer => "$lua_transfer".to_string(),
+            Self::CodeExited => "$lua_exited".to_string(),
+            Self::CodeDiscard => "$lua_discard".to_string(),
+            Self::CodeOutcome => "$lua_outcome".to_string(),
+            Self::CodeFrameEnv => "$lua_code_frame_env".to_string(),
+            Self::FrameValue(index) => format!("$lua_frame_value_{index}"),
+            Self::FrameInstall(index) => format!("$lua_frame_install_{index}"),
+            Self::FramePack(index) => format!("$lua_frame_pack_{index}"),
+            Self::FrameEnv(index) => format!("$lua_frame_env_{index}"),
+            Self::FrameCompletion(index) => format!("$lua_frame_completion_{index}"),
+            Self::FrameLoaded(index) => format!("$lua_frame_loaded_{index}"),
+            Self::HelperLoaded => "$lua_helper_loaded".to_string(),
+        }
+    }
 }
 
 /// How a failed guest comparison callback exits. Full frames must propagate
@@ -361,7 +425,7 @@ impl<'a> Lowerer<'a> {
             discard,
             loops: Vec::new(),
             dispatch_labels: Vec::new(),
-            live: HashSet::new(),
+            live: BTreeSet::new(),
             temp_seq: 0,
             scratch: FrameScratch::default(),
             open_owned: Vec::new(),
@@ -381,11 +445,28 @@ impl<'a> Lowerer<'a> {
             code_seq: 0,
             codes: Vec::new(),
             resolved_calls: Vec::new(),
-            allocated_names: HashSet::new(),
+            allocated_names: BTreeSet::from([
+                "$lua_transfer".to_string(),
+                "$lua_exited".to_string(),
+                "$lua_discard".to_string(),
+                "$lua_outcome".to_string(),
+            ]),
             // `new` allocates the four root transport slots directly.
             local_total: 4,
             get_helper: None,
             set_helper: None,
+            #[cfg(test)]
+            last_catalog_pre_local_total: 0,
+            #[cfg(test)]
+            last_catalog_peak_checked_local_total: 0,
+            #[cfg(test)]
+            last_catalog_post_local_total: 0,
+            #[cfg(test)]
+            last_catalog_over_budget: false,
+            #[cfg(test)]
+            last_catalog_retained_modules: Vec::new(),
+            #[cfg(test)]
+            last_catalog_deferred_failures: Vec::new(),
         };
         lower.preamble.push(let_int(transfer, 0));
         lower.preamble.push(let_int(exited, 0));
@@ -416,8 +497,8 @@ impl<'a> Lowerer<'a> {
         self.install_builtins()?;
         let body = self.emit_sequence(&chunk.body)?;
         let globals = self.globals_place()?;
-        let needs_require = self.emitted_host.contains(&"require")
-            || self.emitted_host.contains(&"package");
+        let needs_require =
+            self.emitted_host.contains(&"require") || self.emitted_host.contains(&"package");
         let tables = if needs_require {
             Some(self.build_require_tables(modules, exclusions)?)
         } else {
@@ -542,7 +623,7 @@ impl<'a> Lowerer<'a> {
                 seq.extend(body);
                 if stmt_idx + 1 < count && stmt_can_exit_without_break(stmt) {
                     let check = if let Some(frame) = self.loops.last() {
-                        self.leave_loop(frame.break_flag, line)
+                        self.leave_block_in_loop(frame.break_flag, line)
                     } else {
                         CoreStmt::IfElse {
                             condition: not(self.running()),
@@ -573,11 +654,16 @@ impl<'a> Lowerer<'a> {
             });
         }
         self.dispatch_labels.pop();
-        Ok(vec![CoreStmt::While {
-            condition: and(not(eq(var(state), int(-1))), eq(var(self.exited), int(0))),
-            body: loop_body,
-            line: 1,
-        }])
+        let mut out = vec![
+            assign(state, int(0), 1),
+            CoreStmt::While {
+                condition: and(not(eq(var(state), int(-1))), eq(var(self.exited), int(0))),
+                body: loop_body,
+                line: 1,
+            },
+        ];
+        out.extend(self.close_ended(block.span.end, self.line(block.span))?);
+        Ok(out)
     }
 
     fn regions_of(&self, stmts: &[&Stmt]) -> Result<Vec<Region>, ParseError> {
@@ -611,8 +697,16 @@ impl<'a> Lowerer<'a> {
                 else_expr: Box::new(landed),
             };
         }
+        let exited = if let Some(frame) = self.loops.last() {
+            or(
+                not(eq(var(self.exited), int(0))),
+                not(eq(var(frame.break_flag), int(LOOP_NORMAL))),
+            )
+        } else {
+            not(eq(var(self.exited), int(0)))
+        };
         vec![CoreStmt::IfElse {
-            condition: not(eq(var(self.exited), int(0))),
+            condition: exited,
             then_branch: vec![assign(state, int(-1), 1)],
             else_branch: vec![CoreStmt::IfElse {
                 condition: not(eq(var(self.transfer), int(0))),
@@ -636,7 +730,7 @@ impl<'a> Lowerer<'a> {
             seq.extend(body);
             if idx + 1 < count && stmt_can_exit_without_break(stmt) {
                 let check = if let Some(frame) = self.loops.last() {
-                    self.leave_loop(frame.break_flag, line)
+                    self.leave_block_in_loop(frame.break_flag, line)
                 } else {
                     CoreStmt::IfElse {
                         condition: not(self.running()),
@@ -676,7 +770,9 @@ impl<'a> Lowerer<'a> {
                 out.extend(self.close_within(span.end, self.line(*span))?);
                 Ok(out)
             }
-            Stmt::If { arms, else_body, .. } => self.emit_if(arms, else_body.as_ref(), line),
+            Stmt::If {
+                arms, else_body, ..
+            } => self.emit_if(arms, else_body.as_ref(), line),
             Stmt::NumericFor {
                 name,
                 start,
@@ -707,7 +803,11 @@ impl<'a> Lowerer<'a> {
                 Ok(out)
             }
             Stmt::Local { names, values, .. } => self.emit_local(names, values, line),
-            Stmt::Assign { targets, values, span } => self.emit_assign(targets, values, *span),
+            Stmt::Assign {
+                targets,
+                values,
+                span,
+            } => self.emit_assign(targets, values, *span),
             Stmt::CompoundAssign {
                 target,
                 op,
@@ -718,9 +818,9 @@ impl<'a> Lowerer<'a> {
             Stmt::Break { span } => self.emit_break(*span),
             Stmt::Continue { span } => self.emit_continue(*span),
             Stmt::Return { values, span } => self.emit_return(values, *span),
-            Stmt::LocalFunction { name, func, span, .. } => {
-                self.emit_local_function(name, func, *span)
-            }
+            Stmt::LocalFunction {
+                name, func, span, ..
+            } => self.emit_local_function(name, func, *span),
             Stmt::Function { name, body, span } => self.emit_function(name, body, *span),
             Stmt::Call { call, span } => self.emit_call_stmt(call, *span),
         }
@@ -732,23 +832,25 @@ impl<'a> Lowerer<'a> {
         body: &Block,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let flag = self.fresh_int(0)?;
+        let flag = self.fresh_int(LOOP_NORMAL)?;
         let cont = self.fresh_bool(false)?;
         let cond_place = self.fresh_place()?;
         let mut out = self.eval(cond, &cond_place)?;
         out.push(assign(cont, self.truthy(&cond_place, line)?, line));
-        let mut loop_body = vec![assign(flag, int(0), line)];
+        out.extend(self.release(cond_place, line)?);
+        let mut loop_body = vec![assign(flag, int(LOOP_NORMAL), line)];
         let inner = self.with_loop(flag, |this| this.emit_sequence(body))?;
         loop_body.push(once(inner, line));
         loop_body.push(self.leave_loop(flag, line));
-        loop_body.extend(self.eval(cond, &cond_place)?);
-        loop_body.push(assign(cont, self.truthy(&cond_place, line)?, line));
+        let next_cond = self.fresh_place()?;
+        loop_body.extend(self.eval(cond, &next_cond)?);
+        loop_body.push(assign(cont, self.truthy(&next_cond, line)?, line));
+        loop_body.extend(self.release(next_cond, line)?);
         out.push(CoreStmt::While {
             condition: and(var(cont), self.running()),
             body: loop_body,
             line,
         });
-        out.extend(self.release(cond_place, line)?);
         Ok(out)
     }
 
@@ -758,26 +860,28 @@ impl<'a> Lowerer<'a> {
         until: &Expr,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let flag = self.fresh_int(0)?;
-        let until_place = self.fresh_place()?;
-        let mut loop_body = vec![assign(flag, int(0), line)];
+        let flag = self.fresh_int(LOOP_NORMAL)?;
+        let done = self.fresh_bool(false)?;
+        let mut loop_body = vec![assign(flag, int(LOOP_NORMAL), line)];
         let inner = self.with_loop(flag, |this| this.emit_sequence(body))?;
         loop_body.push(once(inner, line));
         loop_body.push(self.leave_loop(flag, line));
+        let until_place = self.fresh_place()?;
         loop_body.extend(self.eval(until, &until_place)?);
+        loop_body.push(assign(done, self.truthy(&until_place, line)?, line));
+        loop_body.extend(self.release(until_place, line)?);
+        loop_body.extend(self.close_ended(until.span().end, line)?);
         loop_body.push(CoreStmt::IfElse {
-            condition: self.truthy(&until_place, line)?,
+            condition: var(done),
             then_branch: vec![CoreStmt::Break { line }],
             else_branch: Vec::new(),
             line,
         });
-        let mut out = vec![CoreStmt::While {
+        Ok(vec![CoreStmt::While {
             condition: self.running(),
             body: loop_body,
             line,
-        }];
-        out.extend(self.release(until_place, line)?);
-        Ok(out)
+        }])
     }
 
     fn emit_numeric_for(
@@ -863,15 +967,12 @@ impl<'a> Lowerer<'a> {
         }
         out.extend(self.close_pack(init_pack, line)?);
         self.park_closed_pack(init_pack);
-        let flag = self.fresh_int(0)?;
+        let flag = self.fresh_int(LOOP_NORMAL)?;
         let cont = self.fresh_bool(true)?;
-        let next_ctrl = self.fresh_place()?;
-        let mut loop_body = vec![assign(flag, int(0), line)];
-        let call_stmts = self.call_place_with_handler(
-            &iter_fn,
-            &[&state, &ctrl],
-            line,
-            |this, call_c| {
+        let stopped = self.fresh_bool(false)?;
+        let mut loop_body = vec![assign(flag, int(LOOP_NORMAL), line)];
+        let call_stmts =
+            self.call_place_with_handler(&iter_fn, &[&state, &ctrl], line, |this, call_c| {
                 let ok = this.host_call(
                     call_runtime::IS_OK,
                     vec![var(call_c)],
@@ -879,6 +980,7 @@ impl<'a> Lowerer<'a> {
                     line,
                 )?;
                 let else_branch = this.propagate(call_c, line)?;
+                let next_ctrl = this.fresh_place()?;
                 let raw_v0 = this.host_call(
                     call_runtime::COMPLETION_AT,
                     vec![var(call_c), int(0)],
@@ -892,6 +994,9 @@ impl<'a> Lowerer<'a> {
                     &[value_schema()],
                     line,
                 )?;
+                then_branch.push(assign(stopped, is_nil, line));
+                then_branch.extend(this.copy(&next_ctrl, &ctrl, line)?);
+                then_branch.extend(this.release(next_ctrl, line)?);
                 let close_stop = this.host_call(
                     call_runtime::COMPLETION_CLOSE,
                     vec![var(call_c)],
@@ -902,7 +1007,7 @@ impl<'a> Lowerer<'a> {
                     assign(cont, CoreExpr::Bool(false), line),
                     assign(this.discard, close_stop, line),
                 ];
-                let mut run_branch = this.copy(&next_ctrl, &ctrl, line)?;
+                let mut run_branch = Vec::new();
                 for (index, name) in names.iter().enumerate() {
                     let binding = this.binding_of_decl(name.span)?;
                     let temp = this.fresh_place()?;
@@ -930,9 +1035,8 @@ impl<'a> Lowerer<'a> {
                 run_branch.push(assign(this.discard, close_run, line));
                 let inner = this.with_loop(flag, |this| this.emit_sequence(body))?;
                 run_branch.push(once(inner, line));
-                run_branch.push(this.leave_loop(flag, line));
                 then_branch.push(CoreStmt::IfElse {
-                    condition: is_nil,
+                    condition: var(stopped),
                     then_branch: stop_branch,
                     else_branch: run_branch,
                     line,
@@ -943,15 +1047,14 @@ impl<'a> Lowerer<'a> {
                     else_branch,
                     line,
                 }])
-            },
-        )?;
+            })?;
         loop_body.extend(call_stmts);
+        loop_body.push(self.leave_loop(flag, line));
         out.push(CoreStmt::While {
             condition: and(var(cont), self.running()),
             body: loop_body,
             line,
         });
-        out.extend(self.release(next_ctrl, line)?);
         out.extend(self.release(iter_fn, line)?);
         out.extend(self.release(state, line)?);
         out.extend(self.release(ctrl, line)?);
@@ -968,40 +1071,28 @@ impl<'a> Lowerer<'a> {
     where
         F: FnOnce(&mut Self, LocalSlot) -> Result<Vec<CoreStmt>, ParseError>,
     {
-        let mut out = Vec::new();
-        let label = self.fresh_place()?;
-        out.extend(self.store_nil(&label, line)?);
-        let resolve_c = self.checkout_completion()?;
-        let resolved_raw = self.host_call(
-            call_runtime::RESOLVE_GUEST,
-            vec![var(callee.slot), var(label.slot)],
-            &[value_schema(), value_schema()],
-            line,
-        )?;
-        out.extend(self.bind_completion(resolve_c, resolved_raw, line)?);
-        let resolved = self.fresh_place()?;
-        out.extend(self.finish_guest(resolve_c, Some(&resolved), line)?);
-        self.park_closed_completion(resolve_c);
-        let mut call_body = Vec::new();
-        let loaded = self.checkout_loaded()?;
-        let loaded_expr = self.host_call(
-            call_runtime::LOAD,
-            vec![var(resolved.slot)],
-            &[value_schema()],
-            line,
-        )?;
-        call_body.push(assign(loaded, loaded_expr, line));
-        let call_env = self.checkout_env()?;
-        let env_expr = self.host_call(
-            call_runtime::ENV_OF,
-            vec![var(resolved.slot)],
-            &[value_schema()],
-            line,
-        )?;
-        call_body.extend(self.bind_env(call_env, env_expr, line)?);
+        let dispatch_index = self.ensure_call_dispatch(line)?;
+        let dispatch_env = self.ensure_dispatch_env()?;
         let pack = self.checkout_pack()?;
         let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
-        call_body.extend(self.bind_pack(pack, new_pack, line)?);
+        let mut out = self.bind_pack(pack, new_pack, line)?;
+        let push_callee = self.host_call(
+            call_runtime::PACK_PUSH,
+            vec![var(pack), var(callee.slot)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        out.push(assign(self.discard, push_callee, line));
+        let label = self.fresh_place()?;
+        out.extend(self.store_nil(&label, line)?);
+        let push_label = self.host_call(
+            call_runtime::PACK_PUSH,
+            vec![var(pack), var(label.slot)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        out.push(assign(self.discard, push_label, line));
+        out.extend(self.release(label, line)?);
         for arg in args {
             let push = self.host_call(
                 call_runtime::PACK_PUSH,
@@ -1009,36 +1100,24 @@ impl<'a> Lowerer<'a> {
                 &[call_runtime::pack_type(), value_schema()],
                 line,
             )?;
-            call_body.push(assign(self.discard, push, line));
+            out.push(assign(self.discard, push, line));
         }
-        let push_recv = self.host_call(
-            call_runtime::PUSH_RECEIVER,
-            vec![var(pack), var(callee.slot)],
-            &[call_runtime::pack_type(), value_schema()],
-            line,
-        )?;
-        call_body.push(assign(self.discard, push_recv, line));
         let call_c = self.checkout_completion()?;
-        call_body.extend(self.bind_completion(
+        out.extend(self.bind_completion(
             call_c,
-            CoreExpr::LocalCall(loaded, Vec::new(), vec![var(call_env), var(pack)], None),
+            CoreExpr::Call(
+                dispatch_index,
+                Vec::new(),
+                vec![var(dispatch_env), var(pack)],
+                None,
+                None,
+            ),
             line,
         )?);
-        self.recycle_loaded(loaded);
-        call_body.extend(self.close_env_stmt(self.discard, call_env, line)?);
-        self.park_closed_env(call_env);
-        call_body.extend(self.close_pack(pack, line)?);
+        out.extend(self.close_pack(pack, line)?);
         self.park_closed_pack(pack);
-        call_body.extend(handle(self, call_c)?);
+        out.extend(handle(self, call_c)?);
         self.park_closed_completion(call_c);
-        out.push(CoreStmt::IfElse {
-            condition: self.running(),
-            then_branch: call_body,
-            else_branch: Vec::new(),
-            line,
-        });
-        out.extend(self.release(resolved, line)?);
-        out.extend(self.release(label, line)?);
         Ok(out)
     }
 
@@ -1243,12 +1322,16 @@ impl<'a> Lowerer<'a> {
     }
 
     fn emit_continue(&mut self, span: Span) -> Result<Vec<CoreStmt>, ParseError> {
-        if self.loops.is_empty() {
-            return Err(self.fail(span, "continue is outside a loop"));
-        }
-        Ok(vec![CoreStmt::Break {
-            line: self.line(span),
-        }])
+        let line = self.line(span);
+        let flag = self
+            .loops
+            .last()
+            .map(|frame| frame.break_flag)
+            .ok_or_else(|| self.fail(span, "continue is outside a loop"))?;
+        Ok(vec![
+            assign(flag, int(LOOP_CONTINUE), line),
+            CoreStmt::Break { line },
+        ])
     }
 
     fn emit_return(
@@ -1467,12 +1550,9 @@ impl<'a> Lowerer<'a> {
         let saved_live = self.live.clone();
         let then_branch = self.apply_guest_unary(1, dest, line)?;
         self.live = saved_live;
-        let else_branch = self.call_place_with_handler(
-            &mm,
-            &[dest, dest],
-            line,
-            |this, c| this.finish_guest(c, Some(dest), line),
-        )?;
+        let else_branch = self.call_place_with_handler(&mm, &[dest, dest], line, |this, c| {
+            this.finish_guest(c, Some(dest), line)
+        })?;
         out.push(CoreStmt::IfElse {
             condition: is_nil,
             then_branch,
@@ -1537,7 +1617,11 @@ impl<'a> Lowerer<'a> {
                 ));
             }
         };
-        let (left, right) = if swapped { (right, left) } else { (left, right) };
+        let (left, right) = if swapped {
+            (right, left)
+        } else {
+            (left, right)
+        };
         let completion = self.checkout_completion()?;
         let raw = self.host_call(
             call_runtime::GUEST_BIN,
@@ -1578,27 +1662,36 @@ impl<'a> Lowerer<'a> {
             meta_branch.push(assign(self.discard, close_meta, line));
             self.scratch.completion_live.remove(&completion);
             self.forget_owned(OwnedTransport::Completion(completion));
+            // `completion` is closed on this branch and mutually exclusive with
+            // `fast_branch`/`else_branch`, so `call_place_with_handler` can reuse
+            // it and return it closed before we unpark it for the join.
+            self.scratch.completion_free.push(completion);
             meta_branch.extend(self.call_place_with_handler(
                 &mm,
                 &[left, right],
                 line,
                 |this, c| this.finish_guest(c, Some(dest), line),
             )?);
+            // `mm` is dead after `call_place_with_handler`; use it as the
+            // intermediate for `not (not dest)` to avoid self-aliasing `dest`.
             let not1 = self.host_call(
                 value_carrier::NOT,
                 vec![var(dest.slot)],
                 &[value_schema()],
                 line,
             )?;
-            meta_branch.extend(self.install(dest, not1, line)?);
+            meta_branch.extend(self.install(&mm, not1, line)?);
             let not2 = self.host_call(
                 value_carrier::NOT,
-                vec![var(dest.slot)],
+                vec![var(mm.slot)],
                 &[value_schema()],
                 line,
             )?;
             meta_branch.extend(self.install(dest, not2, line)?);
             meta_branch.extend(self.release(mm, line)?);
+            self.scratch
+                .completion_free
+                .retain(|slot| *slot != completion);
             self.live = saved_live;
             let first = self.host_call(
                 call_runtime::FIRST,
@@ -1687,12 +1780,12 @@ impl<'a> Lowerer<'a> {
         schemas: &[TypeSchema],
         line: u32,
     ) -> Result<ResolvedHostCall, ParseError> {
-        if let Some((_, _, resolved)) = self
-            .resolved_calls
-            .iter()
-            .find(|(cached_name, cached_schemas, _)| {
-                *cached_name == name && cached_schemas.as_slice() == schemas
-            })
+        if let Some((_, _, resolved)) =
+            self.resolved_calls
+                .iter()
+                .find(|(cached_name, cached_schemas, _)| {
+                    *cached_name == name && cached_schemas.as_slice() == schemas
+                })
         {
             return Ok(resolved.clone());
         }
@@ -1728,10 +1821,28 @@ impl<'a> Lowerer<'a> {
         value
     }
 
+    fn leave_block_in_loop(&self, flag: LocalSlot, line: u32) -> CoreStmt {
+        CoreStmt::IfElse {
+            condition: or(
+                or(
+                    not(eq(var(flag), int(LOOP_NORMAL))),
+                    not(eq(var(self.transfer), int(0))),
+                ),
+                not(eq(var(self.exited), int(0))),
+            ),
+            then_branch: vec![CoreStmt::Break { line }],
+            else_branch: Vec::new(),
+            line,
+        }
+    }
+
     fn leave_loop(&self, flag: LocalSlot, line: u32) -> CoreStmt {
         CoreStmt::IfElse {
             condition: or(
-                or(eq(var(flag), int(1)), not(eq(var(self.transfer), int(0)))),
+                or(
+                    eq(var(flag), int(LOOP_BREAK)),
+                    not(eq(var(self.transfer), int(0))),
+                ),
                 not(eq(var(self.exited), int(0))),
             ),
             then_branch: vec![CoreStmt::Break { line }],
@@ -1849,7 +1960,10 @@ impl<'a> Lowerer<'a> {
         }
         let transfer = self.checkout_install()?;
         if transfer == dest.slot {
-            return Err(ParseError::at_line(line as usize, "install transfer aliases its destination"));
+            return Err(ParseError::at_line(
+                line as usize,
+                "install transfer aliases its destination",
+            ));
         }
         let mut out = self.take_shell(transfer, line)?;
         out.push(assign(transfer, value, line));
@@ -2030,13 +2144,17 @@ impl<'a> Lowerer<'a> {
         let call = self.host_call(table_runtime::NEW, Vec::new(), &[], line)?;
         let mut out = self.install(dest, call, line)?;
         let mut index = 1i64;
-        let last_expands = matches!(fields.last(), Some(ast::Field::Item { value, .. }) if value.is_multi());
+        let last_expands =
+            matches!(fields.last(), Some(ast::Field::Item { value, .. }) if value.is_multi());
         for (field_index, field) in fields.iter().enumerate() {
             match field {
-                ast::Field::Item { value, span } if last_expands && field_index + 1 == fields.len() => {
+                ast::Field::Item { value, span }
+                    if last_expands && field_index + 1 == fields.len() =>
+                {
                     let item_line = self.line(*span);
                     let pack = self.checkout_pack()?;
-                    let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], item_line)?;
+                    let new_pack =
+                        self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], item_line)?;
                     out.extend(self.bind_pack(pack, new_pack, item_line)?);
                     out.extend(self.append_multi(value, pack)?);
                     let spilled = self.host_call(
@@ -2200,17 +2318,13 @@ impl<'a> Lowerer<'a> {
                     out.extend(self.release(key_place, self.line(*span))?);
                 }
                 ast::Suffix::Call { args, span, .. } => {
-                    out.extend(self.emit_dynamic_call(
-                        &current,
-                        args,
-                        &next,
-                        *span,
-                        None,
-                        None,
-                        None,
-                    )?);
+                    out.extend(
+                        self.emit_dynamic_call(&current, args, &next, *span, None, None, None)?,
+                    );
                 }
-                _ => return Err(self.fail(step.span(), "multi-value suffix is not a trailing call")),
+                _ => {
+                    return Err(self.fail(step.span(), "multi-value suffix is not a trailing call"));
+                }
             }
             out.extend(self.release(current, line)?);
             current = next;
@@ -2232,7 +2346,9 @@ impl<'a> Lowerer<'a> {
                     callee_name,
                 )?);
             }
-            Some(ast::Suffix::Method { method, args, span, .. }) => {
+            Some(ast::Suffix::Method {
+                method, args, span, ..
+            }) => {
                 if !self.emitted_host.contains(&"string") {
                     self.emitted_host.push("string");
                 }
@@ -2431,12 +2547,8 @@ impl<'a> Lowerer<'a> {
         Ok(out)
     }
 
-    fn lower_function(
-        &mut self,
-        func: &ast::FuncBody,
-        line: u32,
-    ) -> Result<CoreExpr, ParseError> {
-        let (index, seq, env, pack) = self.reserve_code(line)?;
+    fn lower_function(&mut self, func: &ast::FuncBody, line: u32) -> Result<CoreExpr, ParseError> {
+        let (index, _seq, env, pack) = self.reserve_code(line)?;
         let saved_live = std::mem::take(&mut self.live);
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_exited = self.exited;
@@ -2451,19 +2563,20 @@ impl<'a> Lowerer<'a> {
         let function_id = self.function_id.saturating_add(1);
         self.function_id = function_id;
         self.func_span = func.span;
-        self.param_count = u32::try_from(func.params.len() + usize::from(func.self_param)).unwrap_or(u32::MAX);
+        self.param_count =
+            u32::try_from(func.params.len() + usize::from(func.self_param)).unwrap_or(u32::MAX);
         let cells = self.cells_for(func.span);
         let has_owned_cells = cells
             .iter()
             .any(|binding| self.binding_owned_by(*binding, func.span));
-        let transfer = self.alloc(&format!("$lua_code_{seq}_transfer"))?;
-        let exited = self.alloc(&format!("$lua_code_{seq}_exited"))?;
-        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
+        let transfer = self.alloc_role(FrameRoleSlot::CodeTransfer)?;
+        let exited = self.alloc_role(FrameRoleSlot::CodeExited)?;
+        let discard = self.alloc_role(FrameRoleSlot::CodeDiscard)?;
         self.transfer = transfer;
         self.exited = exited;
         self.discard = discard;
         self.arg_pack = Some(pack);
-        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
+        let outcome = self.alloc_role(FrameRoleSlot::CodeOutcome)?;
         self.outcome = outcome;
         let mut prologue = vec![
             CoreStmt::Let {
@@ -2500,7 +2613,7 @@ impl<'a> Lowerer<'a> {
         prologue.push(assign(discard, pin_env, line));
         prologue.push(assign(discard, pin_pack, line));
         let frame_env = if has_owned_cells {
-            let slot = self.alloc(&format!("$lua_code_{seq}_frame_env"))?;
+            let slot = self.alloc_role(FrameRoleSlot::CodeFrameEnv)?;
             let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], line)?;
             prologue.push(CoreStmt::Let {
                 index: slot,
@@ -2520,7 +2633,12 @@ impl<'a> Lowerer<'a> {
                 } else {
                     let link = self.host_call(
                         call_runtime::ENV_LINK,
-                        vec![var(slot), var(env), int(cell_index as i64), int(cell_index as i64)],
+                        vec![
+                            var(slot),
+                            var(env),
+                            int(cell_index as i64),
+                            int(cell_index as i64),
+                        ],
                         &[
                             call_runtime::env_type(),
                             call_runtime::env_type(),
@@ -2620,7 +2738,7 @@ impl<'a> Lowerer<'a> {
         if let Some(slot) = self.dispatch_env {
             return Ok(slot);
         }
-        let slot = self.alloc("$dispatch_env")?;
+        let slot = self.alloc_role(FrameRoleSlot::CodeEnv)?;
         let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], 1)?;
         self.preamble.push(CoreStmt::Let {
             index: slot,
@@ -2636,17 +2754,17 @@ impl<'a> Lowerer<'a> {
         if let Some(index) = self.call_dispatch {
             return Ok(index);
         }
-        let (index, seq, env, pack) = self.reserve_code(line)?;
-        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
-        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
-        let target = self.alloc("$call_dispatch_target")?;
-        let label = self.alloc("$call_dispatch_label")?;
-        let args = self.alloc("$call_dispatch_args")?;
-        let resolve_c = self.alloc("$call_dispatch_resolve")?;
-        let resolved = self.alloc("$call_dispatch_resolved")?;
-        let loaded = self.alloc("$call_dispatch_loaded")?;
-        let call_env = self.alloc("$call_dispatch_env")?;
-        let call_c = self.alloc("$call_dispatch_call")?;
+        let (index, _seq, env, pack) = self.reserve_code(line)?;
+        let discard = self.alloc_role(FrameRoleSlot::CodeDiscard)?;
+        let outcome = self.alloc_role(FrameRoleSlot::CodeOutcome)?;
+        let target = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
+        let label = self.alloc_role(FrameRoleSlot::FrameValue(1))?;
+        let args = self.alloc_role(FrameRoleSlot::FramePack(0))?;
+        let resolve_c = self.alloc_role(FrameRoleSlot::FrameCompletion(0))?;
+        let resolved = self.alloc_role(FrameRoleSlot::FrameValue(2))?;
+        let loaded = self.alloc_role(FrameRoleSlot::FrameLoaded(0))?;
+        let call_env = self.alloc_role(FrameRoleSlot::CodeEnv)?;
+        let call_c = self.alloc_role(FrameRoleSlot::FrameCompletion(0))?;
         let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
         let pin_env = self.host_call(
             call_runtime::ENV_PIN,
@@ -2698,7 +2816,12 @@ impl<'a> Lowerer<'a> {
             &[value_schema(), value_schema()],
             line,
         )?;
-        stmts.push(self.let_typed(resolve_c, call_runtime::completion_type(), resolved_raw, line));
+        stmts.push(self.let_typed(
+            resolve_c,
+            call_runtime::completion_type(),
+            resolved_raw,
+            line,
+        ));
         let ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(resolve_c)],
@@ -2719,19 +2842,14 @@ impl<'a> Lowerer<'a> {
             &[value_schema()],
             line,
         )?;
-        then_branch.push(self.let_typed(
-            loaded,
-            TypeSchema::Optional(Box::new(TypeSchema::Unknown)),
-            load_expr,
-            line,
-        ));
+        then_branch.push(self.let_typed(loaded, TypeSchema::Unknown, load_expr, line));
         let opened = self.host_call(
             call_runtime::ENV_OF,
             vec![var(resolved)],
             &[value_schema()],
             line,
         )?;
-        then_branch.push(self.let_typed(call_env, call_runtime::env_type(), opened, line));
+        then_branch.push(assign(call_env, opened, line));
         then_branch.push(CoreStmt::Let {
             index: call_c,
             declared_schema: Some(call_runtime::completion_type()),
@@ -2776,9 +2894,6 @@ impl<'a> Lowerer<'a> {
         callee_name: Option<Vec<u8>>,
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let line = self.line(span);
-        let ast::Args::List(list) = args else {
-            return Err(self.fail(span, "uncomposed: call argument shape is not a list"));
-        };
         let dispatch_index = self.ensure_call_dispatch(line)?;
         let dispatch_env = self.ensure_dispatch_env()?;
         let pack = self.checkout_pack()?;
@@ -2815,7 +2930,7 @@ impl<'a> Lowerer<'a> {
             )?;
             out.push(assign(self.discard, push, line));
         }
-        out.extend(self.collect_list(&list.exprs, pack, line)?);
+        out.extend(self.collect_args(args, pack, line)?);
         let call_expr = CoreExpr::Call(
             dispatch_index,
             Vec::new(),
@@ -2824,16 +2939,12 @@ impl<'a> Lowerer<'a> {
             None,
         );
         out.extend(self.bind_completion(completion, call_expr, line)?);
+        out.extend(self.close_pack(pack, line)?);
+        self.park_closed_pack(pack);
         let ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(completion)],
             &[call_runtime::completion_type()],
-            line,
-        )?;
-        let close_pack = self.host_call(
-            call_runtime::PACK_CLOSE,
-            vec![var(pack)],
-            &[call_runtime::pack_type()],
             line,
         )?;
         let close_completion = self.host_call(
@@ -2860,7 +2971,6 @@ impl<'a> Lowerer<'a> {
             )?;
             self.install(dest, first, line)?
         };
-        then_branch.push(assign(self.discard, close_pack, line));
         then_branch.push(assign(self.discard, close_completion, line));
         out.push(CoreStmt::IfElse {
             condition: ok,
@@ -2868,7 +2978,6 @@ impl<'a> Lowerer<'a> {
             else_branch,
             line,
         });
-        self.park_closed_pack(pack);
         self.park_closed_completion(completion);
         Ok(out)
     }
@@ -2912,7 +3021,9 @@ impl<'a> Lowerer<'a> {
                     Ok(Address::Global { key })
                 }
             },
-            AssignTarget::Index { table, key, span, .. } => {
+            AssignTarget::Index {
+                table, key, span, ..
+            } => {
                 let receiver = self.fresh_place()?;
                 let key_place = self.fresh_place()?;
                 out.extend(self.eval(table, &receiver)?);
@@ -2924,10 +3035,7 @@ impl<'a> Lowerer<'a> {
                 })
             }
             AssignTarget::Field {
-                table,
-                name,
-                span,
-                ..
+                table, name, span, ..
             } => {
                 let receiver = self.fresh_place()?;
                 let key_place = self.fresh_place()?;
@@ -2958,9 +3066,11 @@ impl<'a> Lowerer<'a> {
                 Ok(out)
             }
             Address::Cell { env, cell } => self.store_cell(*env, *cell, value, line),
-            Address::Field { receiver, key, span } => {
-                self.set_field(receiver, key, value, self.line(*span).max(line))
-            }
+            Address::Field {
+                receiver,
+                key,
+                span,
+            } => self.set_field(receiver, key, value, self.line(*span).max(line)),
         }
     }
 
@@ -2991,16 +3101,12 @@ impl<'a> Lowerer<'a> {
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let call = self.host_call(
-            call_runtime::GUEST_GET,
+            table_runtime::GET,
             vec![var(receiver.slot), var(key.slot)],
             &[value_schema(), value_schema()],
             line,
         )?;
-        let completion = self.checkout_completion()?;
-        let mut out = self.bind_completion(completion, call, line)?;
-        out.extend(self.finish_guest(completion, Some(dest), line)?);
-        self.park_closed_completion(completion);
-        Ok(out)
+        self.install(dest, call, line)
     }
 
     fn raw_set_field(
@@ -3011,16 +3117,12 @@ impl<'a> Lowerer<'a> {
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let call = self.host_call(
-            call_runtime::GUEST_SET,
+            table_runtime::SET,
             vec![var(receiver.slot), var(key.slot), var(value.slot)],
             &[value_schema(), value_schema(), value_schema()],
             line,
         )?;
-        let completion = self.checkout_completion()?;
-        let mut out = self.bind_completion(completion, call, line)?;
-        out.extend(self.finish_guest(completion, None, line)?);
-        self.park_closed_completion(completion);
-        Ok(out)
+        Ok(vec![assign(self.discard, call, line)])
     }
 
     /// Shared `__index` dispatch prototype: performs one semantic get and, when
@@ -3034,8 +3136,8 @@ impl<'a> Lowerer<'a> {
         outcome: LocalSlot,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let receiver = self.alloc("$idx_receiver")?;
-        let key = self.alloc("$idx_key")?;
+        let receiver = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
+        let key = self.alloc_role(FrameRoleSlot::FrameValue(1))?;
         let mut out = self.pack_get_value(pack, receiver, 0, line)?;
         out.extend(self.pack_get_value(pack, key, 1, line)?);
         let get_call = self.host_call(
@@ -3044,7 +3146,7 @@ impl<'a> Lowerer<'a> {
             &[value_schema(), value_schema()],
             line,
         )?;
-        let get_c = self.alloc("$idx_completion")?;
+        let get_c = self.alloc_role(FrameRoleSlot::FrameCompletion(0))?;
         out.push(self.let_typed(get_c, call_runtime::completion_type(), get_call, line));
         let ok = self.host_call(
             call_runtime::IS_OK,
@@ -3058,8 +3160,8 @@ impl<'a> Lowerer<'a> {
             &[call_runtime::completion_type()],
             line,
         )?;
-        let method = self.alloc("$idx_method")?;
-        let object = self.alloc("$idx_object")?;
+        let method = self.alloc_role(FrameRoleSlot::FrameValue(2))?;
+        let object = self.alloc_role(FrameRoleSlot::FrameValue(3))?;
         let raw_method = self.host_call(
             call_runtime::COMPLETION_AT,
             vec![var(get_c), int(0)],
@@ -3112,9 +3214,9 @@ impl<'a> Lowerer<'a> {
         outcome: LocalSlot,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let receiver = self.alloc("$set_receiver")?;
-        let key = self.alloc("$set_key")?;
-        let value = self.alloc("$set_value")?;
+        let receiver = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
+        let key = self.alloc_role(FrameRoleSlot::FrameValue(1))?;
+        let value = self.alloc_role(FrameRoleSlot::FrameValue(2))?;
         let mut out = self.pack_get_value(pack, receiver, 0, line)?;
         out.extend(self.pack_get_value(pack, key, 1, line)?);
         out.extend(self.pack_get_value(pack, value, 2, line)?);
@@ -3124,8 +3226,9 @@ impl<'a> Lowerer<'a> {
             &[value_schema(), value_schema(), value_schema()],
             line,
         )?;
-        let set_c = self.alloc("$set_completion")?;
+        let set_c = self.alloc_role(FrameRoleSlot::FrameCompletion(0))?;
         out.push(self.let_typed(set_c, call_runtime::completion_type(), set_call, line));
+        out.extend(self.close_value_stmt(discard, receiver, line)?);
         let ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(set_c)],
@@ -3138,8 +3241,8 @@ impl<'a> Lowerer<'a> {
             &[call_runtime::completion_type()],
             line,
         )?;
-        let method = self.alloc("$set_method")?;
-        let object = self.alloc("$set_object")?;
+        let method = self.alloc_role(FrameRoleSlot::FrameValue(3))?;
+        let object = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
         let raw_method = self.host_call(
             call_runtime::COMPLETION_AT,
             vec![var(set_c), int(0)],
@@ -3154,7 +3257,7 @@ impl<'a> Lowerer<'a> {
         )?;
         let mut meta = vec![
             self.let_typed(method, value_schema(), raw_method, line),
-            self.let_typed(object, value_schema(), raw_object, line),
+            assign(object, raw_object, line),
         ];
         let close_meta = self.host_call(
             call_runtime::COMPLETION_CLOSE,
@@ -3178,7 +3281,6 @@ impl<'a> Lowerer<'a> {
             else_branch: direct,
             line,
         });
-        out.extend(self.close_value_stmt(discard, receiver, line)?);
         out.extend(self.close_value_stmt(discard, key, line)?);
         out.extend(self.close_value_stmt(discard, value, line)?);
         Ok(out)
@@ -3195,13 +3297,13 @@ impl<'a> Lowerer<'a> {
         outcome: LocalSlot,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let label = self.alloc("$meta_call_label")?;
-        let resolve_c = self.alloc("$meta_call_resolve")?;
-        let resolved = self.alloc("$meta_call_resolved")?;
-        let loaded = self.alloc("$meta_call_loaded")?;
-        let call_env = self.alloc("$meta_call_env")?;
-        let args = self.alloc("$meta_call_args")?;
-        let call_c = self.alloc("$meta_call_completion")?;
+        let label = self.alloc_role(FrameRoleSlot::FrameValue(4))?;
+        let resolve_c = self.alloc_role(FrameRoleSlot::FrameCompletion(0))?;
+        let resolved = self.alloc_role(FrameRoleSlot::FrameValue(4))?;
+        let loaded = self.alloc_role(FrameRoleSlot::HelperLoaded)?;
+        let call_env = self.alloc_role(FrameRoleSlot::CodeEnv)?;
+        let args = self.alloc_role(FrameRoleSlot::FramePack(0))?;
+        let call_c = self.alloc_role(FrameRoleSlot::FrameCompletion(0))?;
         let mut out = self.store_nil_slot(label, line)?;
         let resolved_raw = self.host_call(
             call_runtime::RESOLVE_GUEST,
@@ -3215,6 +3317,7 @@ impl<'a> Lowerer<'a> {
             resolved_raw,
             line,
         ));
+        out.extend(self.close_value_stmt(discard, label, line)?);
         let ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(resolve_c)],
@@ -3227,7 +3330,7 @@ impl<'a> Lowerer<'a> {
             &[call_runtime::completion_type()],
             line,
         )?;
-        let mut then_branch = vec![self.let_typed(resolved, value_schema(), first_resolved, line)];
+        let mut then_branch = vec![assign(resolved, first_resolved, line)];
         then_branch.extend(self.close_completion_stmt(discard, resolve_c, line)?);
         let loaded_expr = self.host_call(
             call_runtime::LOAD,
@@ -3242,7 +3345,7 @@ impl<'a> Lowerer<'a> {
             &[value_schema()],
             line,
         )?;
-        then_branch.push(self.let_typed(call_env, call_runtime::env_type(), env_expr, line));
+        then_branch.push(assign(call_env, env_expr, line));
         let new_pack = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
         then_branch.push(self.let_typed(args, call_runtime::pack_type(), new_pack, line));
         for arg in args_values {
@@ -3278,7 +3381,6 @@ impl<'a> Lowerer<'a> {
             else_branch,
             line,
         });
-        out.extend(self.close_value_stmt(discard, label, line)?);
         Ok(out)
     }
 
@@ -3286,9 +3388,9 @@ impl<'a> Lowerer<'a> {
         if let Some(index) = self.get_helper {
             return Ok(index);
         }
-        let (index, seq, env, pack) = self.reserve_code(line)?;
-        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
-        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
+        let (index, _seq, env, pack) = self.reserve_code(line)?;
+        let discard = self.alloc_role(FrameRoleSlot::CodeDiscard)?;
+        let outcome = self.alloc_role(FrameRoleSlot::CodeOutcome)?;
         let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
         let mut stmts = vec![
             CoreStmt::Let {
@@ -3297,7 +3399,6 @@ impl<'a> Lowerer<'a> {
                 expr: CoreExpr::Null,
                 line,
             },
-
             CoreStmt::Let {
                 index: outcome,
                 declared_schema: Some(call_runtime::completion_type()),
@@ -3321,9 +3422,9 @@ impl<'a> Lowerer<'a> {
         if let Some(index) = self.set_helper {
             return Ok(index);
         }
-        let (index, seq, env, pack) = self.reserve_code(line)?;
-        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
-        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
+        let (index, _seq, env, pack) = self.reserve_code(line)?;
+        let discard = self.alloc_role(FrameRoleSlot::CodeDiscard)?;
+        let outcome = self.alloc_role(FrameRoleSlot::CodeOutcome)?;
         let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
         let mut stmts = vec![
             CoreStmt::Let {
@@ -3332,7 +3433,6 @@ impl<'a> Lowerer<'a> {
                 expr: CoreExpr::Null,
                 line,
             },
-
             CoreStmt::Let {
                 index: outcome,
                 declared_schema: Some(call_runtime::completion_type()),
@@ -3486,8 +3586,9 @@ impl<'a> Lowerer<'a> {
             }
             return Ok(place);
         }
-        self.temp_seq += 1;
-        let slot = self.alloc(&format!("$value{}", self.temp_seq))?;
+        let idx = self.scratch.values_created;
+        self.scratch.values_created = self.scratch.values_created.saturating_add(1);
+        let slot = self.alloc_role(FrameRoleSlot::FrameValue(idx))?;
         let place = Place { slot };
         let call = self.host_call(value_carrier::NIL, Vec::new(), &[], 1)?;
         self.note_let(CoreStmt::Let {
@@ -3496,12 +3597,7 @@ impl<'a> Lowerer<'a> {
             expr: call,
             line: 1,
         });
-        let close = self.host_call(
-            value_carrier::CLOSE,
-            vec![var(slot)],
-            &[value_schema()],
-            1,
-        )?;
+        let close = self.host_call(value_carrier::CLOSE, vec![var(slot)], &[value_schema()], 1)?;
         self.note_stmt(assign(self.discard, close, 1));
         self.scratch.values_out.insert(slot);
         Ok(place)
@@ -3550,12 +3646,18 @@ impl<'a> Lowerer<'a> {
             .map_err(|error| ParseError::at_line(1, error.message))
     }
 
+    fn alloc_role(&mut self, role: FrameRoleSlot) -> Result<LocalSlot, ParseError> {
+        let name = role.slot_name();
+        self.alloc(&name)
+    }
+
     fn checkout_install(&mut self) -> Result<LocalSlot, ParseError> {
         if let Some(slot) = self.scratch.install_free.pop() {
             return Ok(slot);
         }
-        self.temp_seq += 1;
-        let slot = self.alloc(&format!("$install{}", self.temp_seq))?;
+        let idx = self.scratch.install_created;
+        self.scratch.install_created = self.scratch.install_created.saturating_add(1);
+        let slot = self.alloc_role(FrameRoleSlot::FrameInstall(idx))?;
         let nil = self.host_call(value_carrier::NIL, Vec::new(), &[], 1)?;
         self.note_let(CoreStmt::Let {
             index: slot,
@@ -3571,8 +3673,9 @@ impl<'a> Lowerer<'a> {
         if let Some(slot) = self.scratch.completion_free.pop() {
             return Ok(slot);
         }
-        self.temp_seq += 1;
-        let slot = self.alloc(&format!("$completion{}", self.temp_seq))?;
+        let idx = self.scratch.completion_created;
+        self.scratch.completion_created = self.scratch.completion_created.saturating_add(1);
+        let slot = self.alloc_role(FrameRoleSlot::FrameCompletion(idx))?;
         let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], 1)?;
         self.note_let(CoreStmt::Let {
             index: slot,
@@ -3607,8 +3710,9 @@ impl<'a> Lowerer<'a> {
         if let Some(slot) = self.scratch.pack_free.pop() {
             return Ok(slot);
         }
-        self.temp_seq += 1;
-        let slot = self.alloc(&format!("$pack{}", self.temp_seq))?;
+        let idx = self.scratch.pack_created;
+        self.scratch.pack_created = self.scratch.pack_created.saturating_add(1);
+        let slot = self.alloc_role(FrameRoleSlot::FramePack(idx))?;
         let created = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], 1)?;
         self.note_let(CoreStmt::Let {
             index: slot,
@@ -3643,8 +3747,9 @@ impl<'a> Lowerer<'a> {
         if let Some(slot) = self.scratch.env_free.pop() {
             return Ok(slot);
         }
-        self.temp_seq += 1;
-        let slot = self.alloc(&format!("$env{}", self.temp_seq))?;
+        let idx = self.scratch.env_created;
+        self.scratch.env_created = self.scratch.env_created.saturating_add(1);
+        let slot = self.alloc_role(FrameRoleSlot::FrameEnv(idx))?;
         let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], 1)?;
         self.note_let(CoreStmt::Let {
             index: slot,
@@ -3673,25 +3778,6 @@ impl<'a> Lowerer<'a> {
         self.scratch.env_live.insert(slot);
         self.note_owned(OwnedTransport::Env(slot));
         Ok(out)
-    }
-
-    fn checkout_loaded(&mut self) -> Result<LocalSlot, ParseError> {
-        if let Some(slot) = self.scratch.loaded_free.pop() {
-            return Ok(slot);
-        }
-        self.temp_seq += 1;
-        let slot = self.alloc(&format!("$loaded{}", self.temp_seq))?;
-        self.note_let(CoreStmt::Let {
-            index: slot,
-            declared_schema: Some(TypeSchema::Optional(Box::new(TypeSchema::Unknown))),
-            expr: CoreExpr::Null,
-            line: 1,
-        });
-        Ok(slot)
-    }
-
-    fn recycle_loaded(&mut self, slot: LocalSlot) {
-        self.scratch.loaded_free.push(slot);
     }
 
     fn park_closed_pack(&mut self, slot: LocalSlot) {
@@ -3731,7 +3817,8 @@ impl<'a> Lowerer<'a> {
         let mut out = Vec::new();
         for item in owned.into_iter().rev() {
             match item {
-                OwnedTransport::Completion(slot) if slot == keep || !self.scratch.completion_live.contains(&slot) => {}
+                OwnedTransport::Completion(slot)
+                    if slot == keep || !self.scratch.completion_live.contains(&slot) => {}
                 OwnedTransport::Completion(slot) => {
                     out.extend(self.close_completion_stmt(self.discard, slot, line)?);
                 }
@@ -3773,7 +3860,7 @@ impl<'a> Lowerer<'a> {
         if owned.is_empty() {
             return Ok(());
         }
-        let slot = self.alloc("$chunk_env")?;
+        let slot = self.alloc_role(FrameRoleSlot::CodeFrameEnv)?;
         let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], 1)?;
         self.preamble.push(CoreStmt::Let {
             index: slot,
@@ -3916,11 +4003,7 @@ impl<'a> Lowerer<'a> {
         let set = self.host_call(
             call_runtime::ENV_SET,
             vec![var(env), int(i64::from(cell)), var(value.slot)],
-            &[
-                call_runtime::env_type(),
-                TypeSchema::Int,
-                value_schema(),
-            ],
+            &[call_runtime::env_type(), TypeSchema::Int, value_schema()],
             line,
         )?;
         Ok(vec![assign(self.discard, set, line)])
@@ -3988,27 +4071,25 @@ impl<'a> Lowerer<'a> {
     }
 
     fn reserve_code(&mut self, line: u32) -> Result<(u16, u32, LocalSlot, LocalSlot), ParseError> {
-        self.code_seq = self.code_seq.checked_add(1).ok_or_else(|| {
-            ParseError::at_line(line as usize, "too many lua function bodies")
-        })?;
+        self.code_seq = self
+            .code_seq
+            .checked_add(1)
+            .ok_or_else(|| ParseError::at_line(line as usize, "too many lua function bodies"))?;
         let seq = self.code_seq;
         let name = format!("$lua_code_{seq}");
         self.builder
             .declare_function(&name, Some(2))
             .map_err(|error| ParseError::at_line(line as usize, error.message))?;
-        let index = self.builder.function_index(&name).ok_or_else(|| {
-            ParseError::at_line(line as usize, "lua function was not declared")
-        })?;
-        let env = self.alloc(&format!("$lua_code_{seq}_env"))?;
-        let pack = self.alloc(&format!("$lua_code_{seq}_pack"))?;
+        let index = self
+            .builder
+            .function_index(&name)
+            .ok_or_else(|| ParseError::at_line(line as usize, "lua function was not declared"))?;
+        let env = self.alloc_role(FrameRoleSlot::CodeEnv)?;
+        let pack = self.alloc_role(FrameRoleSlot::CodePack)?;
         Ok((index, seq, env, pack))
     }
 
-    fn attach_codes(
-        &self,
-        ir: &mut FrontendIr,
-        codes: Vec<ScriptCode>,
-    ) -> Result<(), ParseError> {
+    fn attach_codes(&self, ir: &mut FrontendIr, codes: Vec<ScriptCode>) -> Result<(), ParseError> {
         for code in codes {
             let decl = ir
                 .functions
@@ -4073,12 +4154,7 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn define_builtin(
-        &mut self,
-        name: &str,
-        globals: &Place,
-        line: u32,
-    ) -> Result<(), ParseError> {
+    fn define_builtin(&mut self, name: &str, globals: &Place, line: u32) -> Result<(), ParseError> {
         match name {
             "table" => return self.define_table_library(globals, line),
             "string" => return self.define_string_library(globals, line),
@@ -4223,10 +4299,10 @@ impl<'a> Lowerer<'a> {
         if let Some(index) = self.stdlib_dispatch_code {
             return Ok(CoreExpr::FunctionRef(index, Vec::new()));
         }
-        let (index, seq, env, pack) = self.reserve_code(line)?;
-        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
-        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
-        let op_val = self.alloc(&format!("$lua_code_{seq}_op"))?;
+        let (index, _seq, env, pack) = self.reserve_code(line)?;
+        let discard = self.alloc_role(FrameRoleSlot::CodeDiscard)?;
+        let outcome = self.alloc_role(FrameRoleSlot::CodeOutcome)?;
+        let op_val = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
         let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
         let pin_env = self.host_call(
             call_runtime::ENV_PIN,
@@ -4287,7 +4363,6 @@ impl<'a> Lowerer<'a> {
         self.stdlib_dispatch_code = Some(index);
         Ok(CoreExpr::FunctionRef(index, Vec::new()))
     }
-
 
     fn define_unpack_alias(&mut self, globals: &Place, line: u32) -> Result<(), ParseError> {
         let tkey = self.fresh_place()?;
@@ -4384,10 +4459,7 @@ impl<'a> Lowerer<'a> {
                 ("cosh", "math.cosh"),
                 ("tanh", "math.tanh"),
             ],
-            &[
-                ("pi", std::f64::consts::PI),
-                ("huge", f64::INFINITY),
-            ],
+            &[("pi", std::f64::consts::PI), ("huge", f64::INFINITY)],
             globals,
             line,
         )
@@ -4447,7 +4519,6 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-
     fn define_ipairs_builtin(&mut self, globals: &Place, line: u32) -> Result<(), ParseError> {
         let aux_env = self.alloc("$builtin_env_ipairs_aux")?;
         let created_aux_env = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], line)?;
@@ -4473,7 +4544,8 @@ impl<'a> Lowerer<'a> {
             &[call_runtime::env_type()],
             line,
         )?;
-        self.preamble.push(assign(self.discard, close_aux_env, line));
+        self.preamble
+            .push(assign(self.discard, close_aux_env, line));
         let env = self.alloc("$builtin_env_ipairs")?;
         let created = self.host_call(call_runtime::ENV_NEW, Vec::new(), &[], line)?;
         self.preamble.push(CoreStmt::Let {
@@ -4596,9 +4668,9 @@ impl<'a> Lowerer<'a> {
     /// Keeps a valid Core function impl for a module body that failed to lower.
     /// The module table never publishes it, so the empty completion is
     /// unreachable guest code, not a fallback interpreter.
-    fn abandon_module_code(&mut self, index: u16, seq: u32, line: u32) -> Result<(), ParseError> {
-        let env = self.alloc(&format!("$lua_code_{seq}_abandoned_env"))?;
-        let pack = self.alloc(&format!("$lua_code_{seq}_abandoned_pack"))?;
+    fn abandon_module_code(&mut self, index: u16, _seq: u32, line: u32) -> Result<(), ParseError> {
+        let env = self.alloc_role(FrameRoleSlot::CodeEnv)?;
+        let pack = self.alloc_role(FrameRoleSlot::CodePack)?;
         let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
         self.codes.push(ScriptCode {
             index,
@@ -4625,6 +4697,11 @@ impl<'a> Lowerer<'a> {
         self.preamble.extend(detail_stmts);
         let set_stmts = self.raw_set_field(failures, key, detail, line)?;
         self.preamble.push(once(set_stmts, line));
+        #[cfg(test)]
+        {
+            self.last_catalog_deferred_failures
+                .push((rel.to_string(), message.to_string()));
+        }
         Ok(())
     }
 
@@ -4640,7 +4717,13 @@ impl<'a> Lowerer<'a> {
         call_catalog: Arc<HostApiCatalog>,
         shared_calls: &mut Vec<(&'static str, Vec<TypeSchema>, ResolvedHostCall)>,
     ) -> Result<usize, ParseError> {
-        let mut probe = Lowerer::new(source, unit.resolution(), catalog, table_catalog, call_catalog)?;
+        let mut probe = Lowerer::new(
+            source,
+            unit.resolution(),
+            catalog,
+            table_catalog,
+            call_catalog,
+        )?;
         std::mem::swap(&mut probe.resolved_calls, shared_calls);
         let result = (|| {
             probe.bindings = vec![None; unit.resolution().bindings.len()];
@@ -4686,17 +4769,14 @@ impl<'a> Lowerer<'a> {
         let key = self.fresh_place()?;
         let mod_fn = self.fresh_place()?;
         let detail = self.fresh_place()?;
+        #[cfg(test)]
+        {
+            self.last_catalog_pre_local_total = self.local_total;
+        }
         let mut over_budget: Option<String> = None;
         for module in modules {
             if let Some(message) = &module.failure {
-                self.record_module_failure(
-                    &failures,
-                    &key,
-                    &detail,
-                    module.rel,
-                    message,
-                    line,
-                )?;
+                self.record_module_failure(&failures, &key, &detail, module.rel, message, line)?;
                 continue;
             }
             let Some(unit) = module.unit.as_ref() else {
@@ -4728,28 +4808,25 @@ impl<'a> Lowerer<'a> {
                 Err(error) => {
                     let message = format!("line {}: {}", error.line, error.message);
                     self.record_module_failure(
-                        &failures,
-                        &key,
-                        &detail,
-                        module.rel,
-                        &message,
-                        line,
+                        &failures, &key, &detail, module.rel, &message, line,
                     )?;
                     continue;
                 }
                 Ok(cost) => {
-                    if self.local_total.saturating_add(cost) > MODULE_LOCAL_BUDGET {
+                    let checked = self.local_total.saturating_add(cost);
+                    #[cfg(test)]
+                    {
+                        if checked > self.last_catalog_peak_checked_local_total {
+                            self.last_catalog_peak_checked_local_total = checked;
+                        }
+                    }
+                    if checked > MODULE_LOCAL_BUDGET {
                         let message = format!(
                             "module catalog local budget exhausted: the entry program already uses {} lowering locals, this module needs {cost}, and the catalog budget is {MODULE_LOCAL_BUDGET}",
                             self.local_total
                         );
                         self.record_module_failure(
-                            &failures,
-                            &key,
-                            &detail,
-                            module.rel,
-                            &message,
-                            line,
+                            &failures, &key, &detail, module.rel, &message, line,
                         )?;
                         over_budget = Some(message);
                         continue;
@@ -4789,12 +4866,7 @@ impl<'a> Lowerer<'a> {
                     }
                     let message = format!("line {}: {}", error.line, error.message);
                     self.record_module_failure(
-                        &failures,
-                        &key,
-                        &detail,
-                        module.rel,
-                        &message,
-                        line,
+                        &failures, &key, &detail, module.rel, &message, line,
                     )?;
                     continue;
                 }
@@ -4811,10 +4883,16 @@ impl<'a> Lowerer<'a> {
             self.preamble.extend(k_stmts);
             let set_stmts = self.raw_set_field(&mods, &key, &mod_fn, line)?;
             self.preamble.push(once(set_stmts, line));
+            #[cfg(test)]
+            {
+                self.last_catalog_retained_modules
+                    .push(module.rel.to_string());
+            }
         }
         if !exclusions.is_empty() {
             let encoded = encode_scan_exclusions(exclusions);
-            let k_stmts = self.store_bytes(&key, stdlib_runtime::SCAN_EXCLUSIONS_KEY.to_vec(), line)?;
+            let k_stmts =
+                self.store_bytes(&key, stdlib_runtime::SCAN_EXCLUSIONS_KEY.to_vec(), line)?;
             self.preamble.extend(k_stmts);
             let d_stmts = self.store_bytes(&detail, encoded, line)?;
             self.preamble.extend(d_stmts);
@@ -4827,6 +4905,11 @@ impl<'a> Lowerer<'a> {
         self.preamble.extend(rel_key);
         let rel_detail = self.release(detail, line)?;
         self.preamble.extend(rel_detail);
+        #[cfg(test)]
+        {
+            self.last_catalog_post_local_total = self.local_total;
+            self.last_catalog_over_budget = over_budget.is_some();
+        }
         Ok((mods, failures))
     }
 
@@ -4933,9 +5016,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn builtin_closure(&mut self, kind: &str, line: u32) -> Result<CoreExpr, ParseError> {
-        let (index, seq, env, pack) = self.reserve_code(line)?;
-        let discard = self.alloc(&format!("$lua_code_{seq}_discard"))?;
-        let outcome = self.alloc(&format!("$lua_code_{seq}_outcome"))?;
+        let (index, _seq, env, pack) = self.reserve_code(line)?;
+        let discard = self.alloc_role(FrameRoleSlot::CodeDiscard)?;
+        let outcome = self.alloc_role(FrameRoleSlot::CodeOutcome)?;
         let empty = self.host_call(call_runtime::OK_EMPTY, Vec::new(), &[], line)?;
         let pin_env = self.host_call(
             call_runtime::ENV_PIN,
@@ -4970,18 +5053,26 @@ impl<'a> Lowerer<'a> {
             "assert" => self.assert_builtin_body(pack, discard, outcome, line)?,
             "select" => self.select_builtin_body(pack, discard, outcome, line)?,
             "type" => self.type_builtin_body(pack, discard, outcome, line)?,
-            "setmetatable" => {
-                self.pack_completion_builtin(call_runtime::GUEST_SET_META, pack, discard, outcome, line)?
-            }
-            "getmetatable" => {
-                self.pack_completion_builtin(call_runtime::GUEST_GET_META, pack, discard, outcome, line)?
-            }
-            "collectgarbage" => {
-                self.collectgarbage_builtin_body(pack, discard, outcome, line)?
-            }
+            "setmetatable" => self.pack_completion_builtin(
+                call_runtime::GUEST_SET_META,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "getmetatable" => self.pack_completion_builtin(
+                call_runtime::GUEST_GET_META,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "collectgarbage" => self.collectgarbage_builtin_body(pack, discard, outcome, line)?,
             "pcall" => self.pcall_builtin_body(pack, discard, outcome, line)?,
             "xpcall" => self.xpcall_builtin_body(pack, discard, outcome, line)?,
-            "rawget" => self.stdlib_op_builtin(stdlib_runtime::OP_RAWGET, pack, discard, outcome, line)?,
+            "rawget" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_RAWGET, pack, discard, outcome, line)?
+            }
             "__host_new_userdata" => self.stdlib_op_builtin(
                 stdlib_runtime::OP_TEST_NEW_USERDATA,
                 pack,
@@ -4996,64 +5087,194 @@ impl<'a> Lowerer<'a> {
                 outcome,
                 line,
             )?,
-            "rawset" => self.stdlib_op_builtin(stdlib_runtime::OP_RAWSET, pack, discard, outcome, line)?,
-            "rawequal" => self.stdlib_op_builtin(stdlib_runtime::OP_RAWEQUAL, pack, discard, outcome, line)?,
-            "rawlen" => self.stdlib_op_builtin(stdlib_runtime::OP_RAWLEN, pack, discard, outcome, line)?,
-            "tonumber" => self.stdlib_op_builtin(stdlib_runtime::OP_TONUMBER, pack, discard, outcome, line)?,
+            "rawset" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_RAWSET, pack, discard, outcome, line)?
+            }
+            "rawequal" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_RAWEQUAL, pack, discard, outcome, line)?
+            }
+            "rawlen" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_RAWLEN, pack, discard, outcome, line)?
+            }
+            "tonumber" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_TONUMBER, pack, discard, outcome, line)?
+            }
             "tostring" => self.tostring_builtin_body(pack, discard, outcome, line)?,
-            "next" => self.stdlib_op_builtin(stdlib_runtime::OP_NEXT, pack, discard, outcome, line)?,
-            "__ipairs_aux" => self.stdlib_op_builtin(stdlib_runtime::OP_IPAIRS_AUX, pack, discard, outcome, line)?,
+            "next" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_NEXT, pack, discard, outcome, line)?
+            }
+            "__ipairs_aux" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_IPAIRS_AUX, pack, discard, outcome, line)?
+            }
             "pairs" => self.pairs_builtin_body(env, pack, discard, outcome, line)?,
             "ipairs" => self.ipairs_builtin_body(env, pack, discard, outcome, line)?,
             "require" => self.require_builtin_body(env, pack, discard, outcome, line)?,
-            "unpack" | "table.unpack" => self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_UNPACK, pack, discard, outcome, line)?,
-            "table.concat" => self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_CONCAT, pack, discard, outcome, line)?,
-            "table.pack" => self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_PACK, pack, discard, outcome, line)?,
-            "table.insert" => self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_INSERT, pack, discard, outcome, line)?,
-            "table.remove" => self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_REMOVE, pack, discard, outcome, line)?,
-            "table.maxn" => self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_MAXN, pack, discard, outcome, line)?,
-            "table.move" => self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_MOVE, pack, discard, outcome, line)?,
+            "unpack" | "table.unpack" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_TABLE_UNPACK,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "table.concat" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_TABLE_CONCAT,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "table.pack" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_PACK, pack, discard, outcome, line)?
+            }
+            "table.insert" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_TABLE_INSERT,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "table.remove" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_TABLE_REMOVE,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "table.maxn" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_MAXN, pack, discard, outcome, line)?
+            }
+            "table.move" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_TABLE_MOVE, pack, discard, outcome, line)?
+            }
             "__lt_compare" => self.lt_compare_body(pack, discard, outcome, line)?,
             "table.sort" => self.table_sort_builtin_body(env, pack, discard, outcome, line)?,
-            "string.len" => self.stdlib_op_builtin(stdlib_runtime::OP_STRING_LEN, pack, discard, outcome, line)?,
-            "string.byte" => self.stdlib_op_builtin(stdlib_runtime::OP_STRING_BYTE, pack, discard, outcome, line)?,
-            "string.char" => self.stdlib_op_builtin(stdlib_runtime::OP_STRING_CHAR, pack, discard, outcome, line)?,
-            "string.sub" => self.stdlib_op_builtin(stdlib_runtime::OP_STRING_SUB, pack, discard, outcome, line)?,
-            "string.rep" => self.stdlib_op_builtin(stdlib_runtime::OP_STRING_REP, pack, discard, outcome, line)?,
-            "string.reverse" => self.stdlib_op_builtin(stdlib_runtime::OP_STRING_REVERSE, pack, discard, outcome, line)?,
-            "string.lower" => self.stdlib_op_builtin(stdlib_runtime::OP_STRING_LOWER, pack, discard, outcome, line)?,
-            "string.upper" => self.stdlib_op_builtin(stdlib_runtime::OP_STRING_UPPER, pack, discard, outcome, line)?,
-            "math.abs" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ABS, pack, discard, outcome, line)?,
-            "math.floor" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_FLOOR, pack, discard, outcome, line)?,
-            "math.ceil" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_CEIL, pack, discard, outcome, line)?,
-            "math.sqrt" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_SQRT, pack, discard, outcome, line)?,
-            "math.sin" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_SIN, pack, discard, outcome, line)?,
-            "math.cos" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_COS, pack, discard, outcome, line)?,
-            "math.tan" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_TAN, pack, discard, outcome, line)?,
-            "math.asin" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ASIN, pack, discard, outcome, line)?,
-            "math.acos" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ACOS, pack, discard, outcome, line)?,
-            "math.atan" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ATAN, pack, discard, outcome, line)?,
-            "math.atan2" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ATAN2, pack, discard, outcome, line)?,
-            "math.exp" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_EXP, pack, discard, outcome, line)?,
-            "math.log" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_LOG, pack, discard, outcome, line)?,
-            "math.log10" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_LOG10, pack, discard, outcome, line)?,
-            "math.pow" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_POW, pack, discard, outcome, line)?,
-            "math.fmod" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_FMOD, pack, discard, outcome, line)?,
-            "math.modf" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_MODF, pack, discard, outcome, line)?,
-            "math.frexp" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_FREXP, pack, discard, outcome, line)?,
-            "math.ldexp" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_LDEXP, pack, discard, outcome, line)?,
-            "math.deg" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_DEG, pack, discard, outcome, line)?,
-            "math.rad" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_RAD, pack, discard, outcome, line)?,
-            "math.min" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_MIN, pack, discard, outcome, line)?,
-            "math.max" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_MAX, pack, discard, outcome, line)?,
-            "math.sinh" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_SINH, pack, discard, outcome, line)?,
-            "math.cosh" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_COSH, pack, discard, outcome, line)?,
-            "math.tanh" => self.stdlib_op_builtin(stdlib_runtime::OP_MATH_TANH, pack, discard, outcome, line)?,
+            "string.len" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_STRING_LEN, pack, discard, outcome, line)?
+            }
+            "string.byte" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_STRING_BYTE,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "string.char" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_STRING_CHAR,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "string.sub" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_STRING_SUB, pack, discard, outcome, line)?
+            }
+            "string.rep" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_STRING_REP, pack, discard, outcome, line)?
+            }
+            "string.reverse" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_STRING_REVERSE,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "string.lower" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_STRING_LOWER,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "string.upper" => self.stdlib_op_builtin(
+                stdlib_runtime::OP_STRING_UPPER,
+                pack,
+                discard,
+                outcome,
+                line,
+            )?,
+            "math.abs" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ABS, pack, discard, outcome, line)?
+            }
+            "math.floor" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_FLOOR, pack, discard, outcome, line)?
+            }
+            "math.ceil" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_CEIL, pack, discard, outcome, line)?
+            }
+            "math.sqrt" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_SQRT, pack, discard, outcome, line)?
+            }
+            "math.sin" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_SIN, pack, discard, outcome, line)?
+            }
+            "math.cos" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_COS, pack, discard, outcome, line)?
+            }
+            "math.tan" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_TAN, pack, discard, outcome, line)?
+            }
+            "math.asin" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ASIN, pack, discard, outcome, line)?
+            }
+            "math.acos" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ACOS, pack, discard, outcome, line)?
+            }
+            "math.atan" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ATAN, pack, discard, outcome, line)?
+            }
+            "math.atan2" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_ATAN2, pack, discard, outcome, line)?
+            }
+            "math.exp" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_EXP, pack, discard, outcome, line)?
+            }
+            "math.log" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_LOG, pack, discard, outcome, line)?
+            }
+            "math.log10" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_LOG10, pack, discard, outcome, line)?
+            }
+            "math.pow" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_POW, pack, discard, outcome, line)?
+            }
+            "math.fmod" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_FMOD, pack, discard, outcome, line)?
+            }
+            "math.modf" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_MODF, pack, discard, outcome, line)?
+            }
+            "math.frexp" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_FREXP, pack, discard, outcome, line)?
+            }
+            "math.ldexp" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_LDEXP, pack, discard, outcome, line)?
+            }
+            "math.deg" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_DEG, pack, discard, outcome, line)?
+            }
+            "math.rad" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_RAD, pack, discard, outcome, line)?
+            }
+            "math.min" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_MIN, pack, discard, outcome, line)?
+            }
+            "math.max" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_MAX, pack, discard, outcome, line)?
+            }
+            "math.sinh" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_SINH, pack, discard, outcome, line)?
+            }
+            "math.cosh" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_COSH, pack, discard, outcome, line)?
+            }
+            "math.tanh" => {
+                self.stdlib_op_builtin(stdlib_runtime::OP_MATH_TANH, pack, discard, outcome, line)?
+            }
             other => {
                 return Err(ParseError::at_line(
                     line as usize,
                     format!("unknown lua builtin {other}"),
-                ))
+                ));
             }
         });
         self.codes.push(ScriptCode {
@@ -5073,7 +5294,7 @@ impl<'a> Lowerer<'a> {
         outcome: LocalSlot,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let value = self.alloc("$error_value")?;
+        let value = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
         let mut out = self.pack_get_value(pack, value, 0, line)?;
         let failed = self.host_call(
             call_runtime::FAIL_ONE,
@@ -5093,8 +5314,8 @@ impl<'a> Lowerer<'a> {
         outcome: LocalSlot,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let value = self.alloc("$assert_value")?;
-        let message = self.alloc("$assert_message")?;
+        let value = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
+        let message = self.alloc_role(FrameRoleSlot::FrameValue(1))?;
         let mut out = self.pack_get_value(pack, value, 0, line)?;
         let bytes = self.host_call(
             value_carrier::BYTES,
@@ -5162,11 +5383,11 @@ impl<'a> Lowerer<'a> {
             outcome,
             line,
         )?;
-        let fin_callee = self.alloc("$gc_fin_callee")?;
-        let fin_loaded = self.alloc("$gc_fin_loaded")?;
-        let fin_env = self.alloc("$gc_fin_env")?;
-        let fin_pack = self.alloc("$gc_fin_pack")?;
-        let fin_res = self.alloc("$gc_fin_res")?;
+        let fin_callee = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
+        let fin_loaded = self.alloc_role(FrameRoleSlot::HelperLoaded)?;
+        let fin_env = self.alloc_role(FrameRoleSlot::FrameEnv(0))?;
+        let fin_pack = self.alloc_role(FrameRoleSlot::FramePack(0))?;
+        let fin_res = self.alloc_role(FrameRoleSlot::FrameCompletion(0))?;
         let next_expr = self.host_call(call_runtime::FINALIZER_NEXT, Vec::new(), &[], line)?;
         let is_nil = self.host_call(
             call_runtime::IS_NIL,
@@ -5257,7 +5478,7 @@ impl<'a> Lowerer<'a> {
         outcome: LocalSlot,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        let arg = self.alloc("$type_arg")?;
+        let arg = self.alloc_role(FrameRoleSlot::FrameValue(0))?;
         let mut out = self.pack_get_value(pack, arg, 0, line)?;
         let named = self.host_call(
             call_runtime::TYPE_NAME,
@@ -5265,7 +5486,7 @@ impl<'a> Lowerer<'a> {
             &[value_schema()],
             line,
         )?;
-        let named_slot = self.alloc("$type_name")?;
+        let named_slot = self.alloc_role(FrameRoleSlot::FrameValue(1))?;
         out.push(self.let_typed(named_slot, value_schema(), named, line));
         let ok = self.host_call(
             call_runtime::OK_ONE,
@@ -5393,12 +5614,8 @@ impl<'a> Lowerer<'a> {
             &[value_schema()],
             line,
         )?;
-        let bool_value = self.host_call(
-            value_carrier::BOOL,
-            vec![truthy],
-            &[TypeSchema::Bool],
-            line,
-        )?;
+        let bool_value =
+            self.host_call(value_carrier::BOOL, vec![truthy], &[TypeSchema::Bool], line)?;
         ok_branch.push(self.let_typed(predicate, value_schema(), bool_value, line));
         let not_expr = self.host_call(
             value_carrier::NOT,
@@ -5447,26 +5664,14 @@ impl<'a> Lowerer<'a> {
             line,
         });
         ok_branch.extend(self.close_value_stmt(discard, value, line)?);
-        let err_branch = self.compare_fault(
-            call_c,
-            error_exit,
-            discard,
-            outcome,
-            line,
-        )?;
+        let err_branch = self.compare_fault(call_c, error_exit, discard, outcome, line)?;
         then_branch.push(CoreStmt::IfElse {
             condition: call_ok,
             then_branch: ok_branch,
             else_branch: err_branch,
             line,
         });
-        let else_branch = self.compare_fault(
-            resolve_c,
-            error_exit,
-            discard,
-            outcome,
-            line,
-        )?;
+        let else_branch = self.compare_fault(resolve_c, error_exit, discard, outcome, line)?;
         out.push(CoreStmt::IfElse {
             condition: resolved_ok,
             then_branch,
@@ -5517,12 +5722,7 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         let compare_c = self.alloc("$lt_compare")?;
-        out.push(self.let_typed(
-            compare_c,
-            call_runtime::completion_type(),
-            call,
-            line,
-        ));
+        out.push(self.let_typed(compare_c, call_runtime::completion_type(), call, line));
         let ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(compare_c)],
@@ -5696,7 +5896,12 @@ impl<'a> Lowerer<'a> {
             &[value_schema(), value_schema()],
             line,
         )?;
-        out.push(self.let_typed(resolve_c, call_runtime::completion_type(), resolved_raw, line));
+        out.push(self.let_typed(
+            resolve_c,
+            call_runtime::completion_type(),
+            resolved_raw,
+            line,
+        ));
         let ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(resolve_c)],
@@ -5825,12 +6030,8 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         has_arg.push(self.let_typed(mm, value_schema(), raw_mm, line));
-        let is_nil = self.host_call(
-            call_runtime::IS_NIL,
-            vec![var(mm)],
-            &[value_schema()],
-            line,
-        )?;
+        let is_nil =
+            self.host_call(call_runtime::IS_NIL, vec![var(mm)], &[value_schema()], line)?;
         let raw_branch = self.stdlib_op_builtin(
             stdlib_runtime::OP_TOSTRING_RAW,
             pack,
@@ -5873,12 +6074,8 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         out.push(self.let_typed(mm, value_schema(), raw_mm, line));
-        let is_nil = self.host_call(
-            call_runtime::IS_NIL,
-            vec![var(mm)],
-            &[value_schema()],
-            line,
-        )?;
+        let is_nil =
+            self.host_call(call_runtime::IS_NIL, vec![var(mm)], &[value_schema()], line)?;
         let next_fn = self.alloc("$pairs_next")?;
         let nil_init = self.alloc("$pairs_nil")?;
         let res_pack = self.alloc("$pairs_res")?;
@@ -5934,7 +6131,9 @@ impl<'a> Lowerer<'a> {
         )?;
         let err_msg = self.host_call(
             value_carrier::BYTES,
-            vec![CoreExpr::Bytes(b"bad argument #1 to 'pairs' (table expected)".to_vec())],
+            vec![CoreExpr::Bytes(
+                b"bad argument #1 to 'pairs' (table expected)".to_vec(),
+            )],
             &[TypeSchema::Bytes],
             line,
         )?;
@@ -5989,12 +6188,8 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         out.push(self.let_typed(mm, value_schema(), raw_mm, line));
-        let is_nil = self.host_call(
-            call_runtime::IS_NIL,
-            vec![var(mm)],
-            &[value_schema()],
-            line,
-        )?;
+        let is_nil =
+            self.host_call(call_runtime::IS_NIL, vec![var(mm)], &[value_schema()], line)?;
         let aux_fn = self.alloc("$ipairs_aux")?;
         let zero_init = self.alloc("$ipairs_zero")?;
         let res_pack = self.alloc("$ipairs_res")?;
@@ -6056,7 +6251,9 @@ impl<'a> Lowerer<'a> {
         )?;
         let err_msg = self.host_call(
             value_carrier::BYTES,
-            vec![CoreExpr::Bytes(b"bad argument #1 to 'ipairs' (table expected)".to_vec())],
+            vec![CoreExpr::Bytes(
+                b"bad argument #1 to 'ipairs' (table expected)".to_vec(),
+            )],
             &[TypeSchema::Bytes],
             line,
         )?;
@@ -6182,9 +6379,8 @@ impl<'a> Lowerer<'a> {
             self.let_typed(modname, value_schema(), raw_modname, line),
         ];
         load_branch.extend(self.close_completion_stmt(discard, prep_c, line)?);
-        load_branch.extend(self.meta_invoke_one_arg(
-            loader, modname, discard, outcome, false, line,
-        )?);
+        load_branch
+            .extend(self.meta_invoke_one_arg(loader, modname, discard, outcome, false, line)?);
         let load_ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(outcome)],
@@ -6201,7 +6397,12 @@ impl<'a> Lowerer<'a> {
         )?;
         let mut commit_branch = vec![self.let_typed(res_slot, value_schema(), first_res, line)];
         let new_commit = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
-        commit_branch.push(self.let_typed(commit_pack, call_runtime::pack_type(), new_commit, line));
+        commit_branch.push(self.let_typed(
+            commit_pack,
+            call_runtime::pack_type(),
+            new_commit,
+            line,
+        ));
         for slot in [pkg, modname, res_slot] {
             let push = self.host_call(
                 call_runtime::PACK_PUSH,
@@ -6330,7 +6531,12 @@ impl<'a> Lowerer<'a> {
             &[value_schema(), value_schema()],
             line,
         )?;
-        sort_ok.push(self.let_typed(resolve_c, call_runtime::completion_type(), resolved_raw, line));
+        sort_ok.push(self.let_typed(
+            resolve_c,
+            call_runtime::completion_type(),
+            resolved_raw,
+            line,
+        ));
         let comp_ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(resolve_c)],
@@ -6583,7 +6789,12 @@ impl<'a> Lowerer<'a> {
             &[value_schema(), value_schema()],
             line,
         )?;
-        out.push(self.let_typed(resolve_c, call_runtime::completion_type(), resolved_raw, line));
+        out.push(self.let_typed(
+            resolve_c,
+            call_runtime::completion_type(),
+            resolved_raw,
+            line,
+        ));
         let ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(resolve_c)],
@@ -6696,7 +6907,12 @@ impl<'a> Lowerer<'a> {
             &[value_schema(), value_schema()],
             line,
         )?;
-        out.push(self.let_typed(resolve_c, call_runtime::completion_type(), resolved_raw, line));
+        out.push(self.let_typed(
+            resolve_c,
+            call_runtime::completion_type(),
+            resolved_raw,
+            line,
+        ));
         let target_ok = self.host_call(
             call_runtime::IS_OK,
             vec![var(resolve_c)],
@@ -6704,17 +6920,7 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         let mut call_ok_branch = self.protected_target_call(
-            pack,
-            discard,
-            outcome,
-            resolve_c,
-            resolved,
-            loaded,
-            call_env,
-            args,
-            call_c,
-            2,
-            line,
+            pack, discard, outcome, resolve_c, resolved, loaded, call_env, args, call_c, 2, line,
         )?;
         let call_failed = self.host_call(
             call_runtime::IS_OK,
@@ -6764,7 +6970,8 @@ impl<'a> Lowerer<'a> {
             &[call_runtime::completion_type()],
             line,
         )?;
-        let mut unresolved = vec![self.let_typed(error_value, value_schema(), resolve_object, line)];
+        let mut unresolved =
+            vec![self.let_typed(error_value, value_schema(), resolve_object, line)];
         unresolved.extend(self.close_completion_stmt(discard, resolve_c, line)?);
         unresolved.extend(self.invoke_handler(
             discard,
@@ -7068,7 +7275,10 @@ impl<'a> Lowerer<'a> {
             return self.copy(&globals, dest, line);
         }
         let env = self.env_slot.ok_or_else(|| {
-            ParseError::at_line(line as usize, "lua globals are not installed in this function")
+            ParseError::at_line(
+                line as usize,
+                "lua globals are not installed in this function",
+            )
         })?;
         let cell = i64::try_from(self.cells_for(self.func_span).len()).unwrap_or(i64::MAX);
         let got = self.host_call(
@@ -7096,7 +7306,13 @@ impl<'a> Lowerer<'a> {
         Ok(use_.binding)
     }
 
-    fn let_typed(&self, slot: LocalSlot, schema: TypeSchema, expr: CoreExpr, line: u32) -> CoreStmt {
+    fn let_typed(
+        &self,
+        slot: LocalSlot,
+        schema: TypeSchema,
+        expr: CoreExpr,
+        line: u32,
+    ) -> CoreStmt {
         CoreStmt::Let {
             index: slot,
             declared_schema: Some(schema),
@@ -7205,276 +7421,302 @@ impl<'a> Lowerer<'a> {
         Ok(vec![assign(discard, close, line)])
     }
 
-fn close_pack(&mut self, slot: LocalSlot, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
-    let close = self.host_call(
-        call_runtime::PACK_CLOSE,
-        vec![var(slot)],
-        &[call_runtime::pack_type()],
-        line,
-    )?;
-    Ok(vec![assign(self.discard, close, line)])
-}
+    fn close_pack(&mut self, slot: LocalSlot, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        let close = self.host_call(
+            call_runtime::PACK_CLOSE,
+            vec![var(slot)],
+            &[call_runtime::pack_type()],
+            line,
+        )?;
+        Ok(vec![assign(self.discard, close, line)])
+    }
 
-fn pack_push(
-    &mut self,
-    pack: LocalSlot,
-    value: &Place,
-    line: u32,
-) -> Result<Vec<CoreStmt>, ParseError> {
-    let push = self.host_call(
-        call_runtime::PACK_PUSH,
-        vec![var(pack), var(value.slot)],
-        &[call_runtime::pack_type(), value_schema()],
-        line,
-    )?;
-    Ok(vec![assign(self.discard, push, line)])
-}
+    fn pack_push(
+        &mut self,
+        pack: LocalSlot,
+        value: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let push = self.host_call(
+            call_runtime::PACK_PUSH,
+            vec![var(pack), var(value.slot)],
+            &[call_runtime::pack_type(), value_schema()],
+            line,
+        )?;
+        Ok(vec![assign(self.discard, push, line)])
+    }
 
-fn collect_list(
-    &mut self,
-    exprs: &[Expr],
-    pack: LocalSlot,
-    line: u32,
-) -> Result<Vec<CoreStmt>, ParseError> {
-    let mut out = Vec::new();
-    let last = exprs.len().saturating_sub(1);
-    for (index, expr) in exprs.iter().enumerate() {
-        if index == last && expr.is_multi() {
-            out.extend(self.append_multi(expr, pack)?);
-        } else {
-            let temp = self.fresh_place()?;
-            let expr_line = self.line(expr.span());
-            out.extend(self.eval(expr, &temp)?);
-            out.extend(self.pack_push(pack, &temp, expr_line)?);
-            out.extend(self.release(temp, expr_line)?);
+    fn collect_args(
+        &mut self,
+        args: &ast::Args,
+        pack: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        match args {
+            ast::Args::List(list) => self.collect_list(&list.exprs, pack, line),
+            ast::Args::String { span, bytes } => {
+                let arg_line = self.line(*span);
+                let temp = self.fresh_place()?;
+                let mut out = self.store_bytes(&temp, bytes.clone(), arg_line)?;
+                out.extend(self.pack_push(pack, &temp, arg_line)?);
+                out.extend(self.release(temp, arg_line)?);
+                Ok(out)
+            }
+            ast::Args::Table { span, fields } => {
+                let arg_line = self.line(*span);
+                let temp = self.fresh_place()?;
+                let mut out = self.eval_table(fields, &temp, *span)?;
+                out.extend(self.pack_push(pack, &temp, arg_line)?);
+                out.extend(self.release(temp, arg_line)?);
+                Ok(out)
+            }
         }
     }
-    let _ = line;
-    Ok(out)
-}
 
-fn append_multi(&mut self, expr: &Expr, pack: LocalSlot) -> Result<Vec<CoreStmt>, ParseError> {
-    match expr {
-        Expr::Vararg { span } => self.append_vararg(pack, *span),
-        Expr::SuffixChain { base, steps, span } => {
-            self.eval_suffix_pack(base, steps, pack, *span)
+    fn collect_list(
+        &mut self,
+        exprs: &[Expr],
+        pack: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut out = Vec::new();
+        let last = exprs.len().saturating_sub(1);
+        for (index, expr) in exprs.iter().enumerate() {
+            if index == last && expr.is_multi() {
+                out.extend(self.append_multi(expr, pack)?);
+            } else {
+                let temp = self.fresh_place()?;
+                let expr_line = self.line(expr.span());
+                out.extend(self.eval(expr, &temp)?);
+                out.extend(self.pack_push(pack, &temp, expr_line)?);
+                out.extend(self.release(temp, expr_line)?);
+            }
         }
-        other => {
-            let temp = self.fresh_place()?;
-            let line = self.line(other.span());
-            let mut out = self.eval(other, &temp)?;
-            out.extend(self.pack_push(pack, &temp, line)?);
-            out.extend(self.release(temp, line)?);
-            Ok(out)
+        let _ = line;
+        Ok(out)
+    }
+
+    fn append_multi(&mut self, expr: &Expr, pack: LocalSlot) -> Result<Vec<CoreStmt>, ParseError> {
+        match expr {
+            Expr::Vararg { span } => self.append_vararg(pack, *span),
+            Expr::SuffixChain { base, steps, span } => {
+                self.eval_suffix_pack(base, steps, pack, *span)
+            }
+            other => {
+                let temp = self.fresh_place()?;
+                let line = self.line(other.span());
+                let mut out = self.eval(other, &temp)?;
+                out.extend(self.pack_push(pack, &temp, line)?);
+                out.extend(self.release(temp, line)?);
+                Ok(out)
+            }
         }
     }
-}
 
-fn append_vararg(&mut self, pack: LocalSlot, span: Span) -> Result<Vec<CoreStmt>, ParseError> {
-    let Some(arg_pack) = self.arg_pack else {
-        return Err(self.fail(span, "vararg is outside a function"));
-    };
-    let line = self.line(span);
-    self.temp_seq += 1;
-    let slice = self.alloc(&format!("$varg{}", self.temp_seq))?;
-    let created = self.host_call(
-        call_runtime::PACK_SLICE,
-        vec![var(arg_pack), int(i64::from(self.param_count))],
-        &[call_runtime::pack_type(), TypeSchema::Int],
-        line,
-    )?;
-    let mut out = vec![CoreStmt::Let {
-        index: slice,
-        declared_schema: Some(call_runtime::pack_type()),
-        expr: created,
-        line,
-    }];
-    let concat = self.host_call(
-        call_runtime::PACK_CONCAT,
-        vec![var(pack), var(slice)],
-        &[call_runtime::pack_type(), call_runtime::pack_type()],
-        line,
-    )?;
-    out.push(assign(self.discard, concat, line));
-    out.extend(self.close_pack(slice, line)?);
-    Ok(out)
-}
-
-fn replace_outcome(&mut self, expr: CoreExpr, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
-    let close = self.host_call(
-        call_runtime::COMPLETION_CLOSE,
-        vec![var(self.outcome)],
-        &[call_runtime::completion_type()],
-        line,
-    )?;
-    Ok(vec![
-        assign(self.discard, close, line),
-        assign(self.outcome, expr, line),
-    ])
-}
-
-fn propagate(&mut self, completion: LocalSlot, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
-    let mut out = self.close_expression_owned(completion, line)?;
-    out.extend(self.replace_outcome(var(completion), line)?);
-    out.push(assign(self.exited, int(1), line));
-    if let Some(frame) = self.loops.last() {
-        out.push(assign(frame.break_flag, int(1), line));
+    fn append_vararg(&mut self, pack: LocalSlot, span: Span) -> Result<Vec<CoreStmt>, ParseError> {
+        let Some(arg_pack) = self.arg_pack else {
+            return Err(self.fail(span, "vararg is outside a function"));
+        };
+        let line = self.line(span);
+        self.temp_seq += 1;
+        let slice = self.alloc(&format!("$varg{}", self.temp_seq))?;
+        let created = self.host_call(
+            call_runtime::PACK_SLICE,
+            vec![var(arg_pack), int(i64::from(self.param_count))],
+            &[call_runtime::pack_type(), TypeSchema::Int],
+            line,
+        )?;
+        let mut out = vec![CoreStmt::Let {
+            index: slice,
+            declared_schema: Some(call_runtime::pack_type()),
+            expr: created,
+            line,
+        }];
+        let concat = self.host_call(
+            call_runtime::PACK_CONCAT,
+            vec![var(pack), var(slice)],
+            &[call_runtime::pack_type(), call_runtime::pack_type()],
+            line,
+        )?;
+        out.push(assign(self.discard, concat, line));
+        out.extend(self.close_pack(slice, line)?);
+        Ok(out)
     }
-    out.push(CoreStmt::Break { line });
-    Ok(out)
-}
 
-fn finish_guest(
-    &mut self,
-    completion: LocalSlot,
-    dest: Option<&Place>,
-    line: u32,
-) -> Result<Vec<CoreStmt>, ParseError> {
-    let ok = self.host_call(
-        call_runtime::IS_OK,
-        vec![var(completion)],
-        &[call_runtime::completion_type()],
-        line,
-    )?;
-    let else_branch = self.propagate(completion, line)?;
-    let mut then_branch = Vec::new();
-    if let Some(dest) = dest {
+    fn replace_outcome(&mut self, expr: CoreExpr, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        let close = self.host_call(
+            call_runtime::COMPLETION_CLOSE,
+            vec![var(self.outcome)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        Ok(vec![
+            assign(self.discard, close, line),
+            assign(self.outcome, expr, line),
+        ])
+    }
+
+    fn propagate(&mut self, completion: LocalSlot, line: u32) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut out = self.close_expression_owned(completion, line)?;
+        out.extend(self.replace_outcome(var(completion), line)?);
+        out.push(assign(self.exited, int(1), line));
+        if let Some(frame) = self.loops.last() {
+            out.push(assign(frame.break_flag, int(1), line));
+        }
+        out.push(CoreStmt::Break { line });
+        Ok(out)
+    }
+
+    fn finish_guest(
+        &mut self,
+        completion: LocalSlot,
+        dest: Option<&Place>,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let ok = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let else_branch = self.propagate(completion, line)?;
+        let mut then_branch = Vec::new();
+        if let Some(dest) = dest {
+            let first = self.host_call(
+                call_runtime::FIRST,
+                vec![var(completion)],
+                &[call_runtime::completion_type()],
+                line,
+            )?;
+            then_branch.extend(self.install(dest, first, line)?);
+        }
+        let close = self.host_call(
+            call_runtime::COMPLETION_CLOSE,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        then_branch.push(assign(self.discard, close, line));
+        Ok(vec![CoreStmt::IfElse {
+            condition: ok,
+            then_branch,
+            else_branch,
+            line,
+        }])
+    }
+
+    fn finish_compare_guest(
+        &mut self,
+        completion: LocalSlot,
+        dest: &Place,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let ok = self.host_call(
+            call_runtime::IS_OK,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let clen = self.host_call(
+            call_runtime::COMPLETION_LEN,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        let else_branch = self.propagate(completion, line)?;
+        let discard = self.discard;
+        let outcome = self.outcome;
+        let method = self.alloc("$cmp_method")?;
+        let lhs = self.alloc("$cmp_lhs")?;
+        let rhs = self.alloc("$cmp_rhs")?;
+        let negate = self.alloc("$cmp_negate")?;
+        let raw_method = self.host_call(
+            call_runtime::COMPLETION_AT,
+            vec![var(completion), int(0)],
+            &[call_runtime::completion_type(), TypeSchema::Int],
+            line,
+        )?;
+        let raw_lhs = self.host_call(
+            call_runtime::COMPLETION_AT,
+            vec![var(completion), int(1)],
+            &[call_runtime::completion_type(), TypeSchema::Int],
+            line,
+        )?;
+        let raw_rhs = self.host_call(
+            call_runtime::COMPLETION_AT,
+            vec![var(completion), int(2)],
+            &[call_runtime::completion_type(), TypeSchema::Int],
+            line,
+        )?;
+        let raw_negate = self.host_call(
+            call_runtime::COMPLETION_AT,
+            vec![var(completion), int(3)],
+            &[call_runtime::completion_type(), TypeSchema::Int],
+            line,
+        )?;
+        let mut meta_branch = vec![
+            self.let_typed(method, value_schema(), raw_method, line),
+            self.let_typed(lhs, value_schema(), raw_lhs, line),
+            self.let_typed(rhs, value_schema(), raw_rhs, line),
+            self.let_typed(negate, value_schema(), raw_negate, line),
+        ];
+        let close_meta = self.host_call(
+            call_runtime::COMPLETION_CLOSE,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        meta_branch.push(assign(discard, close_meta, line));
+        self.scratch.completion_live.remove(&completion);
+        self.forget_owned(OwnedTransport::Completion(completion));
+        meta_branch.extend(self.meta_compare_result(
+            method,
+            lhs,
+            rhs,
+            negate,
+            Some(dest),
+            CompareErrorExit::Propagate,
+            discard,
+            outcome,
+            line,
+        )?);
+        for slot in [method, lhs, rhs, negate] {
+            meta_branch.extend(self.close_value_stmt(discard, slot, line)?);
+        }
         let first = self.host_call(
             call_runtime::FIRST,
             vec![var(completion)],
             &[call_runtime::completion_type()],
             line,
         )?;
-        then_branch.extend(self.install(dest, first, line)?);
+        let mut fast_branch = self.install(dest, first, line)?;
+        let close_fast = self.host_call(
+            call_runtime::COMPLETION_CLOSE,
+            vec![var(completion)],
+            &[call_runtime::completion_type()],
+            line,
+        )?;
+        fast_branch.push(assign(discard, close_fast, line));
+        let then_branch = vec![CoreStmt::IfElse {
+            condition: CoreExpr::Eq(Box::new(clen), Box::new(int(4))),
+            then_branch: meta_branch,
+            else_branch: fast_branch,
+            line,
+        }];
+        Ok(vec![CoreStmt::IfElse {
+            condition: ok,
+            then_branch,
+            else_branch,
+            line,
+        }])
     }
-    let close = self.host_call(
-        call_runtime::COMPLETION_CLOSE,
-        vec![var(completion)],
-        &[call_runtime::completion_type()],
-        line,
-    )?;
-    then_branch.push(assign(self.discard, close, line));
-    Ok(vec![CoreStmt::IfElse {
-        condition: ok,
-        then_branch,
-        else_branch,
-        line,
-    }])
-}
 
-fn finish_compare_guest(
-    &mut self,
-    completion: LocalSlot,
-    dest: &Place,
-    line: u32,
-) -> Result<Vec<CoreStmt>, ParseError> {
-    let ok = self.host_call(
-        call_runtime::IS_OK,
-        vec![var(completion)],
-        &[call_runtime::completion_type()],
-        line,
-    )?;
-    let clen = self.host_call(
-        call_runtime::COMPLETION_LEN,
-        vec![var(completion)],
-        &[call_runtime::completion_type()],
-        line,
-    )?;
-    let else_branch = self.propagate(completion, line)?;
-    let discard = self.discard;
-    let outcome = self.outcome;
-    let method = self.alloc("$cmp_method")?;
-    let lhs = self.alloc("$cmp_lhs")?;
-    let rhs = self.alloc("$cmp_rhs")?;
-    let negate = self.alloc("$cmp_negate")?;
-    let raw_method = self.host_call(
-        call_runtime::COMPLETION_AT,
-        vec![var(completion), int(0)],
-        &[call_runtime::completion_type(), TypeSchema::Int],
-        line,
-    )?;
-    let raw_lhs = self.host_call(
-        call_runtime::COMPLETION_AT,
-        vec![var(completion), int(1)],
-        &[call_runtime::completion_type(), TypeSchema::Int],
-        line,
-    )?;
-    let raw_rhs = self.host_call(
-        call_runtime::COMPLETION_AT,
-        vec![var(completion), int(2)],
-        &[call_runtime::completion_type(), TypeSchema::Int],
-        line,
-    )?;
-    let raw_negate = self.host_call(
-        call_runtime::COMPLETION_AT,
-        vec![var(completion), int(3)],
-        &[call_runtime::completion_type(), TypeSchema::Int],
-        line,
-    )?;
-    let mut meta_branch = vec![
-        self.let_typed(method, value_schema(), raw_method, line),
-        self.let_typed(lhs, value_schema(), raw_lhs, line),
-        self.let_typed(rhs, value_schema(), raw_rhs, line),
-        self.let_typed(negate, value_schema(), raw_negate, line),
-    ];
-    let close_meta = self.host_call(
-        call_runtime::COMPLETION_CLOSE,
-        vec![var(completion)],
-        &[call_runtime::completion_type()],
-        line,
-    )?;
-    meta_branch.push(assign(discard, close_meta, line));
-    self.scratch.completion_live.remove(&completion);
-    self.forget_owned(OwnedTransport::Completion(completion));
-    meta_branch.extend(self.meta_compare_result(
-        method,
-        lhs,
-        rhs,
-        negate,
-        Some(dest),
-        CompareErrorExit::Propagate,
-        discard,
-        outcome,
-        line,
-    )?);
-    for slot in [method, lhs, rhs, negate] {
-        meta_branch.extend(self.close_value_stmt(discard, slot, line)?);
-    }
-    let first = self.host_call(
-        call_runtime::FIRST,
-        vec![var(completion)],
-        &[call_runtime::completion_type()],
-        line,
-    )?;
-    let mut fast_branch = self.install(dest, first, line)?;
-    let close_fast = self.host_call(
-        call_runtime::COMPLETION_CLOSE,
-        vec![var(completion)],
-        &[call_runtime::completion_type()],
-        line,
-    )?;
-    fast_branch.push(assign(discard, close_fast, line));
-    let then_branch = vec![CoreStmt::IfElse {
-        condition: CoreExpr::Eq(Box::new(clen), Box::new(int(4))),
-        then_branch: meta_branch,
-        else_branch: fast_branch,
-        line,
-    }];
-    self.park_closed_completion(completion);
-    Ok(vec![CoreStmt::IfElse {
-        condition: ok,
-        then_branch,
-        else_branch,
-        line,
-    }])
-}
-
-fn cells_for(&self, span: Span) -> Vec<usize> {
-    self.cell_map
-        .iter()
-        .find(|(key, _)| *key == span)
-        .map(|(_, cells)| cells.clone())
-        .unwrap_or_default()
+    fn cells_for(&self, span: Span) -> Vec<usize> {
+        self.cell_map
+            .iter()
+            .find(|(key, _)| *key == span)
+            .map(|(_, cells)| cells.clone())
+            .unwrap_or_default()
     }
 
     fn binding_owned_by(&self, binding: usize, span: Span) -> bool {
@@ -7488,7 +7730,8 @@ fn cells_for(&self, span: Span) -> Vec<usize> {
 fn span_cell_plan(resolution: &Resolution, chunk: &Chunk) -> Vec<(Span, Vec<usize>)> {
     let mut spans = vec![chunk.span];
     collect_func_spans_block(&chunk.body, &mut spans);
-    let mut cells: Vec<(Span, Vec<usize>)> = spans.into_iter().map(|span| (span, Vec::new())).collect();
+    let mut cells: Vec<(Span, Vec<usize>)> =
+        spans.into_iter().map(|span| (span, Vec::new())).collect();
     for use_ in &resolution.uses {
         let Some(binding) = use_.binding else {
             continue;
@@ -7506,7 +7749,9 @@ fn span_cell_plan(resolution: &Resolution, chunk: &Chunk) -> Vec<(Span, Vec<usiz
             continue;
         }
         for (span, needed) in &mut cells {
-            if span_contains(*span, use_.span) && span_contains(owner, *span) && !needed.contains(&binding)
+            if span_contains(*span, use_.span)
+                && span_contains(owner, *span)
+                && !needed.contains(&binding)
             {
                 needed.push(binding);
             }
@@ -7547,7 +7792,9 @@ fn collect_func_spans_stmt(stmt: &Stmt, spans: &mut Vec<Span>) {
             collect_func_spans_block(body, spans);
             collect_func_spans_expr(until, spans);
         }
-        Stmt::If { arms, else_body, .. } => {
+        Stmt::If {
+            arms, else_body, ..
+        } => {
             for arm in arms {
                 collect_func_spans_expr(&arm.cond, spans);
                 collect_func_spans_block(&arm.body, spans);
@@ -7556,7 +7803,13 @@ fn collect_func_spans_stmt(stmt: &Stmt, spans: &mut Vec<Span>) {
                 collect_func_spans_block(body, spans);
             }
         }
-        Stmt::NumericFor { start, limit, step, body, .. } => {
+        Stmt::NumericFor {
+            start,
+            limit,
+            step,
+            body,
+            ..
+        } => {
             collect_func_spans_expr(start, spans);
             collect_func_spans_expr(limit, spans);
             if let Some(step) = step {
@@ -7581,13 +7834,19 @@ fn collect_func_spans_stmt(stmt: &Stmt, spans: &mut Vec<Span>) {
         }
         Stmt::CompoundAssign { value, .. } => collect_func_spans_expr(value, spans),
         Stmt::Call { call, .. } => collect_func_spans_expr(call, spans),
-        Stmt::Empty { .. } | Stmt::Label { .. } | Stmt::Goto { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        Stmt::Empty { .. }
+        | Stmt::Label { .. }
+        | Stmt::Goto { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. } => {}
     }
 }
 
 fn collect_func_spans_expr(expr: &Expr, spans: &mut Vec<Span>) {
     match expr {
-        Expr::Paren { inner, .. } | Expr::Unary { expr: inner, .. } => collect_func_spans_expr(inner, spans),
+        Expr::Paren { inner, .. } | Expr::Unary { expr: inner, .. } => {
+            collect_func_spans_expr(inner, spans)
+        }
         Expr::Binary { left, right, .. } => {
             collect_func_spans_expr(left, spans);
             collect_func_spans_expr(right, spans);
@@ -7598,7 +7857,12 @@ fn collect_func_spans_expr(expr: &Expr, spans: &mut Vec<Span>) {
                 collect_func_spans_expr(&step.expr, spans);
             }
         }
-        Expr::Ternary { cond, then_expr, else_expr, .. } => {
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
             collect_func_spans_expr(cond, spans);
             collect_func_spans_expr(then_expr, spans);
             collect_func_spans_expr(else_expr, spans);
@@ -7610,9 +7874,26 @@ fn collect_func_spans_expr(expr: &Expr, spans: &mut Vec<Span>) {
                     collect_func_spans_expr(key, spans);
                 }
                 if let ast::Suffix::Call { args, .. } | ast::Suffix::Method { args, .. } = step {
-                    if let ast::Args::List(list) = args {
-                        for expr in &list.exprs {
-                            collect_func_spans_expr(expr, spans);
+                    match args {
+                        ast::Args::List(list) => {
+                            for expr in &list.exprs {
+                                collect_func_spans_expr(expr, spans);
+                            }
+                        }
+                        ast::Args::String { .. } => {}
+                        ast::Args::Table { fields, .. } => {
+                            for field in fields {
+                                match field {
+                                    ast::Field::Item { value, .. }
+                                    | ast::Field::Name { value, .. } => {
+                                        collect_func_spans_expr(value, spans);
+                                    }
+                                    ast::Field::Index { key, value, .. } => {
+                                        collect_func_spans_expr(key, spans);
+                                        collect_func_spans_expr(value, spans);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -7646,13 +7927,18 @@ fn collect_func_spans_expr(expr: &Expr, spans: &mut Vec<Span>) {
 
 enum Address {
     Name(Place),
-    Cell { env: LocalSlot, cell: u32 },
+    Cell {
+        env: LocalSlot,
+        cell: u32,
+    },
     Field {
         receiver: Place,
         key: Place,
         span: Span,
     },
-    Global { key: Place },
+    Global {
+        key: Place,
+    },
 }
 
 fn step_nav(step: &ast::Suffix) -> bool {
@@ -7807,11 +8093,27 @@ fn stmt_span(stmt: &Stmt) -> Span {
 }
 
 fn analysis_error(error: AnalysisError) -> ParseError {
-    ParseError::at_line(error.physical_line as usize, error.message)
+    ParseError {
+        line: error.physical_line as usize,
+        message: error.message,
+        span: Some(vm::Span::new(
+            0,
+            error.span.start as usize,
+            error.span.end as usize,
+        )),
+        code: None,
+    }
 }
 
 fn fail(source: &str, span: Span, message: impl Into<String>) -> ParseError {
-    ParseError::at_line(line_of(source, span) as usize, message.into())
+    let lo = (span.start as usize).min(source.len());
+    let hi = (span.end as usize).clamp(lo, source.len());
+    ParseError {
+        line: line_of(source, span) as usize,
+        message: message.into(),
+        span: Some(vm::Span::new(0, lo, hi)),
+        code: None,
+    }
 }
 
 fn line_of(source: &str, span: Span) -> u32 {
@@ -7895,4 +8197,356 @@ fn stdlib_op_for(kind: &str) -> Option<i64> {
         "math.tanh" => stdlib_runtime::OP_MATH_TANH,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod feature_exit_stage_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn exclusive_stage_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        loop {
+            let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = root.join(format!("{label}-{}-{ticket}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("claim {label} dir: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn obs6_bad_lower_fixture_passes_admit_unit_and_fails_in_probe_module_cost() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/luajit/feature_exit/deferred_lowering_failure/lib/bad_lower.lua");
+        let source = std::fs::read_to_string(&path).expect("read bad_lower.lua");
+
+        // Stage 1: real lexer + parser + resolver analysis must succeed.
+        let unit = analysis::analyze(&source)
+            .expect("bad_lower.lua must pass lexer, parser, and resolver analysis");
+        assert!(
+            unit.resolution().errors.is_empty(),
+            "bad_lower.lua must have zero resolver errors: {:?}",
+            unit.resolution().errors
+        );
+        assert!(
+            unit.resolution().limits.is_empty(),
+            "bad_lower.lua must have zero lexical limit errors: {:?}",
+            unit.resolution().limits
+        );
+
+        // Stage 2: real production admit_unit must accept the analyzed unit.
+        admit_unit(&source, &unit).expect("bad_lower.lua must pass production admit_unit");
+
+        // Stage 3: real production Lowerer::probe_module_cost must reject it in lowering.
+        let catalog = host_owner::value_catalog().expect("value catalog");
+        let table_catalog = host_owner::table_catalog().expect("table catalog");
+        let call_catalog = host_owner::call_catalog().expect("call catalog");
+        let mut shared_calls = Vec::new();
+        let err = Lowerer::probe_module_cost(
+            &source,
+            &unit,
+            catalog,
+            table_catalog,
+            call_catalog,
+            &mut shared_calls,
+        )
+        .expect_err("bad_lower.lua must fail specifically in Lowerer::probe_module_cost");
+        assert!(
+            err.message
+                .contains("number literal is not a Lua number: 1LL"),
+            "unexpected probe_module_cost error: {err:?}"
+        );
+        println!(
+            "OBS6_STAGE_PROOF: analyze=ok admit_unit=ok probe_module_cost_err=line {}: {}",
+            err.line, err.message
+        );
+    }
+
+    #[test]
+    fn obs7_near_limit_module_set_measures_real_lowering_budget_and_env_discovery() {
+        let mut module = String::from("local base = 1\n");
+        for i in 0..32 {
+            module.push_str(&format!("local b{i} = {i}\n"));
+        }
+        module.push_str("local function calc(x)\n  return base + b0 + b28 + x\nend\nreturn { calc = calc, base = base }\n");
+        let module = module.as_str();
+
+        let measure_entry = |label: &str, entry_source: &str, module_count: usize| {
+            let root = exclusive_stage_dir(label);
+            let lib_dir = root.join("lib");
+            std::fs::create_dir_all(&lib_dir).expect("create lib dir");
+            for index in 0..module_count {
+                std::fs::write(lib_dir.join(format!("m{index}.lua")), module)
+                    .expect("write module");
+            }
+            let entry_path = root.join("main.lua");
+            std::fs::write(&entry_path, entry_source).expect("write entry");
+
+            let unit = analysis::analyze(entry_source).expect("analyze entry");
+            admit_unit(entry_source, &unit).expect("admit entry");
+            let reaches_globals = chunk_reaches_standard_globals(entry_source, unit.resolution());
+            let scan = if reaches_globals {
+                scan_lua_modules(&root, &entry_path)
+            } else {
+                ModuleScan::default()
+            };
+            let prepared = prepare_modules(&scan);
+            let catalog = host_owner::value_catalog().expect("value catalog");
+            let table_catalog = host_owner::table_catalog().expect("table catalog");
+            let call_catalog = host_owner::call_catalog().expect("call catalog");
+            let mut shared_calls = Vec::new();
+            let mut per_module_probe = Vec::new();
+            for item in &prepared {
+                if let Some(mod_unit) = item.unit.as_ref() {
+                    let cost = Lowerer::probe_module_cost(
+                        item.source,
+                        mod_unit,
+                        Arc::clone(&catalog),
+                        Arc::clone(&table_catalog),
+                        Arc::clone(&call_catalog),
+                        &mut shared_calls,
+                    )
+                    .expect("module must lower");
+                    per_module_probe.push(cost);
+                }
+            }
+            let mut lower = Lowerer::new(
+                entry_source,
+                unit.resolution(),
+                catalog,
+                table_catalog,
+                call_catalog,
+            )
+            .expect("lowerer new");
+            let ir = lower
+                .finish(unit.chunk(), &prepared, &scan.exclusions)
+                .expect("lower finish");
+            let final_logical = lower.local_total;
+            assert_eq!(
+                ir.locals, final_logical,
+                "FrontendIr.locals must match Lowerer.local_total"
+            );
+            let core_frame = if reaches_globals {
+                let compiled = vm::compile_source_file_with_options(
+                    &entry_path,
+                    pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+                )
+                .expect("entry must compile through Core");
+                let root_slots = compiled.program.local_count;
+                assert_eq!(
+                    compiled.locals, root_slots,
+                    "{label}: CompiledProgram.locals must match Program.local_count"
+                );
+                let max_proto_slots = compiled
+                    .program
+                    .callable_prototypes
+                    .iter()
+                    .map(|proto| proto.frame_local_count)
+                    .max()
+                    .unwrap_or(0);
+                Some((root_slots, max_proto_slots))
+            } else {
+                None
+            };
+            (
+                reaches_globals,
+                per_module_probe,
+                lower.last_catalog_pre_local_total,
+                lower.last_catalog_peak_checked_local_total,
+                lower.last_catalog_post_local_total,
+                lower.last_catalog_over_budget,
+                final_logical,
+                lower.last_catalog_retained_modules,
+                lower.last_catalog_deferred_failures,
+                core_frame,
+            )
+        };
+
+        let (g_reaches, g_probes, g_pre, g_peak, g_post, g_over, g_final, _g_ret, _g_def, _g_frame) =
+            measure_entry(
+                "lua-stage-obs7-g",
+                "local escaped = _G\nreturn escaped\n",
+                4,
+            );
+        let (
+            env_reaches,
+            env_probes,
+            env_pre,
+            env_peak,
+            env_post,
+            env_over,
+            env_final,
+            _env_ret,
+            _env_def,
+            _env_frame,
+        ) = measure_entry(
+            "lua-stage-obs7-env",
+            "local escaped = _ENV\nreturn escaped\n",
+            4,
+        );
+        let (
+            shadow_reaches,
+            shadow_probes,
+            shadow_pre,
+            shadow_peak,
+            shadow_post,
+            shadow_over,
+            shadow_final,
+            _shadow_ret,
+            _shadow_def,
+            _shadow_frame,
+        ) = measure_entry(
+            "lua-stage-obs7-shadow",
+            "local _G = { local_only = 1 }\nlocal _ENV = { local_only = 2 }\nreturn _G.local_only, _ENV.local_only\n",
+            4,
+        );
+        println!(
+            "OBS7_BUDGET_PROOF: budget={} g=(reaches={}, probes={:?}, pre_catalog={}, peak_checked={}, margin={}, post_catalog={}, over_budget={}, final_logical={}) env=(reaches={}, probes={:?}, pre_catalog={}, peak_checked={}, margin={}, post_catalog={}, over_budget={}, final_logical={}) shadow=(reaches={}, probes={:?}, pre_catalog={}, peak_checked={}, post_catalog={}, over_budget={}, final_logical={})",
+            MODULE_LOCAL_BUDGET,
+            g_reaches,
+            g_probes,
+            g_pre,
+            g_peak,
+            MODULE_LOCAL_BUDGET - g_peak,
+            g_post,
+            g_over,
+            g_final,
+            env_reaches,
+            env_probes,
+            env_pre,
+            env_peak,
+            MODULE_LOCAL_BUDGET - env_peak,
+            env_post,
+            env_over,
+            env_final,
+            shadow_reaches,
+            shadow_probes,
+            shadow_pre,
+            shadow_peak,
+            shadow_post,
+            shadow_over,
+            shadow_final,
+        );
+        assert!(g_reaches, "escaped _G must reach standard globals");
+        assert!(env_reaches, "unshadowed _ENV must reach standard globals");
+        assert!(
+            !shadow_reaches,
+            "lexical _G/_ENV shadowing must not trigger catalog"
+        );
+        assert_eq!(g_probes.len(), 4);
+        assert_eq!(env_probes.len(), 4);
+        assert!(shadow_probes.is_empty());
+        assert!(
+            !g_over && !env_over && !shadow_over,
+            "all 4 modules must be accepted without over-budget deferral"
+        );
+        // Real charge includes entry + catalog setup overhead (`pre_catalog > 0`),
+        // approaches the unchanged 176 cap within an explicit small margin (<= 12),
+        // and a 5th identical module would immediately exceed MODULE_LOCAL_BUDGET.
+        assert!(g_pre > 0 && env_pre == g_pre);
+        assert!(g_peak <= MODULE_LOCAL_BUDGET && MODULE_LOCAL_BUDGET - g_peak <= 12);
+        assert!(env_peak <= MODULE_LOCAL_BUDGET && MODULE_LOCAL_BUDGET - env_peak <= 12);
+        assert!(g_post <= MODULE_LOCAL_BUDGET && env_post == g_post);
+        assert!(
+            g_post + g_probes[0] > MODULE_LOCAL_BUDGET,
+            "4-module fixture must be maximal under budget {MODULE_LOCAL_BUDGET}: post={g_post}, next_probe={}",
+            g_probes[0]
+        );
+        assert!(shadow_post == 0 && shadow_final < g_final && shadow_final < env_final);
+
+        // 5-module over-budget refusal proof for both `_G` and `_ENV`:
+        // exercises the real `checked > MODULE_LOCAL_BUDGET` refusal branch in
+        // `build_require_tables`, verifies the first 4 modules are retained, the
+        // 5th module is recorded as a deferred failure, `last_catalog_over_budget`
+        // is true, and the final Core physical frame stays within 256 slots.
+        const SHORT_OPERAND_LIMIT: usize = (u8::MAX as usize) + 1;
+        let expected_retained = vec![
+            "lib/m0.lua".to_string(),
+            "lib/m1.lua".to_string(),
+            "lib/m2.lua".to_string(),
+            "lib/m3.lua".to_string(),
+        ];
+        for (tag, entry_source) in [
+            ("g5", "local escaped = _G\nreturn escaped\n"),
+            ("env5", "local escaped = _ENV\nreturn escaped\n"),
+        ] {
+            let (
+                reaches,
+                probes,
+                pre,
+                peak,
+                post,
+                over,
+                final_logical,
+                retained,
+                deferred,
+                core_frame,
+            ) = measure_entry(&format!("lua-stage-obs7-{tag}"), entry_source, 5);
+            let (root_slots, max_proto_slots) =
+                core_frame.expect("5-module entry must compile through Core");
+            println!(
+                "OBS7_FIVE_MODULE_REFUSAL_PROOF: tag={} budget={} reaches={} probes={:?} pre_catalog={} peak_checked={} post_catalog={} over_budget={} retained={:?} deferred_modules={:?} final_logical={} core_root_slots={} core_max_proto_slots={} short_operand_limit={}",
+                tag,
+                MODULE_LOCAL_BUDGET,
+                reaches,
+                probes,
+                pre,
+                peak,
+                post,
+                over,
+                retained,
+                deferred.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+                final_logical,
+                root_slots,
+                max_proto_slots,
+                SHORT_OPERAND_LIMIT,
+            );
+            assert!(reaches, "{tag}: entry must reach standard globals");
+            assert_eq!(probes.len(), 5, "{tag}: all 5 modules must be probed");
+            assert!(
+                over,
+                "{tag}: 5th module must trigger last_catalog_over_budget == true"
+            );
+            assert!(
+                peak > MODULE_LOCAL_BUDGET,
+                "{tag}: 5th module checked local total must exceed {MODULE_LOCAL_BUDGET}, got {peak}"
+            );
+            assert!(
+                post <= MODULE_LOCAL_BUDGET,
+                "{tag}: post-catalog local total must remain <= {MODULE_LOCAL_BUDGET}, got {post}"
+            );
+            assert_eq!(
+                retained, expected_retained,
+                "{tag}: first 4 modules must still be retained when 5th is refused"
+            );
+            assert_eq!(
+                deferred.len(),
+                1,
+                "{tag}: exactly the 5th module must be recorded as a deferred failure: {deferred:?}"
+            );
+            assert_eq!(deferred[0].0, "lib/m4.lua");
+            assert!(
+                deferred[0]
+                    .1
+                    .contains("module catalog local budget exhausted"),
+                "{tag}: deferred failure detail must record budget exhaustion, got: {}",
+                deferred[0].1
+            );
+            assert!(
+                root_slots <= SHORT_OPERAND_LIMIT && root_slots <= vm::MAX_FRAME_LOCAL_COUNT,
+                "{tag}: final Core root physical frame must stay <= {SHORT_OPERAND_LIMIT}, got {root_slots}"
+            );
+            assert!(
+                max_proto_slots <= SHORT_OPERAND_LIMIT
+                    && max_proto_slots <= vm::MAX_FRAME_LOCAL_COUNT,
+                "{tag}: final Core prototype physical frame must stay <= {SHORT_OPERAND_LIMIT}, got {max_proto_slots}"
+            );
+        }
+    }
 }

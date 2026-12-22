@@ -160,6 +160,8 @@ impl<'a> Execution<'a> {
         let aot = cfg.aot || cfg.aot_dump || cfg.aot_save.is_some();
         let error = if cfg.max_call_depth == Some(0) {
             "--max-call-depth must be greater than zero"
+        } else if cfg.fuel == Some(0) {
+            "--fuel must be greater than zero"
         } else if cfg.jit_dump_no_code && !cfg.jit_dump {
             "--jit-dump-no-code requires --jit-dump or --dump-jit"
         } else if cfg.fuel.is_some() && cfg.epoch_deadline.is_some() {
@@ -243,7 +245,11 @@ impl<'a> Execution<'a> {
         } else {
             None
         };
-        run_vm_loop(&mut guest, debugger.as_mut(), self.fuel)?;
+        let is_lua = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"));
+        run_vm_loop(&mut guest, debugger.as_mut(), self.fuel, is_lua)?;
         if let Some(path) = self.record {
             let recording = debugger
                 .as_mut()
@@ -314,14 +320,20 @@ fn run_vm_loop(
     guest: &mut Vm,
     mut debugger: Option<&mut Debugger>,
     fuel: Option<u64>,
+    is_lua: bool,
 ) -> Result<(), io::Error> {
     loop {
         match LuaCollection::run_vm(guest, debugger.as_deref_mut())
             .map_err(|e| render(guest, &e))?
         {
             VmStatus::Halted => {
-                let values = LuaCollection::product_values(guest).map_err(|error| render(guest, &error))?;
-                println!("vm halted\nstack: {values:?}");
+                if is_lua {
+                    let values = LuaCollection::product_values(guest)
+                        .map_err(|error| render(guest, &error))?;
+                    println!("vm halted\nstack: {values:?}");
+                } else {
+                    println!("vm halted\nstack: {:?}", guest.stack());
+                }
                 return Ok(());
             }
             VmStatus::Yielded => match guest.last_yield_reason() {

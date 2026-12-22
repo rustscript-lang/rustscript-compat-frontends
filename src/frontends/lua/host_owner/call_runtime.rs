@@ -217,7 +217,10 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
     vec![
         HostFunctionSchema::with_return(
             PUBLISH,
-            vec![HostParamSchema::value("callee", HostTypeSchema::Unknown), borrowed("env", env.clone())],
+            vec![
+                HostParamSchema::value("callee", HostTypeSchema::Unknown),
+                borrowed("env", env.clone()),
+            ],
             value.clone(),
         ),
         HostFunctionSchema::with_return(
@@ -232,13 +235,19 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
         ),
         HostFunctionSchema::with_return(
             PUSH_RECEIVER,
-            vec![borrowed("pack", pack.clone()), borrowed("value", value.clone())],
+            vec![
+                borrowed("pack", pack.clone()),
+                borrowed("value", value.clone()),
+            ],
             HostTypeSchema::Null,
         ),
         HostFunctionSchema::with_return(PACK_NEW, Vec::new(), pack.clone()),
         HostFunctionSchema::with_return(
             PACK_PUSH,
-            vec![borrowed("pack", pack.clone()), borrowed("value", value.clone())],
+            vec![
+                borrowed("pack", pack.clone()),
+                borrowed("value", value.clone()),
+            ],
             HostTypeSchema::Null,
         ),
         HostFunctionSchema::with_return(
@@ -369,11 +378,7 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
             vec![borrowed("value", value.clone())],
             env.clone(),
         ),
-        HostFunctionSchema::with_return(
-            ENV_PIN,
-            vec![borrowed("env", env)],
-            HostTypeSchema::Null,
-        ),
+        HostFunctionSchema::with_return(ENV_PIN, vec![borrowed("env", env)], HostTypeSchema::Null),
         HostFunctionSchema::with_return(
             PACK_PIN,
             vec![borrowed("pack", pack.clone())],
@@ -394,12 +399,18 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
         ),
         HostFunctionSchema::with_return(
             PACK_CONCAT,
-            vec![borrowed("dest", pack.clone()), borrowed("src", pack.clone())],
+            vec![
+                borrowed("dest", pack.clone()),
+                borrowed("src", pack.clone()),
+            ],
             HostTypeSchema::Null,
         ),
         HostFunctionSchema::with_return(
             APPEND_OK,
-            vec![borrowed("dest", pack.clone()), borrowed("completion", completion.clone())],
+            vec![
+                borrowed("dest", pack.clone()),
+                borrowed("completion", completion.clone()),
+            ],
             HostTypeSchema::Null,
         ),
         HostFunctionSchema::with_return(
@@ -431,7 +442,10 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
         ),
         HostFunctionSchema::with_return(
             GUEST_GET,
-            vec![borrowed("receiver", value.clone()), borrowed("key", value.clone())],
+            vec![
+                borrowed("receiver", value.clone()),
+                borrowed("key", value.clone()),
+            ],
             completion.clone(),
         ),
         HostFunctionSchema::with_return(
@@ -445,7 +459,10 @@ pub(crate) fn specs() -> Vec<HostFunctionSchema> {
         ),
         HostFunctionSchema::with_return(
             RESOLVE_GUEST,
-            vec![borrowed("value", value.clone()), borrowed("label", value.clone())],
+            vec![
+                borrowed("value", value.clone()),
+                borrowed("label", value.clone()),
+            ],
             completion.clone(),
         ),
         HostFunctionSchema::with_return(
@@ -608,11 +625,7 @@ fn dispatch(name: &str, call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> 
         OK_ONE => {
             let (payload, hold) = owned_payload(call, 0)?;
             let holds: Vec<Hold> = hold.into_iter().collect();
-            match issue_owned_completion(
-                call,
-                CompletionKind::Ok(vec![payload]),
-                holds.clone(),
-            ) {
+            match issue_owned_completion(call, CompletionKind::Ok(vec![payload]), holds.clone()) {
                 Ok(raw) => Ok(Value::Int(raw)),
                 Err(error) => {
                     release_new(call.vm(), &holds);
@@ -709,7 +722,10 @@ fn require_bridge(program: &vm::Program, callable: &vm::CallableValue) -> Result
     if callable.kind != CallableKind::FunctionItem {
         return Err(super::fault("lua call bridge kind is not a function item"));
     }
-    let Some(prototype) = program.callable_prototypes.get(callable.prototype_id as usize) else {
+    let Some(prototype) = program
+        .callable_prototypes
+        .get(callable.prototype_id as usize)
+    else {
         return Err(super::fault("lua call bridge prototype is absent"));
     };
     if prototype.kind != CallableKind::FunctionItem {
@@ -718,13 +734,17 @@ fn require_bridge(program: &vm::Program, callable: &vm::CallableValue) -> Result
         ));
     }
     let CallableTarget::ScriptFunction(function) = prototype.target else {
-        return Err(super::fault("lua call bridge target is not a script function"));
+        return Err(super::fault(
+            "lua call bridge target is not a script function",
+        ));
     };
     if program.script_functions.get(function as usize).is_none() {
         return Err(super::fault("lua call bridge script function is absent"));
     }
     if prototype.arity != 2 || prototype.parameter_slots.len() != 2 {
-        return Err(super::fault("lua call bridge signature is not env plus pack"));
+        return Err(super::fault(
+            "lua call bridge signature is not env plus pack",
+        ));
     }
     if !prototype.capture_source_slots.is_empty()
         || !prototype.capture_slots.is_empty()
@@ -1005,7 +1025,9 @@ fn first(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let payload = match completion_kind(call, 0)? {
         CompletionKind::Ok(values) => values.first().cloned(),
         CompletionKind::Err(_) => {
-            return Err(super::fault("lua completion first requires an ok completion"));
+            return Err(super::fault(
+                "lua completion first requires an ok completion",
+            ));
         }
     };
     match payload {
@@ -1016,7 +1038,9 @@ fn first(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
 
 fn error_object(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let CompletionKind::Err(payload) = completion_kind(call, 0)? else {
-        return Err(super::fault("lua completion error object requires an error completion"));
+        return Err(super::fault(
+            "lua completion error object requires an error completion",
+        ));
     };
     issue_copy(call, payload)
 }
@@ -1028,7 +1052,8 @@ fn raise(call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> {
     };
     let text = guest_display(&payload);
     let object = issue_copy(call, payload)?;
-    let handle = ResourceHandle::from_raw(object as u64).map_err(|error| super::fault(error.to_string()))?;
+    let handle =
+        ResourceHandle::from_raw(object as u64).map_err(|error| super::fault(error.to_string()))?;
     park_fault(call.vm(), handle)?;
     let _ = take_completion(call, raw);
     Err(VmError::HostError(format!("lua guest: {text}")))
@@ -1051,7 +1076,10 @@ fn completion_close(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
     take_completion(call, raw)
 }
 
-fn owned_payload(call: &mut OwnedHostCall<'_>, index: usize) -> Result<(Payload, Option<Hold>), VmError> {
+fn owned_payload(
+    call: &mut OwnedHostCall<'_>,
+    index: usize,
+) -> Result<(Payload, Option<Hold>), VmError> {
     let payload = value_carrier::borrow_payload(call, index).map_err(super::fault)?;
     let hold = hold_of(&payload);
     if let Some(hold) = hold {
@@ -1116,7 +1144,9 @@ fn release_hold(vm: &mut Vm, hold: Hold) -> Result<(), VmError> {
 fn raw_arg(call: &OwnedHostCall<'_>, index: usize) -> Result<i64, VmError> {
     match call.arg(index) {
         Some(Value::Int(raw)) if *raw > 0 => Ok(*raw),
-        _ => Err(super::fault("lua call transport argument is not a positive handle")),
+        _ => Err(super::fault(
+            "lua call transport argument is not a positive handle",
+        )),
     }
 }
 
@@ -1174,7 +1204,8 @@ fn note_completion(call: &mut OwnedHostCall<'_>, handle: ResourceHandle) -> Resu
 }
 
 fn take_pack(call: &mut OwnedHostCall<'_>, raw: i64) -> Result<(), VmError> {
-    let handle = ResourceHandle::from_raw(raw as u64).map_err(|error| super::fault(error.to_string()))?;
+    let handle =
+        ResourceHandle::from_raw(raw as u64).map_err(|error| super::fault(error.to_string()))?;
     let taken = call
         .vm()
         .host_context()
@@ -1186,7 +1217,8 @@ fn take_pack(call: &mut OwnedHostCall<'_>, raw: i64) -> Result<(), VmError> {
 }
 
 fn take_completion(call: &mut OwnedHostCall<'_>, raw: i64) -> Result<(), VmError> {
-    let handle = ResourceHandle::from_raw(raw as u64).map_err(|error| super::fault(error.to_string()))?;
+    let handle =
+        ResourceHandle::from_raw(raw as u64).map_err(|error| super::fault(error.to_string()))?;
     let taken = call
         .vm()
         .host_context()
@@ -1324,7 +1356,9 @@ fn env_close(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
 fn env_of(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let payload = value_carrier::borrow_payload(call, 0).map_err(super::fault)?;
     let Payload::Closure { closure } = payload else {
-        return Err(super::fault("lua call environment requires a function value"));
+        return Err(super::fault(
+            "lua call environment requires a function value",
+        ));
     };
     let mut host = call.vm().host_context();
     let _ = super::runtime_collection(&mut host)?;
@@ -1358,12 +1392,17 @@ fn cell_index(call: &OwnedHostCall<'_>, index: usize) -> Result<u32, VmError> {
     }
 }
 
-fn payload_of_cell(heap: &heap::LuaHeap, cell: heap::UpvalueRef) -> Result<Payload, heap::HeapError> {
+fn payload_of_cell(
+    heap: &heap::LuaHeap,
+    cell: heap::UpvalueRef,
+) -> Result<Payload, heap::HeapError> {
     match heap.current_edge(cell)? {
         None => Ok(Payload::Nil),
         Some(heap::CellValue::Scalar(Value::Bool(value))) => Ok(Payload::Bool(value)),
         Some(heap::CellValue::Scalar(Value::Float(value))) => Ok(Payload::Number(value.to_bits())),
-        Some(heap::CellValue::Scalar(Value::Bytes(value))) => Ok(Payload::Bytes(value.as_ref().to_vec())),
+        Some(heap::CellValue::Scalar(Value::Bytes(value))) => {
+            Ok(Payload::Bytes(value.as_ref().to_vec()))
+        }
         Some(heap::CellValue::Scalar(Value::String(value))) => {
             Ok(Payload::Bytes(value.as_bytes().to_vec()))
         }
@@ -1396,7 +1435,9 @@ fn write_cell(
         }
         Payload::Table { table, .. } => heap.write_upvalue_production(cell, *table),
         Payload::Closure { closure } => heap.write_closure_upvalue_production(cell, *closure),
-        Payload::Userdata { userdata, .. } => heap.write_userdata_upvalue_production(cell, *userdata),
+        Payload::Userdata { userdata, .. } => {
+            heap.write_userdata_upvalue_production(cell, *userdata)
+        }
     }
 }
 
@@ -1420,7 +1461,8 @@ fn note_env(call: &mut OwnedHostCall<'_>, handle: ResourceHandle) -> Result<(), 
 }
 
 fn take_env(call: &mut OwnedHostCall<'_>, raw: i64) -> Result<(), VmError> {
-    let handle = ResourceHandle::from_raw(raw as u64).map_err(|error| super::fault(error.to_string()))?;
+    let handle =
+        ResourceHandle::from_raw(raw as u64).map_err(|error| super::fault(error.to_string()))?;
     let taken = call
         .vm()
         .host_context()
@@ -1500,7 +1542,9 @@ struct BuiltinCache {
 
 impl Default for BuiltinCache {
     fn default() -> Self {
-        Self { installed: [None; 6] }
+        Self {
+            installed: [None; 6],
+        }
     }
 }
 
@@ -1554,8 +1598,16 @@ fn extend_dest_pack(
     let borrowed = host
         .borrow_resource_with_key::<PackCarrier>(dest, &PackCarrier::key())
         .map_err(|error| error.to_string())?;
-    borrowed.get().holds.borrow_mut().extend(holds.iter().copied());
-    borrowed.get().values.borrow_mut().extend(values.iter().cloned());
+    borrowed
+        .get()
+        .holds
+        .borrow_mut()
+        .extend(holds.iter().copied());
+    borrowed
+        .get()
+        .values
+        .borrow_mut()
+        .extend(values.iter().cloned());
     Ok(())
 }
 
@@ -1611,7 +1663,9 @@ fn pack_concat(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
 fn append_ok(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
     let dest = handle_arg(call, 0)?;
     let CompletionKind::Ok(values) = completion_kind(call, 1)? else {
-        return Err(super::fault("lua pack append requires a success completion"));
+        return Err(super::fault(
+            "lua pack append requires a success completion",
+        ));
     };
     let holds = retain_values(call.vm(), &values)?;
     if let Err(message) = extend_dest_pack(call, dest, &values, &holds) {
@@ -1651,7 +1705,11 @@ fn issue_unnoted_completion(
     Ok(created.handle().raw() as i64)
 }
 
-fn ok_payload(call: &mut OwnedHostCall<'_>, payload: Payload, already_held: bool) -> Result<i64, VmError> {
+fn ok_payload(
+    call: &mut OwnedHostCall<'_>,
+    payload: Payload,
+    already_held: bool,
+) -> Result<i64, VmError> {
     let hold = hold_of(&payload);
     if let Some(hold) = hold {
         if !already_held {
@@ -1678,7 +1736,10 @@ fn fail_message(call: &mut OwnedHostCall<'_>, message: String) -> Result<i64, Vm
     )
 }
 
-fn finish_semantic(call: &mut OwnedHostCall<'_>, result: Result<Payload, String>) -> Result<i64, VmError> {
+fn finish_semantic(
+    call: &mut OwnedHostCall<'_>,
+    result: Result<Payload, String>,
+) -> Result<i64, VmError> {
     match result {
         Ok(payload) => ok_payload(call, payload, false),
         Err(message) if value_carrier::is_guest_message(&message) => fail_message(call, message),
@@ -1999,12 +2060,43 @@ fn guest_collect(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     }
 }
 
+fn ok_packed_table(
+    call: &mut OwnedHostCall<'_>,
+    txn: table_runtime::PackTableTransaction,
+) -> Result<i64, VmError> {
+    let payload = txn.payload();
+    let holds = vec![Hold::Table(txn.table())];
+    let created = match call.vm().host_context().push_resource(CompletionCarrier {
+        kind: RefCell::new(CompletionKind::Ok(vec![payload])),
+        holds: RefCell::new(holds),
+    }) {
+        Ok(created) => created,
+        Err(error) => {
+            txn.rollback(call.vm());
+            return Err(super::fault(error.to_string()));
+        }
+    };
+    let handle = created.handle();
+    if let Err(error) = note_completion(call, handle) {
+        let _ = call
+            .vm()
+            .host_context()
+            .take_owned::<CompletionCarrier>(handle);
+        forget_completion(call.vm(), handle);
+        txn.rollback(call.vm());
+        return Err(error);
+    }
+    txn.commit(call.vm());
+    Ok(handle.raw() as i64)
+}
+
 fn stdlib_call(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let op = wide_int(call, 0)?;
     let values = cloned_pack(call, 1)?;
     match super::stdlib_runtime::dispatch(call.vm(), op, &values)? {
         super::stdlib_runtime::StdlibResult::Ok(out) => ok_values(call, out),
         super::stdlib_runtime::StdlibResult::OkHeld(payload) => ok_payload(call, payload, true),
+        super::stdlib_runtime::StdlibResult::OkPacked(txn) => ok_packed_table(call, txn),
         super::stdlib_runtime::StdlibResult::Err(message) => fail_message(call, message),
     }
 }
@@ -2219,9 +2311,10 @@ pub(crate) fn expand_root(vm: &mut Vm, value: &Value) -> Result<Option<Vec<Paylo
         .map_err(|error| super::fault(error.to_string()))?;
     match &*borrowed.get().kind.borrow() {
         CompletionKind::Ok(values) => Ok(Some(values.clone())),
-        CompletionKind::Err(payload) => {
-            Err(VmError::HostError(format!("lua guest: {}", guest_display(payload))))
-        }
+        CompletionKind::Err(payload) => Err(VmError::HostError(format!(
+            "lua guest: {}",
+            guest_display(payload)
+        ))),
     }
 }
 
@@ -2474,7 +2567,12 @@ pub(crate) fn drain_finalizer_error_diagnostics(vm: &mut Vm) -> DetachedFinalize
             let evicted = std::mem::take(&mut log.evicted_records);
             let dropped_over = std::mem::take(&mut log.dropped_oversized);
             let dropped_unret = std::mem::take(&mut log.dropped_unretainable);
-            (log.records.drain(..).collect::<Vec<_>>(), evicted, dropped_over, dropped_unret)
+            (
+                log.records.drain(..).collect::<Vec<_>>(),
+                evicted,
+                dropped_over,
+                dropped_unret,
+            )
         })
         .unwrap_or_else(|| (Vec::new(), 0, 0, 0));
     let mut detached = Vec::with_capacity(entries.len());
@@ -2523,7 +2621,8 @@ fn build_finalizer_pack(
         heap::PendingFinalizerAction::Closure(closure) => (closure, vec![ud_payload]),
         heap::PendingFinalizerAction::TableCall { receiver, call } => {
             let rec_token = heap::with_heap(&mut host, |heap| heap.bound_token(receiver))
-                .map_err(|error| super::fault(error.to_string()))? as i64;
+                .map_err(|error| super::fault(error.to_string()))?
+                as i64;
             (
                 call,
                 vec![
@@ -2536,9 +2635,9 @@ fn build_finalizer_pack(
             )
         }
         heap::PendingFinalizerAction::UserdataCall { receiver, call } => {
-            let rec_token =
-                heap::with_heap(&mut host, |heap| heap.bound_userdata_token(receiver))
-                    .map_err(|error| super::fault(error.to_string()))? as i64;
+            let rec_token = heap::with_heap(&mut host, |heap| heap.bound_userdata_token(receiver))
+                .map_err(|error| super::fault(error.to_string()))?
+                as i64;
             (
                 call,
                 vec![
@@ -2724,10 +2823,9 @@ fn finalizer_next(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
                         return Err(error);
                     }
                 };
-                if let Err(error) = heap::commit_finalizer_ticket_production(
-                    &mut call.vm().host_context(),
-                    ticket,
-                ) {
+                if let Err(error) =
+                    heap::commit_finalizer_ticket_production(&mut call.vm().host_context(), ticket)
+                {
                     let _ = heap::scheduler_restore_finalizer(&mut call.vm().host_context());
                     value_carrier::close_raw_shell(call.vm(), raw);
                     let _ = close_pack_handle(call.vm(), pack_handle);
@@ -2845,15 +2943,17 @@ pub(crate) fn close_vm_finalizers(vm: &mut Vm) -> Result<(), VmError> {
                         "injected finalizer close env resource failure",
                     ));
                 }
-                let env_handle =
-                    match vm.host_context().push_resource(EnvCarrier { table: env_table }) {
-                        Ok(created) => created.handle(),
-                        Err(error) => {
-                            let _ = table_runtime::release(vm, env_table);
-                            let _ = close_pack_handle(vm, pack_handle);
-                            return Err(super::fault(error.to_string()));
-                        }
-                    };
+                let env_handle = match vm
+                    .host_context()
+                    .push_resource(EnvCarrier { table: env_table })
+                {
+                    Ok(created) => created.handle(),
+                    Err(error) => {
+                        let _ = table_runtime::release(vm, env_table);
+                        let _ = close_pack_handle(vm, pack_handle);
+                        return Err(super::fault(error.to_string()));
+                    }
+                };
                 #[cfg(test)]
                 if take_finalizer_setup_fault(vm, FinalizerSetupFault::CloseEnvLedger) {
                     let _ = close_env_handle(vm, env_handle);
@@ -2920,7 +3020,9 @@ pub(crate) fn pack_tables(vm: &mut Vm, raw: i64) -> Option<Vec<value_carrier::Ta
         return None;
     }
     let host = vm.host_context();
-    let borrowed = host.borrow_resource_with_key::<PackCarrier>(handle, &key).ok()?;
+    let borrowed = host
+        .borrow_resource_with_key::<PackCarrier>(handle, &key)
+        .ok()?;
     let tables = borrowed
         .get()
         .values
@@ -2942,11 +3044,20 @@ pub(crate) fn pack_tables(vm: &mut Vm, raw: i64) -> Option<Vec<value_carrier::Ta
 pub(crate) fn transport_ledger_counts(vm: &mut Vm) -> (usize, usize, usize) {
     vm.host_context()
         .scope_state::<TransportLedger>()
-        .map(|ledger| (ledger.packs.len(), ledger.completions.len(), ledger.envs.len()))
+        .map(|ledger| {
+            (
+                ledger.packs.len(),
+                ledger.completions.len(),
+                ledger.envs.len(),
+            )
+        })
         .unwrap_or((0, 0, 0))
 }
 
 #[cfg(test)]
-pub(crate) fn record_finalizer_error_for_test(vm: &mut Vm, payload: Payload) -> Result<(), VmError> {
+pub(crate) fn record_finalizer_error_for_test(
+    vm: &mut Vm,
+    payload: Payload,
+) -> Result<(), VmError> {
     record_finalizer_error(vm, payload)
 }

@@ -114,7 +114,9 @@ fn count_field(field: &Field) -> u32 {
 
 fn count_suffix(step: &Suffix) -> u32 {
     match step {
-        Suffix::Index { key, nav: false, .. } => 1 + count_expr(key),
+        Suffix::Index {
+            key, nav: false, ..
+        } => 1 + count_expr(key),
         _ => u32::MAX / 4,
     }
 }
@@ -135,7 +137,9 @@ fn count_target(target: &AssignTarget) -> u32 {
 fn count_stmt(stmt: &Stmt) -> u32 {
     match stmt {
         Stmt::Local { values, .. } => 1 + values.exprs.iter().map(count_expr).sum::<u32>(),
-        Stmt::Assign { targets, values, .. } => {
+        Stmt::Assign {
+            targets, values, ..
+        } => {
             1 + targets.iter().map(count_target).sum::<u32>()
                 + values.exprs.iter().map(count_expr).sum::<u32>()
         }
@@ -165,11 +169,13 @@ fn scaled_index(expr: &Expr, key: f64, scale: f64) -> Option<Span> {
     if name_bytes(table) != Some(b"t") {
         return None;
     }
-    let [Suffix::Index {
-        key: index_key,
-        nav: false,
-        span,
-    }] = suffixes.as_slice()
+    let [
+        Suffix::Index {
+            key: index_key,
+            nav: false,
+            span,
+        },
+    ] = suffixes.as_slice()
     else {
         return None;
     };
@@ -183,10 +189,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     let Stmt::Local { names, values, .. } = made else {
         return None;
     };
-    let [LocalName {
-        name: table_name,
-        const_binding: false,
-    }] = names.as_slice()
+    let [
+        LocalName {
+            name: table_name,
+            const_binding: false,
+        },
+    ] = names.as_slice()
     else {
         return None;
     };
@@ -203,13 +211,16 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [Field::Item {
-        span: first_item,
-        value: first_expr,
-    }, Field::Item {
-        span: second_item,
-        value: second_expr,
-    }] = fields.as_slice()
+    let [
+        Field::Item {
+            span: first_item,
+            value: first_expr,
+        },
+        Field::Item {
+            span: second_item,
+            value: second_expr,
+        },
+    ] = fields.as_slice()
     else {
         return None;
     };
@@ -228,10 +239,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [LocalName {
-        name: index_name,
-        const_binding: false,
-    }] = index_names.as_slice()
+    let [
+        LocalName {
+            name: index_name,
+            const_binding: false,
+        },
+    ] = index_names.as_slice()
     else {
         return None;
     };
@@ -258,12 +271,15 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [AssignTarget::Index {
-        span: write,
-        table: write_table,
-        key: write_key,
-        nav: false,
-    }, AssignTarget::Name(dest)] = targets.as_slice()
+    let [
+        AssignTarget::Index {
+            span: write,
+            table: write_table,
+            key: write_key,
+            nav: false,
+        },
+        AssignTarget::Name(dest),
+    ] = targets.as_slice()
     else {
         return None;
     };
@@ -327,7 +343,10 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     let resolution = unit.resolution();
     if resolution.bindings.len() != BINDINGS
         || resolution.uses.len() != NAME_USES
-        || resolution.uses.iter().any(|site| !name_spans.contains(&site.span))
+        || resolution
+            .uses
+            .iter()
+            .any(|site| !name_spans.contains(&site.span))
     {
         return None;
     }

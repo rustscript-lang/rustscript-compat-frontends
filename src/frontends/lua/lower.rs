@@ -54,7 +54,7 @@
 //! tail-return position, a table literal, and a jump into a local stay refused.
 //! That entry is compiled only by the root-handoff test. Production `LuaPlugin`
 //! never reaches it.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::ast::{
     Args, Block, Chunk, Expr as LuaExpr, ExprList, Field, FuncBody, Name, Span, Stmt as LuaStmt,
@@ -219,7 +219,7 @@ struct Lower<'a> {
     body_by_id: HashMap<u32, &'a FuncBody>,
     function_body_of_binding: Vec<Option<u32>>,
     param_bindings: HashMap<u32, Vec<usize>>,
-    possible: Vec<HashSet<u32>>,
+    possible: Vec<BTreeSet<u32>>,
     non_lua: Vec<bool>,
     assigned: Vec<bool>,
     sites: Vec<Site<'a>>,
@@ -245,7 +245,7 @@ impl<'a> Lower<'a> {
             body_by_id: HashMap::new(),
             function_body_of_binding: vec![None; count],
             param_bindings: HashMap::new(),
-            possible: vec![HashSet::new(); count],
+            possible: vec![BTreeSet::new(); count],
             non_lua: vec![false; count],
             assigned: vec![false; count],
             sites: Vec::new(),
@@ -957,7 +957,8 @@ impl<'a> Lower<'a> {
                     return Ok(block(pre, expr));
                 }
                 LuaStmt::Do { span, body } if self.roots => {
-                    let label = self.lower_rooted_block(*span, body, &stmts[index + 1..], &mut pre)?;
+                    let label =
+                        self.lower_rooted_block(*span, body, &stmts[index + 1..], &mut pre)?;
                     index = match label {
                         Some(label_index) => index + 1 + label_index,
                         None => index + 1,
@@ -1611,9 +1612,10 @@ impl<'a> Lower<'a> {
             Some((goto_index, _)) => &body.stmts[..goto_index],
             None => body.stmts.as_slice(),
         };
-        if prefix.iter().any(|stmt| {
-            matches!(stmt, LuaStmt::Return { .. } | LuaStmt::Goto { .. })
-        }) {
+        if prefix
+            .iter()
+            .any(|stmt| matches!(stmt, LuaStmt::Return { .. } | LuaStmt::Goto { .. }))
+        {
             return Err(self.fail(
                 span,
                 "return or nested goto inside a rooted block is not in the completion slice",
@@ -1635,10 +1637,7 @@ impl<'a> Lower<'a> {
             .last()
             .and_then(|frame| frame.root)
             .ok_or_else(|| self.fail(span, "a rooted block has no enclosing root frame"))?;
-        self.frames
-            .last_mut()
-            .expect("completion frame")
-            .root = Some(frame_slot);
+        self.frames.last_mut().expect("completion frame").root = Some(frame_slot);
         let inner = self.lower_block(prefix)?;
         self.frames.last_mut().expect("completion frame").root = Some(saved);
         let finish = self.root_finish_call(completion(&[]), frame_slot, span.start)?;
@@ -1668,28 +1667,28 @@ impl<'a> Lower<'a> {
     ) -> Result<Option<(usize, usize)>, ParseError> {
         let mut found = None;
         for (index, stmt) in body.iter().enumerate() {
-            let LuaStmt::Goto { span: goto_span, .. } = stmt else {
+            let LuaStmt::Goto {
+                span: goto_span, ..
+            } = stmt
+            else {
                 continue;
             };
-            let target = self.goto_target_span(*goto_span).ok_or_else(|| {
-                self.fail(*goto_span, "goto has no resolved target")
-            })?;
-            let inside = body.iter().any(|stmt| {
-                matches!(stmt, LuaStmt::Label { name, .. } if name.span == target)
-            });
+            let target = self
+                .goto_target_span(*goto_span)
+                .ok_or_else(|| self.fail(*goto_span, "goto has no resolved target"))?;
+            let inside = body
+                .iter()
+                .any(|stmt| matches!(stmt, LuaStmt::Label { name, .. } if name.span == target));
             if inside {
                 return Err(self.fail(
                     *goto_span,
                     "goto inside a rooted block is not in the completion slice",
                 ));
             }
-            let Some(label_index) = following.iter().position(|stmt| {
-                matches!(stmt, LuaStmt::Label { name, .. } if name.span == target)
-            }) else {
-                return Err(self.fail(
-                    *goto_span,
-                    "goto target is not in the enclosing block",
-                ));
+            let Some(label_index) = following.iter().position(
+                |stmt| matches!(stmt, LuaStmt::Label { name, .. } if name.span == target),
+            ) else {
+                return Err(self.fail(*goto_span, "goto target is not in the enclosing block"));
             };
             if found.is_some() {
                 return Err(self.fail(span, "a rooted block admits one outward goto"));

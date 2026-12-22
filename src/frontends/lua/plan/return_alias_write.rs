@@ -36,11 +36,13 @@ fn index_of<'a>(expr: &'a Expr, table: &[u8]) -> Option<(&'a Span, &'a Expr)> {
     if !name_is(base, table) {
         return None;
     }
-    let [Suffix::Index {
-        key,
-        nav: false,
-        span,
-    }] = steps.as_slice()
+    let [
+        Suffix::Index {
+            key,
+            nav: false,
+            span,
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -54,7 +56,13 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     let Stmt::Local { names, values, .. } = made else {
         return None;
     };
-    let [LocalName { name: table_name, const_binding: false }] = names.as_slice() else {
+    let [
+        LocalName {
+            name: table_name,
+            const_binding: false,
+        },
+    ] = names.as_slice()
+    else {
         return None;
     };
     let [table_expr] = values.exprs.as_slice() else {
@@ -79,10 +87,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [LocalName {
-        name: alias_name,
-        const_binding: false,
-    }] = alias_names.as_slice()
+    let [
+        LocalName {
+            name: alias_name,
+            const_binding: false,
+        },
+    ] = alias_names.as_slice()
     else {
         return None;
     };
@@ -101,12 +111,14 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [AssignTarget::Index {
-        table: write_table,
-        key: write_key,
-        nav: false,
-        ..
-    }] = targets.as_slice()
+    let [
+        AssignTarget::Index {
+            table: write_table,
+            key: write_key,
+            nav: false,
+            ..
+        },
+    ] = targets.as_slice()
     else {
         return None;
     };
@@ -129,10 +141,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [LocalName {
-        name: seen_name,
-        const_binding: false,
-    }] = seen_names.as_slice()
+    let [
+        LocalName {
+            name: seen_name,
+            const_binding: false,
+        },
+    ] = seen_names.as_slice()
     else {
         return None;
     };
@@ -143,7 +157,11 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     if canonical_integer(read_key)? != 1.0f64.to_bits() {
         return None;
     }
-    let Stmt::Return { values: returned_values, .. } = returned else {
+    let Stmt::Return {
+        values: returned_values,
+        ..
+    } = returned
+    else {
         return None;
     };
     let [returned_expr] = returned_values.exprs.as_slice() else {
@@ -227,11 +245,51 @@ fn calls(
     phase: Phase,
 ) -> Result<Vec<HostCallPlan>, PlanError> {
     Ok(vec![
-        host_call(unit, witness.table, 0, CompilerOp::NewTable, catalog, profile, phase)?,
-        host_call(unit, witness.item, 1, CompilerOp::SetEdge, catalog, profile, phase)?,
-        host_call(unit, witness.write, 2, CompilerOp::SetEdge, catalog, profile, phase)?,
-        host_call(unit, witness.read, 3, CompilerOp::ReadNumber, catalog, profile, phase)?,
-        host_call(unit, witness.line, 4, CompilerOp::ReturnScalar, catalog, profile, phase)?,
+        host_call(
+            unit,
+            witness.table,
+            0,
+            CompilerOp::NewTable,
+            catalog,
+            profile,
+            phase,
+        )?,
+        host_call(
+            unit,
+            witness.item,
+            1,
+            CompilerOp::SetEdge,
+            catalog,
+            profile,
+            phase,
+        )?,
+        host_call(
+            unit,
+            witness.write,
+            2,
+            CompilerOp::SetEdge,
+            catalog,
+            profile,
+            phase,
+        )?,
+        host_call(
+            unit,
+            witness.read,
+            3,
+            CompilerOp::ReadNumber,
+            catalog,
+            profile,
+            phase,
+        )?,
+        host_call(
+            unit,
+            witness.line,
+            4,
+            CompilerOp::ReturnScalar,
+            catalog,
+            profile,
+            phase,
+        )?,
     ])
 }
 

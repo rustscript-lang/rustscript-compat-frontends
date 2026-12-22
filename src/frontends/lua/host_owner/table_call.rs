@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use vm::{
-    CallOutcome, CallReturn, CallableKind, HostApiBuilder, HostApiCatalog, HostFunctionSchema,
-    HostOwnedFunction, HostParamSchema, HostTypeSchema, OwnedHostCall, Value, VmError,
+    CallOutcome, CallReturn, CallableKind, HostApiCatalog, HostOwnedFunction, HostTypeSchema,
+    OwnedHostCall, Value, VmError,
 };
 
 use super::{checked_heap, checked_table, fault, heap_fault};
@@ -44,18 +44,7 @@ pub(crate) fn specs() -> [Spec; 2] {
 }
 
 pub(crate) fn catalog() -> Result<HostApiCatalog, VmError> {
-    let mut builder = HostApiBuilder::new();
-    for (name, params, result) in specs() {
-        builder.function(HostFunctionSchema::with_return(
-            name,
-            params
-                .into_iter()
-                .map(|(name, ty)| HostParamSchema::value(name, ty))
-                .collect(),
-            result,
-        ));
-    }
-    builder.build().map_err(|error| fault(error.to_string()))
+    super::build_function_catalog(specs())
 }
 
 #[derive(Clone, Copy)]
@@ -104,8 +93,6 @@ fn read(call: &mut OwnedHostCall<'_>) -> Result<Value, VmError> {
     let host = call.vm().host_context();
     let heap = checked_heap(&host)?;
     let table = checked_table(heap, &owner, "raw call receiver is not a live Lua table")?;
-    let callable = heap
-        .read_metatable_raw_call(table)
-        .map_err(heap_fault)?;
+    let callable = heap.read_metatable_raw_call(table).map_err(heap_fault)?;
     Ok(Value::Callable(callable))
 }

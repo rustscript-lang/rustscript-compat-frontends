@@ -5,9 +5,8 @@
 use std::sync::Arc;
 
 use vm::{
-    CallOutcome, CallReturn, CallableKind, HostApiBuilder, HostApiCatalog,
-    HostFunctionSchema, HostOwnedFunction, HostParamSchema, HostTypeSchema, OwnedHostCall, Value,
-    VmError,
+    CallOutcome, CallReturn, CallableKind, HostApiCatalog, HostOwnedFunction, HostTypeSchema,
+    OwnedHostCall, Value, VmError,
 };
 
 use super::{checked_heap, checked_table, fault, heap_fault};
@@ -52,20 +51,7 @@ pub(crate) fn specs() -> [Spec; 2] {
 }
 
 pub(crate) fn catalog() -> Result<HostApiCatalog, VmError> {
-    let mut builder = HostApiBuilder::new();
-    for (name, params, result) in specs() {
-        builder.function(HostFunctionSchema::with_return(
-            name,
-            params
-                .into_iter()
-                .map(|(name, ty)| HostParamSchema::value(name, ty))
-                .collect(),
-            result,
-        ));
-    }
-    builder
-        .build()
-        .map_err(|error| fault(error.to_string()))
+    super::build_function_catalog(specs())
 }
 
 #[derive(Clone, Copy)]

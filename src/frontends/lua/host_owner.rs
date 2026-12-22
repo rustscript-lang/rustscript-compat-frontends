@@ -9,16 +9,24 @@ mod gc_numeric_string;
 #[path = "host_owner/nested_table_field_chain.rs"]
 pub(crate) mod nested_table_field_chain;
 use nested_table_field_chain::detached_inner_capture;
+#[cfg(test)]
+#[path = "host_owner/call_final_acceptance.rs"]
+mod call_final_acceptance;
+#[path = "host_owner/call_runtime.rs"]
+pub(crate) mod call_runtime;
+#[cfg(test)]
+#[path = "host_owner/gc_production_tests.rs"]
+mod gc_production_tests;
 #[path = "host_owner/index_meta.rs"]
 pub(crate) mod index_meta;
 #[path = "host_owner/method_call.rs"]
 pub(crate) mod method_call;
 #[path = "host_owner/mutable_number_upvalue.rs"]
 pub(crate) mod mutable_number_upvalue;
-#[path = "host_owner/value_carrier.rs"]
-pub(crate) mod value_carrier;
 #[path = "host_owner/shared_upvalue_gc.rs"]
 pub(crate) mod shared_upvalue_gc;
+#[path = "host_owner/stdlib_runtime.rs"]
+pub(crate) mod stdlib_runtime;
 #[path = "host_owner/table_call.rs"]
 pub(crate) mod table_call;
 #[path = "host_owner/table_field_callable.rs"]
@@ -29,16 +37,8 @@ pub(crate) mod table_iteration;
 pub(crate) mod table_length;
 #[path = "host_owner/table_runtime.rs"]
 pub(crate) mod table_runtime;
-#[path = "host_owner/call_runtime.rs"]
-pub(crate) mod call_runtime;
-#[path = "host_owner/stdlib_runtime.rs"]
-pub(crate) mod stdlib_runtime;
-#[cfg(test)]
-#[path = "host_owner/call_final_acceptance.rs"]
-mod call_final_acceptance;
-#[cfg(test)]
-#[path = "host_owner/gc_production_tests.rs"]
-mod gc_production_tests;
+#[path = "host_owner/value_carrier.rs"]
+pub(crate) mod value_carrier;
 
 pub(crate) use gc_numeric_string::parse_gc_numeric_string;
 
@@ -49,8 +49,8 @@ use std::sync::{Arc, OnceLock};
 use vm::{
     CallOutcome, CallReturn, CallableKind, CallableTarget, CallableValue, Debugger, HostApiBuilder,
     HostApiCatalog, HostContext, HostFunctionRegistry, HostFunctionSchema, HostImportSchema,
-    HostOwnedFunction, HostParamSchema, HostTypeSchema, OpCode,
-    OwnedHostCall, ResourceHandle, ResourceTypeSchema, TypeSchema, Value, Vm, VmError, VmStatus,
+    HostOwnedFunction, HostParamSchema, HostTypeSchema, OpCode, OwnedHostCall, ResourceHandle,
+    ResourceTypeSchema, TypeSchema, Value, Vm, VmError, VmStatus,
 };
 
 pub(crate) const ROOT_LIMIT: u32 = 16;
@@ -580,6 +580,34 @@ pub fn register(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
     register_calls(registry)
 }
 
+#[cfg(test)]
+pub(crate) fn empty_registry_for_test() -> HostFunctionRegistry {
+    HostFunctionRegistry::empty()
+}
+
+fn build_function_catalog(
+    specs: impl IntoIterator<
+        Item = (
+            &'static str,
+            Vec<(&'static str, HostTypeSchema)>,
+            HostTypeSchema,
+        ),
+    >,
+) -> Result<HostApiCatalog, VmError> {
+    let mut builder = HostApiBuilder::new();
+    for (name, params, result) in specs {
+        builder.function(HostFunctionSchema::with_return(
+            name,
+            params
+                .into_iter()
+                .map(|(name, ty)| HostParamSchema::value(name, ty))
+                .collect(),
+            result,
+        ));
+    }
+    builder.build().map_err(|error| fault(error.to_string()))
+}
+
 fn register_values(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
     let catalog = value_catalog()?;
     for function in value_carrier::specs() {
@@ -664,12 +692,18 @@ pub(crate) fn call_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
                 value_carrier::LuaValueCarrier::key(),
                 "Lua value",
             ));
-            builder.resource(ResourceTypeSchema::new(call_runtime::pack_key(), "Lua pack"));
+            builder.resource(ResourceTypeSchema::new(
+                call_runtime::pack_key(),
+                "Lua pack",
+            ));
             builder.resource(ResourceTypeSchema::new(
                 call_runtime::completion_key(),
                 "Lua completion",
             ));
-            builder.resource(ResourceTypeSchema::new(call_runtime::env_key(), "Lua environment"));
+            builder.resource(ResourceTypeSchema::new(
+                call_runtime::env_key(),
+                "Lua environment",
+            ));
             for function in call_runtime::specs() {
                 builder.function(function);
             }
@@ -700,17 +734,12 @@ fn register_calls(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
 
 fn project_product_value(vm: &mut Vm, value: &Value) -> Result<Value, VmError> {
     let Value::Int(raw) = value else {
-        return Err(fault(
-            "strict lua product is not a lua.value carrier",
-        ));
+        return Err(fault("strict lua product is not a lua.value carrier"));
     };
     if *raw <= 0 {
-        return Err(fault(
-            "strict lua product is not a live lua.value carrier",
-        ));
+        return Err(fault("strict lua product is not a live lua.value carrier"));
     }
-    let handle = ResourceHandle::from_raw(*raw as u64)
-        .map_err(|error| fault(error.to_string()))?;
+    let handle = ResourceHandle::from_raw(*raw as u64).map_err(|error| fault(error.to_string()))?;
     let key = value_carrier::LuaValueCarrier::key();
     vm.execution_scope()
         .resources()

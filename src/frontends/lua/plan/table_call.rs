@@ -94,8 +94,7 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     if !unit.resolution().errors.is_empty() {
         return None;
     }
-    let [obj_stmt, mt_stmt, assigned, attach, returned] = unit.chunk().body.stmts.as_slice()
-    else {
+    let [obj_stmt, mt_stmt, assigned, attach, returned] = unit.chunk().body.stmts.as_slice() else {
         return None;
     };
     let (obj, obj_span) = empty_table(unit, obj_stmt)?;
@@ -105,9 +104,7 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     }
 
     let Stmt::Assign {
-        targets,
-        values,
-        ..
+        targets, values, ..
     } = assigned
     else {
         return None;
@@ -127,7 +124,11 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     if name.bytes != b"__call" || !use_binding(unit, table, mt) {
         return None;
     }
-    let Expr::Function { body, span: function_span } = function else {
+    let Expr::Function {
+        body,
+        span: function_span,
+    } = function
+    else {
         return None;
     };
     if body.vararg || body.self_param || body.params.len() != 2 {
@@ -154,26 +155,31 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
         return None;
     }
 
-    let Stmt::Call { call, span: attach_span } = attach else {
-        return None;
-    };
-    let Expr::SuffixChain {
-        base,
-        steps,
-        ..
-    } = call
+    let Stmt::Call {
+        call,
+        span: attach_span,
+    } = attach
     else {
         return None;
     };
-    let [Suffix::Call {
-        args: Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let Expr::SuffixChain { base, steps, .. } = call else {
+        return None;
+    };
+    let [
+        Suffix::Call {
+            args: Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
-    let Expr::Name { name, span: global_span } = base.as_ref() else {
+    let Expr::Name {
+        name,
+        span: global_span,
+    } = base.as_ref()
+    else {
         return None;
     };
     if name.bytes != b"setmetatable" || !super::uses_implicit_root_env(unit, *global_span) {
@@ -200,11 +206,13 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [Suffix::Call {
-        args: Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Call {
+            args: Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -222,8 +230,8 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
         roles: [obj, mt, self_role, param_role],
         budget: Budget {
             source_bytes: unit.source_len(),
-            blocks: 2, // root chunk plus the one emitted closure frame
-            bindings: 4, // two table locals and the function's two parameters
+            blocks: 2,     // root chunk plus the one emitted closure frame
+            bindings: 4,   // two table locals and the function's two parameters
             call_sites: 2, // setmetatable and the table call
             host_calls: 5,
             // Cap for this chunk with the function body descended. The shared
@@ -378,14 +386,7 @@ impl Witness {
             return Err(refusal(unit, phase));
         }
         for call in expected_calls {
-            mark_call(
-                unit,
-                draft,
-                next,
-                call.id,
-                HostOrigin::TableCall,
-                call.span,
-            )?;
+            mark_call(unit, draft, next, call.id, HostOrigin::TableCall, call.span)?;
         }
         let overrides = hosts::specs().map(|(name, params, return_type)| {
             (

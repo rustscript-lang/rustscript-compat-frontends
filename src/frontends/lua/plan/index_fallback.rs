@@ -79,11 +79,13 @@ fn number_table(
     let Expr::Table { fields, .. } = table else {
         return None;
     };
-    let [Field::Name {
-        span: field_span,
-        name,
-        value,
-    }] = fields.as_slice()
+    let [
+        Field::Name {
+            span: field_span,
+            name,
+            value,
+        },
+    ] = fields.as_slice()
     else {
         return None;
     };
@@ -148,11 +150,13 @@ fn setmetatable(
     let Expr::SuffixChain { base, steps, .. } = call else {
         return None;
     };
-    let [Suffix::Call {
-        args: Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Call {
+            args: Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -185,9 +189,11 @@ fn field_read(unit: &Unit<'_>, stmt: &Stmt, owner: BindingId, field: &[u8]) -> O
     let Expr::SuffixChain { base, steps, span } = expr else {
         return None;
     };
-    let [Suffix::Field {
-        name, nav: false, ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Field {
+            name, nav: false, ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };

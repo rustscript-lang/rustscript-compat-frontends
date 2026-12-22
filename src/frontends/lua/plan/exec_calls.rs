@@ -63,9 +63,9 @@ fn unbound_select(unit: &Unit<'_>, expr: &Expr) -> bool {
         return false;
     };
     name.is("select")
-        && unit.use_at(*span).is_some_and(|site| {
-            site.binding.is_none() && site.function_id == CHUNK_FUNCTION
-        })
+        && unit
+            .use_at(*span)
+            .is_some_and(|site| site.binding.is_none() && site.function_id == CHUNK_FUNCTION)
 }
 
 fn integer(expr: &Expr, expected: &str) -> bool {
@@ -90,11 +90,13 @@ fn empty_call<'a>(unit: &Unit<'a>, expr: &'a Expr, role: BindingId) -> bool {
     let Expr::SuffixChain { base, steps, .. } = expr else {
         return false;
     };
-    let [Suffix::Call {
-        args: Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Call {
+            args: Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return false;
     };
@@ -106,11 +108,13 @@ fn select_count<'a>(unit: &Unit<'a>, expr: &'a Expr, callee: BindingId) -> bool 
     let Expr::SuffixChain { base, steps, .. } = expr else {
         return false;
     };
-    let [Suffix::Call {
-        args: Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Call {
+            args: Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return false;
     };
@@ -175,9 +179,7 @@ fn count_expr(expr: &Expr) -> u32 {
 
 fn count_stmt(stmt: &Stmt) -> u32 {
     match stmt {
-        Stmt::LocalFunction { func, .. } => {
-            1 + func.body.stmts.iter().map(count_stmt).sum::<u32>()
-        }
+        Stmt::LocalFunction { func, .. } => 1 + func.body.stmts.iter().map(count_stmt).sum::<u32>(),
         Stmt::Local { values, .. } | Stmt::Return { values, .. } => {
             1 + values.exprs.iter().map(count_expr).sum::<u32>()
         }

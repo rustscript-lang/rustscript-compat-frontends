@@ -57,11 +57,7 @@ pub(super) fn count_expr(expr: &Expr) -> u32 {
         Expr::Unary { expr, .. } => 1 + count_expr(expr),
         Expr::Binary { left, right, .. } => 1 + count_expr(left) + count_expr(right),
         Expr::BinaryChain { base, steps, .. } => {
-            1 + count_expr(base)
-                + steps
-                    .iter()
-                    .map(|step| count_expr(&step.expr))
-                    .sum::<u32>()
+            1 + count_expr(base) + steps.iter().map(|step| count_expr(&step.expr)).sum::<u32>()
         }
         Expr::Paren { inner, .. } => 1 + count_expr(inner),
         _ => u32::MAX,

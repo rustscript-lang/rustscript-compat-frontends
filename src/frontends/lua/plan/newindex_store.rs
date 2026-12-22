@@ -104,11 +104,13 @@ fn setmetatable(
     let Expr::SuffixChain { base, steps, .. } = call else {
         return None;
     };
-    let [Suffix::Call {
-        args: Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Call {
+            args: Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -141,9 +143,11 @@ fn field_read(unit: &Unit<'_>, stmt: &Stmt, owner: BindingId, field: &[u8]) -> O
     let Expr::SuffixChain { base, steps, span } = expr else {
         return None;
     };
-    let [Suffix::Field {
-        name, nav: false, ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Field {
+            name, nav: false, ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -168,8 +172,15 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     if !unit.resolution().errors.is_empty() {
         return None;
     }
-    let [obj_stmt, store_stmt, mt_stmt, assigned, attach, written, returned] =
-        unit.chunk().body.stmts.as_slice()
+    let [
+        obj_stmt,
+        store_stmt,
+        mt_stmt,
+        assigned,
+        attach,
+        written,
+        returned,
+    ] = unit.chunk().body.stmts.as_slice()
     else {
         return None;
     };

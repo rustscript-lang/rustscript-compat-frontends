@@ -64,20 +64,20 @@ pub(super) fn derive(unit: &Unit<'_>, profile: &Profile) -> Option<Witness> {
     }
 
     let Stmt::Assign {
-        targets,
-        values,
-        ..
+        targets, values, ..
     } = init_stmt
     else {
         return None;
     };
     let (
-        [AssignTarget::Index {
-            table: init_table,
-            key: init_key,
-            nav: false,
-            ..
-        }],
+        [
+            AssignTarget::Index {
+                table: init_table,
+                key: init_key,
+                nav: false,
+                ..
+            },
+        ],
         [init_value],
     ) = (targets.as_slice(), values.exprs.as_slice())
     else {
@@ -112,12 +112,14 @@ pub(super) fn derive(unit: &Unit<'_>, profile: &Profile) -> Option<Witness> {
         return None;
     };
     let (
-        [AssignTarget::Index {
-            table: write_table,
-            key: write_key,
-            nav: false,
-            ..
-        }],
+        [
+            AssignTarget::Index {
+                table: write_table,
+                key: write_key,
+                nav: false,
+                ..
+            },
+        ],
         [body_value],
     ) = (body_targets.as_slice(), body_values.exprs.as_slice())
     else {
@@ -400,10 +402,12 @@ fn read_plus_one(expr: &Expr) -> Option<(&ast::Name, &Expr, &Expr)> {
     let Expr::BinaryChain { base, steps, .. } = expr else {
         return None;
     };
-    let [BinStep {
-        op: BinOp::Add,
-        expr: increment,
-    }] = steps.as_slice()
+    let [
+        BinStep {
+            op: BinOp::Add,
+            expr: increment,
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -418,9 +422,11 @@ fn index_read(expr: &Expr) -> Option<(&ast::Name, &Expr)> {
     let Expr::Name { name, .. } = base.as_ref() else {
         return None;
     };
-    let [Suffix::Index {
-        key, nav: false, ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Index {
+            key, nav: false, ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -434,11 +440,13 @@ fn direct_call(expr: &Expr) -> Option<(&ast::Name, &[Expr])> {
     let Expr::Name { name, .. } = base.as_ref() else {
         return None;
     };
-    let [Suffix::Call {
-        args: ast::Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Call {
+            args: ast::Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };

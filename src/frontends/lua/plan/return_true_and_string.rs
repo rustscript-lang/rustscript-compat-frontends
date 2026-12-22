@@ -19,9 +19,7 @@
 //! are a parenthesis and a unary minus, so they are not this shape either.
 //! The five-statement `local kept = true and bump()` is not this spelling.
 
-use super::exec_literal::{
-    chain_one, count_stmt, lone_return, return_span, short_string,
-};
+use super::exec_literal::{chain_one, count_stmt, lone_return, return_span, short_string};
 use super::*;
 use ast::{BinOp, Expr, Span};
 

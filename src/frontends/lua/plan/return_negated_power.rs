@@ -4,9 +4,7 @@
 //! `^`. The emitter calls `math::powf` and then negates. It does not fold
 //! the power to `-4`. A sum stays refused.
 
-use super::exec_literal::{
-    canonical_integer, count_stmt, lone_return, return_span, unary, binary,
-};
+use super::exec_literal::{binary, canonical_integer, count_stmt, lone_return, return_span, unary};
 use super::*;
 use ast::{BinOp, Span, UnOp};
 

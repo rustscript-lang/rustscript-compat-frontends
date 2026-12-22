@@ -270,7 +270,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
             "the allocation safepoint is emitted with its prefix",
         )),
         Some(CallablePlan::PendingTableArgument(plan)) => emitter.emit_pending_table_argument(plan),
-        Some(CallablePlan::ReturnLiteralQuotient(plan)) => emitter.emit_return_literal_quotient(plan),
+        Some(CallablePlan::ReturnLiteralQuotient(plan)) => {
+            emitter.emit_return_literal_quotient(plan)
+        }
         Some(CallablePlan::ReturnLiteralConcatChain(plan)) => {
             emitter.emit_return_literal_concat_chain(plan)
         }
@@ -288,7 +290,9 @@ pub fn emit(plan: &PlannedUnit) -> Result<FrontendIr, EmitError> {
         Some(CallablePlan::ReturnTrueOrString(plan)) => emitter.emit_return_true_or_string(plan),
         Some(CallablePlan::ReturnZeroOrString(plan)) => emitter.emit_return_zero_or_string(plan),
         Some(CallablePlan::ReturnTrueAndString(plan)) => emitter.emit_return_true_and_string(plan),
-        Some(CallablePlan::ReturnFalseAndString(plan)) => emitter.emit_return_false_and_string(plan),
+        Some(CallablePlan::ReturnFalseAndString(plan)) => {
+            emitter.emit_return_false_and_string(plan)
+        }
         Some(CallablePlan::ReturnNotFalse(plan)) => emitter.emit_return_not_false(plan),
         Some(CallablePlan::ReturnNotTrue(plan)) => emitter.emit_return_not_true(plan),
         Some(CallablePlan::ReturnOneLtTwo(plan)) => emitter.emit_return_one_lt_two(plan),
@@ -5499,12 +5503,7 @@ impl<'a> Emitter<'a> {
                 lines[4],
             ),
             Stmt::Expr {
-                expr: Expr::LocalCall(
-                    callee,
-                    vec![],
-                    vec![v(receiver), argument],
-                    None,
-                ),
+                expr: Expr::LocalCall(callee, vec![], vec![v(receiver), argument], None),
                 line: lines[4],
             },
         ];
@@ -5560,12 +5559,7 @@ impl<'a> Emitter<'a> {
                 }),
                 lines[2],
             ),
-            bind(
-                discard,
-                None,
-                host(2, vec![v(mt), v(method)])?,
-                lines[2],
-            ),
+            bind(discard, None, host(2, vec![v(mt), v(method)])?, lines[2]),
             Stmt::Drop {
                 index: method,
                 line: lines[2],
@@ -5576,12 +5570,7 @@ impl<'a> Emitter<'a> {
                 line: lines[3],
                 kind: AssignmentKind::Set,
             },
-            bind(
-                callee,
-                Some(callable()),
-                host(4, vec![v(obj)])?,
-                lines[4],
-            ),
+            bind(callee, Some(callable()), host(4, vec![v(obj)])?, lines[4]),
             Stmt::Expr {
                 expr: Expr::LocalCall(callee, vec![], vec![v(obj), argument], None),
                 line: lines[4],
@@ -5627,10 +5616,7 @@ impl<'a> Emitter<'a> {
             bind(mt, Some(table()), host(3, vec![])?, lines[3]),
             Stmt::Assign {
                 index: discard,
-                expr: host(
-                    4,
-                    vec![v(mt), Expr::String("__index".into()), v(fallback)],
-                )?,
+                expr: host(4, vec![v(mt), Expr::String("__index".into()), v(fallback)])?,
                 line: lines[4],
                 kind: AssignmentKind::Set,
             },
@@ -5686,10 +5672,7 @@ impl<'a> Emitter<'a> {
             bind(
                 discard,
                 None,
-                host(
-                    3,
-                    vec![v(mt), Expr::String("__newindex".into()), v(store)],
-                )?,
+                host(3, vec![v(mt), Expr::String("__newindex".into()), v(store)])?,
                 lines[3],
             ),
             Stmt::Assign {
@@ -6071,14 +6054,8 @@ impl<'a> Emitter<'a> {
         // The call lives in exactly one branch.
         let loaded = v(gate);
         let truthy = Expr::Not(Box::new(Expr::Or(
-            Box::new(Expr::Eq(
-                Box::new(loaded.clone()),
-                Box::new(Expr::Null),
-            )),
-            Box::new(Expr::Eq(
-                Box::new(loaded),
-                Box::new(Expr::Bool(false)),
-            )),
+            Box::new(Expr::Eq(Box::new(loaded.clone()), Box::new(Expr::Null))),
+            Box::new(Expr::Eq(Box::new(loaded), Box::new(Expr::Bool(false)))),
         )));
         let run = Stmt::Assign {
             kind: AssignmentKind::Set,
@@ -6110,12 +6087,7 @@ impl<'a> Emitter<'a> {
                 l[2],
             ),
             bind(gate, Some(gate_schema), left, l[5]),
-            bind(
-                call_discard,
-                Some(TypeSchema::Null),
-                Expr::Null,
-                l[5],
-            ),
+            bind(call_discard, Some(TypeSchema::Null), Expr::Null, l[5]),
             Stmt::IfElse {
                 condition: truthy,
                 then_branch,
@@ -7089,10 +7061,7 @@ impl<'a> Emitter<'a> {
                 "zero and string is missing the scalar return call",
             ))?;
         let condition = Expr::Not(Box::new(Expr::Or(
-            Box::new(Expr::Eq(
-                Box::new(Expr::Float(0.0)),
-                Box::new(Expr::Null),
-            )),
+            Box::new(Expr::Eq(Box::new(Expr::Float(0.0)), Box::new(Expr::Null))),
             Box::new(Expr::Eq(
                 Box::new(Expr::Float(0.0)),
                 Box::new(Expr::Bool(false)),
@@ -7128,16 +7097,10 @@ impl<'a> Emitter<'a> {
         let when_false = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
         let when_left = self.call_expr(&call, vec![Expr::Null], None)?;
         let expr = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Null),
-                Box::new(Expr::Null),
-            )),
+            condition: Box::new(Expr::Eq(Box::new(Expr::Null), Box::new(Expr::Null))),
             then_expr: Box::new(when_nil),
             else_expr: Box::new(Expr::IfElse {
-                condition: Box::new(Expr::Eq(
-                    Box::new(Expr::Null),
-                    Box::new(Expr::Bool(false)),
-                )),
+                condition: Box::new(Expr::Eq(Box::new(Expr::Null), Box::new(Expr::Bool(false)))),
                 then_expr: Box::new(when_false),
                 else_expr: Box::new(when_left),
             }),
@@ -7165,10 +7128,7 @@ impl<'a> Emitter<'a> {
         let when_false = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
         let when_left = self.call_expr(&call, vec![Expr::Bool(false)], None)?;
         let expr = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Bool(false)),
-                Box::new(Expr::Null),
-            )),
+            condition: Box::new(Expr::Eq(Box::new(Expr::Bool(false)), Box::new(Expr::Null))),
             then_expr: Box::new(when_nil),
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
@@ -7203,10 +7163,7 @@ impl<'a> Emitter<'a> {
         let when_false = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
         let when_left = self.call_expr(&call, vec![Expr::Bool(true)], None)?;
         let expr = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Bool(true)),
-                Box::new(Expr::Null),
-            )),
+            condition: Box::new(Expr::Eq(Box::new(Expr::Bool(true)), Box::new(Expr::Null))),
             then_expr: Box::new(when_nil),
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
@@ -7241,10 +7198,7 @@ impl<'a> Emitter<'a> {
         let when_false = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
         let when_left = self.call_expr(&call, vec![Expr::Float(0.0)], None)?;
         let expr = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Float(0.0)),
-                Box::new(Expr::Null),
-            )),
+            condition: Box::new(Expr::Eq(Box::new(Expr::Float(0.0)), Box::new(Expr::Null))),
             then_expr: Box::new(when_nil),
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
@@ -7278,10 +7232,7 @@ impl<'a> Emitter<'a> {
         let when_false = self.call_expr(&call, vec![Expr::Bool(true)], None)?;
         let when_string = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
         let expr = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Bool(true)),
-                Box::new(Expr::Null),
-            )),
+            condition: Box::new(Expr::Eq(Box::new(Expr::Bool(true)), Box::new(Expr::Null))),
             then_expr: Box::new(when_nil),
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
@@ -7316,10 +7267,7 @@ impl<'a> Emitter<'a> {
         let when_false = self.call_expr(&call, vec![Expr::Bool(false)], None)?;
         let when_string = self.call_expr(&call, vec![Expr::String(witness.text.clone())], None)?;
         let expr = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Bool(false)),
-                Box::new(Expr::Null),
-            )),
+            condition: Box::new(Expr::Eq(Box::new(Expr::Bool(false)), Box::new(Expr::Null))),
             then_expr: Box::new(when_nil),
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
@@ -7355,10 +7303,7 @@ impl<'a> Emitter<'a> {
         let when_false = self.call_expr(&call, vec![Expr::Bool(true)], None)?;
         let when_other = self.call_expr(&call, vec![Expr::Bool(false)], None)?;
         let expr = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Bool(false)),
-                Box::new(Expr::Null),
-            )),
+            condition: Box::new(Expr::Eq(Box::new(Expr::Bool(false)), Box::new(Expr::Null))),
             then_expr: Box::new(when_nil),
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
@@ -7394,10 +7339,7 @@ impl<'a> Emitter<'a> {
         let when_false = self.call_expr(&call, vec![Expr::Bool(true)], None)?;
         let when_other = self.call_expr(&call, vec![Expr::Bool(false)], None)?;
         let expr = Expr::IfElse {
-            condition: Box::new(Expr::Eq(
-                Box::new(Expr::Bool(true)),
-                Box::new(Expr::Null),
-            )),
+            condition: Box::new(Expr::Eq(Box::new(Expr::Bool(true)), Box::new(Expr::Null))),
             then_expr: Box::new(when_nil),
             else_expr: Box::new(Expr::IfElse {
                 condition: Box::new(Expr::Eq(
@@ -7573,9 +7515,13 @@ impl<'a> Emitter<'a> {
             .builder
             .alloc_local_named("$missing.result")
             .map_err(|error| EmitError::Builder(error.message))?;
-        let alloc = self.plan.call(0).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "missing key read is missing the table allocation",
-        ))?;
+        let alloc = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "missing key read is missing the table allocation",
+            ))?;
         let made = self.call_expr(&alloc, Vec::new(), None)?;
         self.stmts.push(Stmt::Let {
             index: table,
@@ -7591,9 +7537,13 @@ impl<'a> Emitter<'a> {
             expr: Expr::Null,
             line,
         });
-        let finish = self.plan.call(1).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "missing key read is missing the scalar return",
-        ))?;
+        let finish = self
+            .plan
+            .call(1)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "missing key read is missing the scalar return",
+            ))?;
         let expr = self.call_expr(&finish, vec![Expr::Var(result)], None)?;
         self.stmts.push(Stmt::Expr { expr, line });
         self.instructions = 3;
@@ -7609,9 +7559,13 @@ impl<'a> Emitter<'a> {
             .builder
             .alloc_local_named("$return.index")
             .map_err(|error| EmitError::Builder(error.message))?;
-        let alloc = self.plan.call(0).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "return local index is missing the table allocation",
-        ))?;
+        let alloc = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "return local index is missing the table allocation",
+            ))?;
         let table = self.call_expr(&alloc, Vec::new(), None)?;
         self.stmts.push(Stmt::Let {
             index: slot,
@@ -7622,9 +7576,13 @@ impl<'a> Emitter<'a> {
         self.instructions = self.instructions.saturating_add(1);
         for (offset, (key, value)) in witness.edge_values().iter().enumerate() {
             let id = u32::try_from(offset).unwrap_or(u32::MAX).saturating_add(1);
-            let edge = self.plan.call(id).cloned().ok_or(EmitError::TargetShapeMismatch(
-                "return local index is missing an edge write",
-            ))?;
+            let edge = self
+                .plan
+                .call(id)
+                .cloned()
+                .ok_or(EmitError::TargetShapeMismatch(
+                    "return local index is missing an edge write",
+                ))?;
             let expr = self.call_expr(
                 &edge,
                 vec![Expr::Var(slot), Expr::Float(*key), Expr::Float(*value)],
@@ -7641,21 +7599,21 @@ impl<'a> Emitter<'a> {
         let read_id = u32::try_from(witness.edge_values().len())
             .unwrap_or(u32::MAX)
             .saturating_add(1);
-        let read = self.plan.call(read_id).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "return local index is missing the numeric read",
-        ))?;
+        let read = self
+            .plan
+            .call(read_id)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "return local index is missing the numeric read",
+            ))?;
         let value = self.call_expr(
             &read,
             vec![Expr::Var(slot), Expr::Float(witness.read_key())],
             None,
         )?;
-        let finish = self
-            .plan
-            .call(read_id.saturating_add(1))
-            .cloned()
-            .ok_or(EmitError::TargetShapeMismatch(
-                "return local index is missing the scalar return",
-            ))?;
+        let finish = self.plan.call(read_id.saturating_add(1)).cloned().ok_or(
+            EmitError::TargetShapeMismatch("return local index is missing the scalar return"),
+        )?;
         let expr = self.call_expr(&finish, vec![value], None)?;
         self.stmts.push(Stmt::Expr { expr, line });
         self.instructions = self.instructions.saturating_add(1);
@@ -7686,10 +7644,7 @@ impl<'a> Emitter<'a> {
             line,
         });
         self.instructions = self.instructions.saturating_add(1);
-        for (id, key, bits) in [
-            (1u32, 1.0, witness.first),
-            (2, 2.0, witness.second),
-        ] {
+        for (id, key, bits) in [(1u32, 1.0, witness.first), (2, 2.0, witness.second)] {
             let edge = self
                 .plan
                 .call(id)
@@ -7858,9 +7813,13 @@ impl<'a> Emitter<'a> {
             .builder
             .alloc_local_named("$object.alias")
             .map_err(|error| EmitError::Builder(error.message))?;
-        let owner_alloc = self.plan.call(0).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "object-key alias is missing the owner table",
-        ))?;
+        let owner_alloc = self
+            .plan
+            .call(0)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "object-key alias is missing the owner table",
+            ))?;
         let made = self.call_expr(&owner_alloc, Vec::new(), None)?;
         self.stmts.push(Stmt::Let {
             index: owner,
@@ -7868,9 +7827,13 @@ impl<'a> Emitter<'a> {
             expr: made,
             line,
         });
-        let original_alloc = self.plan.call(1).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "object-key alias is missing the original table",
-        ))?;
+        let original_alloc = self
+            .plan
+            .call(1)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "object-key alias is missing the original table",
+            ))?;
         let made = self.call_expr(&original_alloc, Vec::new(), None)?;
         self.stmts.push(Stmt::Let {
             index: original,
@@ -7878,9 +7841,13 @@ impl<'a> Emitter<'a> {
             expr: made,
             line,
         });
-        let other_alloc = self.plan.call(2).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "object-key alias is missing the other table",
-        ))?;
+        let other_alloc = self
+            .plan
+            .call(2)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "object-key alias is missing the other table",
+            ))?;
         let made = self.call_expr(&other_alloc, Vec::new(), None)?;
         self.stmts.push(Stmt::Let {
             index: other,
@@ -7888,9 +7855,13 @@ impl<'a> Emitter<'a> {
             expr: made,
             line,
         });
-        let absent_alloc = self.plan.call(3).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "object-key alias is missing the absent table",
-        ))?;
+        let absent_alloc = self
+            .plan
+            .call(3)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "object-key alias is missing the absent table",
+            ))?;
         let made = self.call_expr(&absent_alloc, Vec::new(), None)?;
         self.stmts.push(Stmt::Let {
             index: absent,
@@ -7904,9 +7875,13 @@ impl<'a> Emitter<'a> {
             expr: Expr::Var(original),
             line,
         });
-        let alias_write = self.plan.call(4).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "object-key alias is missing the alias write",
-        ))?;
+        let alias_write = self
+            .plan
+            .call(4)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "object-key alias is missing the alias write",
+            ))?;
         let written = self.call_expr(
             &alias_write,
             vec![
@@ -7922,9 +7897,13 @@ impl<'a> Emitter<'a> {
             expr: written,
             line,
         });
-        let other_write = self.plan.call(5).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "object-key alias is missing the other write",
-        ))?;
+        let other_write = self
+            .plan
+            .call(5)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "object-key alias is missing the other write",
+            ))?;
         let written = self.call_expr(
             &other_write,
             vec![
@@ -7940,13 +7919,21 @@ impl<'a> Emitter<'a> {
             expr: written,
             line,
         });
-        let read = self.plan.call(6).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "object-key alias is missing the original read",
-        ))?;
+        let read = self
+            .plan
+            .call(6)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "object-key alias is missing the original read",
+            ))?;
         let value = self.call_expr(&read, vec![Expr::Var(owner), Expr::Var(original)], None)?;
-        let finish = self.plan.call(7).cloned().ok_or(EmitError::TargetShapeMismatch(
-            "object-key alias is missing the scalar return",
-        ))?;
+        let finish = self
+            .plan
+            .call(7)
+            .cloned()
+            .ok_or(EmitError::TargetShapeMismatch(
+                "object-key alias is missing the scalar return",
+            ))?;
         let expr = self.call_expr(&finish, vec![value], None)?;
         self.stmts.push(Stmt::Expr { expr, line });
         self.instructions = 8;
@@ -7984,10 +7971,7 @@ impl<'a> Emitter<'a> {
             expr: made,
             line,
         });
-        for (id, key, bits) in [
-            (1u32, 1.0, witness.first),
-            (2, 2.0, witness.second),
-        ] {
+        for (id, key, bits) in [(1u32, 1.0, witness.first), (2, 2.0, witness.second)] {
             let edge = self
                 .plan
                 .call(id)
@@ -8143,7 +8127,12 @@ impl<'a> Emitter<'a> {
                 .ok_or(EmitError::TargetShapeMismatch(missing))?;
             this.call_expr(&call, args, None)
         };
-        let made = hosted(&mut self, 0, Vec::new(), "constant index swap is missing the table")?;
+        let made = hosted(
+            &mut self,
+            0,
+            Vec::new(),
+            "constant index swap is missing the table",
+        )?;
         let first_edge = hosted(
             &mut self,
             1,
@@ -8225,18 +8214,8 @@ impl<'a> Emitter<'a> {
             // Both values and both indices are saved before either write.
             bind(saved_right, float.clone(), save_right, *assign_line),
             bind(saved_left, float.clone(), save_left, *assign_line),
-            bind(
-                index_left,
-                float.clone(),
-                Expr::Float(1.0),
-                *assign_line,
-            ),
-            bind(
-                index_right,
-                float.clone(),
-                Expr::Float(2.0),
-                *assign_line,
-            ),
+            bind(index_left, float.clone(), Expr::Float(1.0), *assign_line),
+            bind(index_right, float.clone(), Expr::Float(2.0), *assign_line),
             Stmt::Assign {
                 kind: AssignmentKind::Set,
                 index: table,
@@ -8332,7 +8311,12 @@ impl<'a> Emitter<'a> {
                 .ok_or(EmitError::TargetShapeMismatch(missing))?;
             this.call_expr(&call, args, None)
         };
-        let made = hosted(&mut self, 0, Vec::new(), "saved index write is missing the table")?;
+        let made = hosted(
+            &mut self,
+            0,
+            Vec::new(),
+            "saved index write is missing the table",
+        )?;
         let first_edge = hosted(
             &mut self,
             1,
@@ -8720,7 +8704,8 @@ impl<'a> Emitter<'a> {
             }
         };
         self.instructions = stmts.len() as u32;
-        self.stmts.extend(stmts);        self.finish()
+        self.stmts.extend(stmts);
+        self.finish()
     }
 
     fn finish(mut self) -> Result<FrontendIr, EmitError> {
@@ -14724,7 +14709,12 @@ fn assign_expr(stmt: &Stmt) -> Result<(LocalSlot, &Expr), EmitError> {
     Ok((*index, expr))
 }
 
-fn require_initial_edge(stmt: &Stmt, table: LocalSlot, key: f64, bits: u64) -> Result<(), EmitError> {
+fn require_initial_edge(
+    stmt: &Stmt,
+    table: LocalSlot,
+    key: f64,
+    bits: u64,
+) -> Result<(), EmitError> {
     let (slot, expr) = assign_expr(stmt)?;
     let args = hosted(expr, "lua_internal::set_edge")?;
     let [owner, index, value] = args else {
@@ -14732,7 +14722,10 @@ fn require_initial_edge(stmt: &Stmt, table: LocalSlot, key: f64, bits: u64) -> R
             "parallel index initial edge must set one numeric field",
         ));
     };
-    if slot != table || var_of(owner)? != table || float_bits(index)? != key.to_bits() || float_bits(value)? != bits
+    if slot != table
+        || var_of(owner)? != table
+        || float_bits(index)? != key.to_bits()
+        || float_bits(value)? != bits
     {
         return Err(EmitError::TargetShapeMismatch(
             "parallel index initial edge does not match the pinned literal",
@@ -14785,7 +14778,8 @@ fn require_saved_write(
             "parallel index write must set one saved field",
         ));
     };
-    if slot != table || var_of(owner)? != table || var_of(index)? != key || var_of(stored)? != value {
+    if slot != table || var_of(owner)? != table || var_of(index)? != key || var_of(stored)? != value
+    {
         return Err(EmitError::TargetShapeMismatch(
             "parallel index write must load the saved index and the saved value",
         ));
@@ -17360,8 +17354,10 @@ fn return_literal_concat_chain_shape(
             "return of \"a\" .. \"b\" .. \"c\" must call concat_strings",
         ));
     }
-    let [Expr::String(left), Expr::Call(_, inner_generics, inner_args, Some(inner), None)] =
-        args.as_slice()
+    let [
+        Expr::String(left),
+        Expr::Call(_, inner_generics, inner_args, Some(inner), None),
+    ] = args.as_slice()
     else {
         return Err(EmitError::TargetShapeMismatch(
             "return of \"a\" .. \"b\" .. \"c\" must concatenate the left literal with the inner call",

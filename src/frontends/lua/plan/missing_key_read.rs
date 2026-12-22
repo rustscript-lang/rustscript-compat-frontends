@@ -58,9 +58,7 @@ fn absent_key(expr: &Expr) -> Option<(AbsentKey, Span)> {
     };
     let key = match step {
         Suffix::Index {
-            key,
-            nav: false,
-            ..
+            key, nav: false, ..
         } => {
             let bits = canonical_integer(key)?;
             if bits != 1.0f64.to_bits() {
@@ -69,9 +67,7 @@ fn absent_key(expr: &Expr) -> Option<(AbsentKey, Span)> {
             AbsentKey::IndexOne
         }
         Suffix::Field {
-            name,
-            nav: false,
-            ..
+            name, nav: false, ..
         } if name.bytes == b"k" => AbsentKey::FieldK,
         _ => return None,
     };
@@ -85,10 +81,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     let Stmt::Local { names, values, .. } = made else {
         return None;
     };
-    let [LocalName {
-        name: table_name,
-        const_binding: false,
-    }] = names.as_slice()
+    let [
+        LocalName {
+            name: table_name,
+            const_binding: false,
+        },
+    ] = names.as_slice()
     else {
         return None;
     };
@@ -116,10 +114,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     else {
         return None;
     };
-    let [LocalName {
-        name: result_name,
-        const_binding: false,
-    }] = result_names.as_slice()
+    let [
+        LocalName {
+            name: result_name,
+            const_binding: false,
+        },
+    ] = result_names.as_slice()
     else {
         return None;
     };

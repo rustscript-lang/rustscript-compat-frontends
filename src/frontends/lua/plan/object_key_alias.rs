@@ -47,10 +47,12 @@ fn empty_table(stmt: &Stmt) -> Option<(&[u8], Span)> {
     let Stmt::Local { names, values, .. } = stmt else {
         return None;
     };
-    let [LocalName {
-        name,
-        const_binding: false,
-    }] = names.as_slice()
+    let [
+        LocalName {
+            name,
+            const_binding: false,
+        },
+    ] = names.as_slice()
     else {
         return None;
     };
@@ -64,9 +66,10 @@ fn empty_table(stmt: &Stmt) -> Option<(&[u8], Span)> {
 }
 
 fn distinct(names: &[&[u8]]) -> bool {
-    names.iter().enumerate().all(|(index, name)| {
-        !name.is_empty() && !names[..index].contains(name)
-    })
+    names
+        .iter()
+        .enumerate()
+        .all(|(index, name)| !name.is_empty() && !names[..index].contains(name))
 }
 
 fn object_write<'a>(stmt: &'a Stmt, owner: &[u8], key: &[u8]) -> Option<(&'a Span, String)> {
@@ -79,12 +82,14 @@ fn object_write<'a>(stmt: &'a Stmt, owner: &[u8], key: &[u8]) -> Option<(&'a Spa
     else {
         return None;
     };
-    let [AssignTarget::Index {
-        table,
-        key: index,
-        nav: false,
-        ..
-    }] = targets.as_slice()
+    let [
+        AssignTarget::Index {
+            table,
+            key: index,
+            nav: false,
+            ..
+        },
+    ] = targets.as_slice()
     else {
         return None;
     };
@@ -98,7 +103,12 @@ fn object_write<'a>(stmt: &'a Stmt, owner: &[u8], key: &[u8]) -> Option<(&'a Spa
     Some((span, text.to_string()))
 }
 
-fn unbound_rawget<'a>(unit: &Unit<'a>, expr: &'a Expr, owner: &[u8], original: &[u8]) -> Option<&'a Span> {
+fn unbound_rawget<'a>(
+    unit: &Unit<'a>,
+    expr: &'a Expr,
+    owner: &[u8],
+    original: &[u8],
+) -> Option<&'a Span> {
     let Expr::SuffixChain { span, base, steps } = expr else {
         return None;
     };
@@ -118,11 +128,13 @@ fn unbound_rawget<'a>(unit: &Unit<'a>, expr: &'a Expr, owner: &[u8], original: &
     if !has_no_visible_env(unit.resolution(), name.span, site.function_id) {
         return None;
     }
-    let [Suffix::Call {
-        args: ast::Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Call {
+            args: ast::Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -136,8 +148,16 @@ fn unbound_rawget<'a>(unit: &Unit<'a>, expr: &'a Expr, owner: &[u8], original: &
 }
 
 pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
-    let [owner_stmt, original_stmt, other_stmt, absent_stmt, alias_stmt, alias_write_stmt, other_write_stmt, returned] =
-        unit.chunk().body.stmts.as_slice()
+    let [
+        owner_stmt,
+        original_stmt,
+        other_stmt,
+        absent_stmt,
+        alias_stmt,
+        alias_write_stmt,
+        other_write_stmt,
+        returned,
+    ] = unit.chunk().body.stmts.as_slice()
     else {
         return None;
     };
@@ -148,10 +168,12 @@ pub(super) fn derive(unit: &Unit<'_>) -> Option<Witness> {
     let Stmt::Local { names, values, .. } = alias_stmt else {
         return None;
     };
-    let [LocalName {
-        name: alias_name,
-        const_binding: false,
-    }] = names.as_slice()
+    let [
+        LocalName {
+            name: alias_name,
+            const_binding: false,
+        },
+    ] = names.as_slice()
     else {
         return None;
     };

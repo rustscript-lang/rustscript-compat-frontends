@@ -97,11 +97,13 @@ fn builtin_call<'a>(
     let Expr::SuffixChain { base, steps, .. } = expr else {
         return None;
     };
-    let [Suffix::Call {
-        args: Args::List(list),
-        nav: false,
-        ..
-    }] = steps.as_slice()
+    let [
+        Suffix::Call {
+            args: Args::List(list),
+            nav: false,
+            ..
+        },
+    ] = steps.as_slice()
     else {
         return None;
     };
@@ -115,7 +117,9 @@ fn add_of(unit: &Unit<'_>, expr: &Expr, left: BindingId, right: BindingId) -> bo
     let [step] = steps.as_slice() else {
         return false;
     };
-    step.op == BinOp::Add && named_use(unit, base, left, CHUNK) && named_use(unit, &step.expr, right, CHUNK)
+    step.op == BinOp::Add
+        && named_use(unit, base, left, CHUNK)
+        && named_use(unit, &step.expr, right, CHUNK)
 }
 
 fn if_return<'a>(stmt: &'a Stmt) -> Option<(&'a Expr, &'a Expr)> {
@@ -176,7 +180,9 @@ fn count_stmt(stmt: &Stmt) -> u32 {
         Stmt::If { arms, .. } => {
             1 + arms
                 .iter()
-                .map(|arm| count_expr(&arm.cond) + arm.body.stmts.iter().map(count_stmt).sum::<u32>())
+                .map(|arm| {
+                    count_expr(&arm.cond) + arm.body.stmts.iter().map(count_stmt).sum::<u32>()
+                })
                 .sum::<u32>()
         }
         _ => 1,
@@ -217,10 +223,7 @@ fn success(unit: &Unit<'_>) -> Option<Success> {
         return None;
     }
     let callee = binding(unit, name, resolve::BindingKind::Function)?;
-    let Stmt::Local {
-        names, values, ..
-    } = local_stmt
-    else {
+    let Stmt::Local { names, values, .. } = local_stmt else {
         return None;
     };
     let ([ok_name, a_name, b_name], [call]) = (names.as_slice(), values.exprs.as_slice()) else {
@@ -316,10 +319,7 @@ fn guest_error(unit: &Unit<'_>) -> Option<GuestError> {
         return None;
     }
     let callee = binding(unit, name, resolve::BindingKind::Function)?;
-    let Stmt::Local {
-        names, values, ..
-    } = local_stmt
-    else {
+    let Stmt::Local { names, values, .. } = local_stmt else {
         return None;
     };
     let ([ok_name, message_name], [call]) = (names.as_slice(), values.exprs.as_slice()) else {
@@ -441,10 +441,7 @@ fn xpcall(unit: &Unit<'_>) -> Option<Xpcall> {
     let handler_role = binding(unit, handler_name, resolve::BindingKind::Function)?;
     let param_role = binding(unit, param, resolve::BindingKind::Param)?;
     let callee_role = binding(unit, callee_name, resolve::BindingKind::Function)?;
-    let Stmt::Local {
-        names, values, ..
-    } = local_stmt
-    else {
+    let Stmt::Local { names, values, .. } = local_stmt else {
         return None;
     };
     let ([ok_name, value_name], [call]) = (names.as_slice(), values.exprs.as_slice()) else {
@@ -456,7 +453,8 @@ fn xpcall(unit: &Unit<'_>) -> Option<Xpcall> {
     let [probe, handler_arg] = builtin_call(unit, call, "xpcall", CHUNK)? else {
         return None;
     };
-    if !named_use(unit, probe, callee_role, CHUNK) || !named_use(unit, handler_arg, handler_role, CHUNK)
+    if !named_use(unit, probe, callee_role, CHUNK)
+        || !named_use(unit, handler_arg, handler_role, CHUNK)
     {
         return None;
     }
@@ -484,13 +482,7 @@ fn xpcall(unit: &Unit<'_>) -> Option<Xpcall> {
     {
         return None;
     }
-    let ast_nodes = nodes(&[
-        handler_stmt,
-        callee_stmt,
-        local_stmt,
-        if_stmt,
-        return_stmt,
-    ]);
+    let ast_nodes = nodes(&[handler_stmt, callee_stmt, local_stmt, if_stmt, return_stmt]);
     // Handler return (3), error function (6), `xpcall(name, name)` (6),
     // if returning 0 (4), return name (2).
     if ast_nodes != 21 {
