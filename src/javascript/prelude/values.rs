@@ -346,6 +346,167 @@ pub(crate) fn append_direct_text_error(
     Ok(index)
 }
 
+/// Call/`new` dispatch for the reserved unbound private `InternalError`
+/// constructor.
+///
+/// The split capacity-refusal path reserves a private `InternalError`-shaped
+/// prototype and constructor (code `INTERNAL_ERROR_CODE`) whenever `split`
+/// can be reached but the source never selected the public `InternalError`
+/// binding. A caught refusal therefore exposes that constructor to guest code
+/// as `caught.constructor`. This adapter gives the code the mqjs observable
+/// behavior instead of the terminal dispatch assertion: one fresh
+/// Error-branded instance whose prototype is the reserved private prototype,
+/// whose `constructor` is that same private function, and whose private
+/// message edge is the first actual. An absent or Undefined first actual is
+/// the empty String; a String is used directly; every other value goes
+/// through the same String-hint ToString the ordinary property-key path
+/// uses, so a throwing conversion propagates as the managed error.
+pub(crate) fn append_private_internal_error(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    carrier_schema: &TypeSchema,
+    span: swc_common::Span,
+    statements: &mut Vec<Stmt>,
+) -> Result<u16, ParseError> {
+    use super::object::*;
+    let index = fresh_index(lower, ir, span)?;
+    let carrier = lower.slot(span)?;
+    let args = lower.slot(span)?;
+    let heap = lower.heap_ref(span)?.helpers;
+    let intrinsic = lower.intrinsics.expect("intrinsics");
+    let objects = lower.objects.expect("object runtime");
+    let proto_root = super::intrinsics::split_fallback_proto_root(lower);
+    if proto_root < 0 {
+        return Err(lower.error(
+            span,
+            "the private InternalError constructor requires the split reservation",
+        ));
+    }
+    let mut e = Emit::new(lower, span, carrier)?;
+    let l = e.line;
+    let sp = e.lower.ir_span(span);
+    let schema = value::logical_result_schema();
+    let converted_schema = result_schema(value::schema());
+    let out = e.temp(
+        schema.clone(),
+        value::result_ok(value::completion_normal(), sp),
+    )?;
+    let argc = e.integer()?;
+    let message = e.boxed()?;
+    let raw = e.boxed()?;
+    let converted = e.boxed()?;
+    let conversion = e.temp(
+        converted_schema.clone(),
+        result(converted_schema.clone(), true, value::undefined(), sp),
+    )?;
+    let err = e.boxed()?;
+    let error = e.boxed()?;
+    let base = e.integer()?;
+    let frame = e.integer()?;
+    let active = e.boolean()?;
+    let args_ref = || Expr::Borrow(Box::new(var(args)));
+    let mut body = vec![
+        assign(argc, call(B::Len.call_index(), vec![args_ref()]), l),
+        assign(frame, call(heap.root_enter, vec![var(carrier), int(6)]), l),
+        assign(active, Expr::Bool(true), l),
+    ];
+    // The absent/Undefined message is the empty String, published in entry 0.
+    let empty = super::intrinsics::string(&mut e, "", frame, 0, &mut body)?;
+    body.push(assign(message, var(empty), l));
+    // A String actual is already the message; it replaces the empty String in
+    // the same rooted entry so it survives the instance allocation.
+    let raw_string = vec![assign(message, var(raw), l), e.root(var(frame), int(0), var(message))?];
+    // Any other primitive or object runs the shared String-hint ToString.
+    // key_string uses entries 3..=5 as scratch; entries 0/1 stay message/raw.
+    let mut convert = vec![assign(
+        conversion,
+        call(
+            objects.key_string,
+            vec![var(carrier), var(raw), var(frame)],
+        ),
+        l,
+    )];
+    let converted_ok = vec![
+        assign(message, var(converted), l),
+        e.root(var(frame), int(0), var(message))?,
+    ];
+    let converted_fail = vec![
+        assign(out, value::result_err(var(err), sp), l),
+        assign(active, Expr::Bool(false), l),
+    ];
+    convert.push(matched(
+        &mut e,
+        conversion,
+        converted_schema,
+        converted,
+        err,
+        converted_ok,
+        converted_fail,
+    )?);
+    body.push(branch(
+        lt(int(0), var(argc)),
+        vec![
+            assign(raw, call(B::Get.call_index(), vec![args_ref(), int(0)]), l),
+            e.root(var(frame), int(1), var(raw))?,
+            branch(
+                tag_is(var(raw), value::STRING),
+                raw_string,
+                vec![branch(tag_is(var(raw), value::UNDEFINED), vec![], convert, l)],
+                l,
+            ),
+        ],
+        vec![],
+        l,
+    ));
+    let mut allocate_error = vec![
+        assign(
+            error,
+            call(
+                intrinsic.allocate,
+                vec![
+                    var(carrier),
+                    int(layout::KIND_OBJECT),
+                    call(intrinsic.root, vec![var(carrier), int(proto_root)]),
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(layout::OBJECT_ERROR_INSTANCE_BRAND),
+                    var(frame),
+                    int(4),
+                    Expr::Float(0.0),
+                ],
+            ),
+            l,
+        ),
+        assign(base, e.base(var(error)), l),
+    ];
+    super::intrinsics::write_error_message_pair(&mut e, base, message, &mut allocate_error)?;
+    allocate_error.push(assign(
+        out,
+        value::result_ok(value::completion_return(var(error)), sp),
+        l,
+    ));
+    body.push(branch(var(active), allocate_error, vec![], l));
+    body.push(e.effect(heap.root_leave, vec![var(carrier), var(frame)])?);
+    let body = e.finish(body);
+    declare(
+        ir,
+        statements,
+        "__compat_es5_private_internal_error",
+        index,
+        vec![carrier, args],
+        vec![
+            carrier_schema.clone(),
+            TypeSchema::Array(Box::new(value::schema())),
+        ],
+        schema,
+        body,
+        var(out),
+        l,
+    );
+    Ok(index)
+}
+
 /// Finite source/intrinsic dispatch with the physical four-argument ABI.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_dispatch(
@@ -672,6 +833,27 @@ pub(crate) fn append_dispatch(
                     value::result_err(call(intrinsic.type_error, vec![var(carrier)]), source_span),
                     line,
                 )],
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
+    // The reserved unbound private InternalError constructor has no public
+    // binding and therefore no selected allocator arm. Its private function
+    // carries INTERNAL_ERROR_CODE and reaches dispatch through the caught
+    // error's prototype `constructor` row. One adapter outside this table
+    // gives it a fresh Error instance on the reserved private prototype;
+    // when the public binding was selected the helper is absent and the
+    // selected arm above owns the code. The private prototype and error
+    // template are already permanent roots, so this arm only publishes one
+    // fresh instance and its message text.
+    if let Some(private_internal_error) = e.lower.helper_private_internal_error {
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::INTERNAL_ERROR_CODE)),
+            vec![assign(
+                out,
+                call(private_internal_error, vec![var(carrier), var(args)]),
                 line,
             )],
             tail,

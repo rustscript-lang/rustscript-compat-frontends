@@ -275,6 +275,11 @@ pub(super) struct Lowerer<'a> {
     /// fallback prototype/constructor/template used by the managed
     /// capacity-refusal path.
     pub(super) string_split_used: std::cell::Cell<bool>,
+    /// Private `new`-less/call dispatch for the reserved unbound
+    /// `InternalError` constructor. Present only when the split refusal path
+    /// reserved the private prototype/constructor pair and the source never
+    /// selected the public `InternalError` binding.
+    pub(super) helper_private_internal_error: Option<u16>,
     /// Optional function-shaped `String` carrier. A shadowed spelling does not select it.
     pub(super) string_namespace_used: std::cell::Cell<bool>,
     pub(super) array_namespace_used: std::cell::Cell<bool>,
@@ -7788,6 +7793,7 @@ helper_construct: None,
         string_search_used: std::cell::Cell::new(false),
         string_match_used: std::cell::Cell::new(false),
         string_split_used: std::cell::Cell::new(false),
+        helper_private_internal_error: None,
         string_namespace_used: std::cell::Cell::new(false),
         array_namespace_used: std::cell::Cell::new(false),
         array_constructor_used: std::cell::Cell::new(false),
@@ -8336,6 +8342,7 @@ helper_construct: None,
         string_search_used: std::cell::Cell::new(false),
         string_match_used: std::cell::Cell::new(false),
         string_split_used: std::cell::Cell::new(false),
+        helper_private_internal_error: None,
         string_namespace_used: std::cell::Cell::new(false),
         array_namespace_used: std::cell::Cell::new(false),
         array_constructor_used: std::cell::Cell::new(false),
@@ -8874,6 +8881,11 @@ helper_construct: None,
             .and_then(|i| i.checked_add(u16::from(lower.function_prototype_used.get())))
             .and_then(|i| i.checked_add(2 * u16::from(lower.construct_used.get())))
             .and_then(|i| {
+                i.checked_add(u16::from(
+                    super::prelude::intrinsics::split_fallback_private_proto_live(&lower),
+                ))
+            })
+            .and_then(|i| {
                 i.checked_add(if super::prelude::math::used(&lower) {
                     super::prelude::math::COUNT
                 } else {
@@ -8942,6 +8954,23 @@ helper_construct: None,
                 probe_span,
                 &mut statements,
             )?);
+        }
+        // The split refusal reserves a private InternalError prototype and
+        // constructor only when the source never selected the public binding.
+        // Give the reserved constructor one call/new adapter: it allocates a
+        // fresh Error-branded instance on the private prototype with the
+        // first actual as its message. Appended after the object helpers
+        // because a non-String message reuses the shared key ToString.
+        if super::prelude::intrinsics::split_fallback_private_proto_live(&lower) {
+            lower.helper_private_internal_error = Some(
+                super::prelude::values::append_private_internal_error(
+                    &mut lower,
+                    &mut base_ir,
+                    &carrier_schema,
+                    probe_span,
+                    &mut statements,
+                )?,
+            );
         }
         lower.append_string_length_adapter(
             &mut base_ir,

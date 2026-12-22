@@ -3026,3 +3026,136 @@ splitShapeOk;
     );
     assert!(ok, "non-bound InternalError fallback shape must match mqjs");
 }
+
+/// Computed-key `split` under the same tight-memory fixture. The key
+/// expression `"sp" + "lit"` is not a literal, so the member name is only
+/// known at runtime; the conservative reservation must still cover it. The
+/// prepared String/Reference consumer resolves the real `split` row, and the
+/// capacity-refusal branch returns the reserved managed `InternalError`
+/// instead of reaching any terminal dispatch assertion. A constant String
+/// computed key keeps the precise literal route and still returns the
+/// ordinary parts Array.
+#[test]
+fn regexp_cew38_split_computed_key_tight_memory_managed_error() {
+    let pattern254 = format!("{}{}", "(".repeat(254), format!(".{}", ")".repeat(254)));
+    let subject = "a".repeat(52);
+    let script = format!(
+        r#"
+var splitComputedLiteral = "a,b"["split"](",");
+var splitComputedLiteralOk = splitComputedLiteral.length === 2
+    && splitComputedLiteral[0] === "a" && splitComputedLiteral[1] === "b";
+var splitComputedKeyCaught = false;
+try {{
+    var splitComputedSubject = "{subject}";
+    splitComputedSubject["sp" + "lit"](/{pattern254}/);
+}} catch (splitComputedKeyError) {{
+    splitComputedKeyCaught = splitComputedKeyError.name === "InternalError"
+        && splitComputedKeyError.message === "out of memory";
+}}
+splitComputedLiteralOk && splitComputedKeyCaught;
+"#
+    );
+    let ok = run_split_tight_source(&script, false);
+    assert!(
+        ok,
+        "computed-key split must return the managed failure"
+    );
+}
+
+/// The unbound private `InternalError` constructor is reachable through the
+/// caught split refusal's prototype `constructor` row. Calling it (with or
+/// without `new`) must publish a fresh Error-branded instance on that same
+/// private prototype, with the private constructor identity, inherited
+/// `name`, no own `name`/`message`, and the first actual as its message
+/// (`""` when absent or Undefined; non-Strings convert through the ordinary
+/// String-hint ToString). This is the mqjs observable shape of
+/// `new InternalError(message)`.
+#[test]
+fn regexp_cew38_split_unbound_internal_error_constructor_dispatch() {
+    let ok = run_split_tight_source(
+        r#"
+var splitCtorOk = false;
+try {
+    "abcdefghij".split("");
+    splitCtorOk = false;
+} catch (splitCtorError) {
+    var splitCtorProto = Object.getPrototypeOf(splitCtorError);
+    var splitCtor = splitCtorError.constructor;
+    var splitCalled = splitCtor("x");
+    var splitNew = new splitCtorError.constructor("y");
+    var splitEmpty = splitCtor();
+    var splitNewEmpty = new splitCtorError.constructor();
+    var splitNumber = splitCtor(7);
+    splitCtorOk = true;
+    if (typeof splitCtor !== "function") splitCtorOk = false;
+    if (splitCtor.prototype !== splitCtorProto) splitCtorOk = false;
+    if (splitCtor.length !== 1) splitCtorOk = false;
+    if (splitCtor.name !== "InternalError") splitCtorOk = false;
+    if (Object.getPrototypeOf(splitCalled) !== splitCtorProto) splitCtorOk = false;
+    if (splitCalled.constructor !== splitCtor) splitCtorOk = false;
+    if (splitCalled.name !== "InternalError") splitCtorOk = false;
+    if (splitCalled.message !== "x") splitCtorOk = false;
+    if (splitCalled.hasOwnProperty("message")) splitCtorOk = false;
+    if (splitCalled.hasOwnProperty("name")) splitCtorOk = false;
+    if (Object.prototype.toString.call(splitCalled) !== "[object Error]") splitCtorOk = false;
+    if (splitCalled.toString() !== "InternalError: x") splitCtorOk = false;
+    if (Object.getPrototypeOf(splitNew) !== splitCtorProto) splitCtorOk = false;
+    if (splitNew.constructor !== splitCtor) splitCtorOk = false;
+    if (splitNew.message !== "y") splitCtorOk = false;
+    if (splitNew.toString() !== "InternalError: y") splitCtorOk = false;
+    if (splitEmpty.message !== "") splitCtorOk = false;
+    if (splitEmpty.toString() !== "InternalError: ") splitCtorOk = false;
+    if (splitNewEmpty.message !== "") splitCtorOk = false;
+    if (splitNumber.message !== "7") splitCtorOk = false;
+    if (splitCalled === splitNew) splitCtorOk = false;
+}
+splitCtorOk;
+"#,
+        true,
+    );
+    assert!(
+        ok,
+        "unbound private InternalError constructor call/new must match mqjs"
+    );
+    if let Some(mqjs) = std::env::var_os("REGEXP_MICRO_MQJS") {
+        assert_pinned_mqjs(Path::new(&mqjs));
+        check_micro(
+            r#"
+var ctorShape = false;
+var proto = InternalError.prototype;
+var ctor = InternalError;
+var made = ctor("x");
+var newer = new ctor("y");
+var empty = ctor();
+ctorShape = typeof ctor === "function" && ctor.prototype === proto
+    && ctor.length === 1 && ctor.name === "InternalError"
+    && Object.getPrototypeOf(made) === proto && made.constructor === ctor
+    && made.name === "InternalError" && made.message === "x"
+    && !made.hasOwnProperty("message") && !made.hasOwnProperty("name")
+    && Object.prototype.toString.call(made) === "[object Error]"
+    && made.toString() === "InternalError: x"
+    && Object.getPrototypeOf(newer) === proto && newer.constructor === ctor
+    && newer.message === "y" && empty.message === "";
+ctorShape;
+"#,
+            &[("unbound-internal-error-constructor", true)],
+        );
+    }
+}
+
+/// An unresolved computed member key selects the split reservation even when
+/// the source never reaches `split`. The reservation is permanent-root only:
+/// ordinary object and Array computed reads must keep their exact behavior.
+#[test]
+fn regexp_cew38_computed_key_without_split_still_runs() {
+    check_compat(
+        r#"
+var computedObject = {alpha: 7};
+var computedKey = "al" + "pha";
+var computedArray = [4, 5];
+var computedIndex = 1;
+computedObject[computedKey] === 7 && computedArray[computedIndex] === 5;
+"#,
+        &[("computed-key-without-split", true)],
+    );
+}

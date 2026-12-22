@@ -633,6 +633,18 @@ impl Lowerer<'_> {
         let array_string_name = receiver == Receiver::Array
             && key_kind == Kind::String
             && matches!(role, Role::Get | Role::Call);
+        // A known String receiver reaches its prototype rows through the same
+        // prepared Reference when the key is a proved String or a Dynamic
+        // value. The primitive Get then walks the live String header (`length`,
+        // canonical in-range index) and the private String prototype, exactly
+        // like an identifier member read; a write/delete role stays out.
+        let string_key_read = receiver == Receiver::String
+            && !matches!(
+                Self::unwrap_parens(&key_expr),
+                ast::Expr::Lit(ast::Lit::Str(_))
+            )
+            && matches!(key_kind, Kind::String | Kind::Dynamic)
+            && matches!(role, Role::Get | Role::Call);
         if !matches!(
             receiver,
             Receiver::Object
@@ -641,6 +653,7 @@ impl Lowerer<'_> {
                 | Receiver::Undefined
                 | Receiver::Dynamic
         ) && !array_string_name
+            && !string_key_read
         {
             // A read/call observation on any other receiver route (another
             // key kind, a write/delete role, or a primitive receiver) is
@@ -1234,7 +1247,11 @@ impl Lowerer<'_> {
             body.push(saved);
             return Ok((body, owned, base_slot, key_slot, reference));
         }
-        reference::admit_object_receiver(self, span, base.kind)?;
+        // A sealed String receiver is a primitive Reference base, not a plain
+        // object, so the object-domain gate must not reject it.
+        if site.receiver != Receiver::String {
+            reference::admit_object_receiver(self, span, base.kind)?;
+        }
         let mut owned = base.owned_roots;
         let (base_slot, mut body) = self.bind_temp(base.expr, member.obj.span())?;
         owned.push(base_slot);
@@ -1360,6 +1377,16 @@ impl Lowerer<'_> {
             Receiver::Array if site.key == Mode::String => self.append_member_continuation(
                 site, base_slot, input, key_slot, reference, span, ready, consumer,
             ),
+            // A known String receiver with a String/Dynamic key reads through
+            // the ordinary Reference: the runtime Get owns the live String
+            // header rows and then walks the private String prototype.
+            Receiver::String
+                if matches!(site.key, Mode::String | Mode::Dynamic) =>
+            {
+                self.append_member_continuation(
+                    site, base_slot, input, key_slot, reference, span, ready, consumer,
+                )
+            }
             Receiver::Array | Receiver::Boolean | Receiver::Number | Receiver::String => Err(self
                 .error(
                     span,
@@ -1983,6 +2010,7 @@ mod tests {
             string_search_used: std::cell::Cell::new(false),
             string_match_used: std::cell::Cell::new(false),
             string_split_used: std::cell::Cell::new(false),
+            helper_private_internal_error: None,
             string_namespace_used: std::cell::Cell::new(false),
             array_namespace_used: std::cell::Cell::new(false),
             array_constructor_used: std::cell::Cell::new(false),

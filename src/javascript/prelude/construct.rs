@@ -19,7 +19,7 @@ use super::super::{
     representation as value,
 };
 use super::object::{
-    Emit, add, assign, branch, call, choose, declare, eq, field, int, lt, matched, result,
+    Emit, add, assign, branch, call, choose, declare, eq, field, int, lt, matched, or, result,
     tag_is, var,
 };
 use vm::{FrontendIr, ParseError, Stmt as S, TypeSchema as T};
@@ -167,7 +167,17 @@ pub(crate) fn append(
             branch(
                 eq(var(kind), int(layout::KIND_FUNCTION)),
                 vec![branch(
-                    lt(e.decoded(add(var(base), int(5))), int(256)),
+                    or(
+                        lt(e.decoded(add(var(base), int(5))), int(256)),
+                        if super::intrinsics::split_fallback_private_proto_live(e.lower) {
+                            eq(
+                                e.decoded(add(var(base), int(5))),
+                                int(super::intrinsics::INTERNAL_ERROR_CODE),
+                            )
+                        } else {
+                            vm::Expr::Bool(false)
+                        },
+                    ),
                     ordinary,
                     fail.clone(),
                     l,
@@ -249,7 +259,17 @@ pub(crate) fn append_check(
                 branch(
                     eq(e.decoded(var(base)), int(layout::KIND_FUNCTION)),
                     vec![branch(
-                        lt(e.decoded(add(var(base), int(5))), int(256)),
+                        or(
+                            lt(e.decoded(add(var(base), int(5))), int(256)),
+                            if super::intrinsics::split_fallback_private_proto_live(e.lower) {
+                                eq(
+                                    e.decoded(add(var(base), int(5))),
+                                    int(super::intrinsics::INTERNAL_ERROR_CODE),
+                                )
+                            } else {
+                                vm::Expr::Bool(false)
+                            },
+                        ),
                         vec![assign(
                             out,
                             result(vschema.clone(), true, value::undefined(), sp),

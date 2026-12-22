@@ -721,6 +721,7 @@ mod tests {
                 string_search_used: std::cell::Cell::new(false),
                 string_match_used: std::cell::Cell::new(false),
                 string_split_used: std::cell::Cell::new(false),
+                helper_private_internal_error: None,
                 string_namespace_used: std::cell::Cell::new(false),
                 array_namespace_used: std::cell::Cell::new(false),
                 array_constructor_used: std::cell::Cell::new(false),

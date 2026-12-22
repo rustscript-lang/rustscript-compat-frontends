@@ -1439,8 +1439,12 @@ pub(crate) fn global_this_root(lower: &Lowerer<'_>) -> i64 {
 /// InternalError-shaped prototype and constructor (reachable from the error's
 /// prototype chain) so the caught value has the mqjs observable shape:
 /// inherited `name`, no own `name`/`message`, and a constructor whose
-/// prototype is the error's prototype.
-fn split_fallback_private_proto_live(lower: &Lowerer<'_>) -> bool {
+/// prototype is the error's prototype. That private constructor carries
+/// `INTERNAL_ERROR_CODE`; `append_private_internal_error` gives the code a
+/// call/`new` adapter that publishes a fresh instance on the same private
+/// prototype, so `caught.constructor(message)` behaves like
+/// `new InternalError(message)`.
+pub(crate) fn split_fallback_private_proto_live(lower: &Lowerer<'_>) -> bool {
     lower.string_split_used.get() && !OptionalError::Internal.is_selected(lower)
 }
 
