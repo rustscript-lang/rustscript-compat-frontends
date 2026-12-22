@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use swc_common::Span;
 use swc_ecma_ast as a;
 
-pub(super) const NAMES: [&str; 14] = [
+pub(super) const NAMES: [&str; 16] = [
     "Object",
     "Math",
     "parseInt",
@@ -19,11 +19,21 @@ pub(super) const NAMES: [&str; 14] = [
     "print",
     "console",
     "globalThis",
+    "setTimeout",
+    "clearTimeout",
 ];
 pub(super) const GC_INDEX: u8 = 10;
 pub(super) const PRINT_INDEX: u8 = 11;
 pub(super) const CONSOLE_INDEX: u8 = 12;
 pub(super) const GLOBAL_THIS_INDEX: u8 = 13;
+pub(super) const SET_TIMEOUT_INDEX: u8 = 14;
+pub(super) const CLEAR_TIMEOUT_INDEX: u8 = 15;
+pub(super) fn set_timeout_requested(plan: &Plan) -> bool {
+    plan.initial & (1 << SET_TIMEOUT_INDEX) != 0
+}
+pub(super) fn clear_timeout_requested(plan: &Plan) -> bool {
+    plan.initial & (1 << CLEAR_TIMEOUT_INDEX) != 0
+}
 pub(super) fn print_requested(plan: &Plan) -> bool {
     plan.initial & (1 << PRINT_INDEX) != 0
 }
@@ -1252,7 +1262,9 @@ mod tests {
                 "gc",
                 "print",
                 "console",
-                "globalThis"
+                "globalThis",
+                "setTimeout",
+                "clearTimeout"
             ]
         );
         for (source, mutated, initial, shared) in [

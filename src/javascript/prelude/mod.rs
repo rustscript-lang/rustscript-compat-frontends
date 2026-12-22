@@ -31,6 +31,9 @@ pub(super) mod regexp;
 pub(super) mod string_call;
 pub(super) mod string_from_code;
 pub(super) mod string_repeat;
+pub(super) mod timer;
+#[cfg(test)]
+mod timer_spike_tests;
 pub(super) mod undefined_box;
 pub(super) mod uri;
 pub(super) mod utf16_bridge;

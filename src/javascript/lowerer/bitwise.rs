@@ -96,6 +96,86 @@ impl Lowerer<'_> {
         ))
     }
 
+    /// ES5 `ToInt32` followed by the timer clamp: every negative result
+    /// becomes zero.
+    ///
+    /// An ordinary object argument runs the shared primitive-number
+    /// conversion, so `valueOf` is observable exactly as the ES5 contract
+    /// requires. Scalar arguments use the bounded ES5 `ToNumber` this frontend
+    /// already applies to call arguments (`Number`, `Null`, `Boolean` and
+    /// `String` through the published StringNumericLiteral parser; an
+    /// unproved dynamic value stays `NaN`). The 32-bit projection is the exact
+    /// `bitwise_uint32` + `signed` pair the bitwise operators use, and the
+    /// result is an `Int` slot, which is what the `compat_timer` imports
+    /// declare: the host never observes a Number.
+    pub(in crate::javascript) fn es5_to_int32_nonnegative(
+        &mut self,
+        value: u16,
+        kind: Kind,
+        span: swc_common::Span,
+    ) -> Result<(u16, Vec<Stmt>), ParseError> {
+        let line = self.line(span);
+        let mut stmts = Vec::new();
+        let number = if needs_to_primitive(kind) && !self.in_dead_capability() {
+            let helper = self
+                .objects
+                .as_ref()
+                .map(|objects| objects.numeric_default_value)
+                .ok_or_else(|| self.error(span, "ordinary runtime missing"))?;
+            let carrier = self.active_carrier(span)?;
+            let primitive = self.consume_value_result(
+                Self::guest_call(
+                    helper,
+                    vec![var(carrier), var(value), Expr::Bool(false)],
+                ),
+                span,
+                &mut stmts,
+            )?;
+            let (number, initialize) = self.bind_typed(f(0.0), TypeSchema::Float, span)?;
+            stmts.push(initialize);
+            let project = self.assign_primitive_number(primitive, number, span)?;
+            if let Some(normal) = self.pending_normal {
+                stmts.push(branch(var(normal), project, vec![], line));
+            } else {
+                stmts.extend(project);
+            }
+            number
+        } else {
+            let carrier = self.active_carrier(span)?;
+            let parser = self.published_number_parser().ok_or_else(|| {
+                self.error(
+                    span,
+                    "timer argument conversion requires the published Number parser",
+                )
+            })?;
+            let (number, initialize) = self.bind_typed(
+                super::super::prelude::values::number_argument(parser, carrier, var(value)),
+                TypeSchema::Float,
+                span,
+            )?;
+            stmts.push(initialize);
+            number
+        };
+        let (uint32, mut convert) = self.bitwise_uint32(number, span)?;
+        stmts.append(&mut convert);
+        let (signed_value, signed_init) =
+            self.bind_typed(signed(var(uint32)), TypeSchema::Float, span)?;
+        stmts.push(signed_init);
+        let clamped = choose(lt(var(signed_value), f(0.0)), f(0.0), var(signed_value));
+        let (clamped_value, clamped_init) = self.bind_typed(clamped, TypeSchema::Float, span)?;
+        stmts.push(clamped_init);
+        let (int, int_init) = self.bind_typed(
+            Self::builtin_call(
+                BuiltinFunction::CheckedIntFromNumber.call_index(),
+                vec![var(clamped_value)],
+            ),
+            TypeSchema::Int,
+            span,
+        )?;
+        stmts.push(int_init);
+        Ok((int, stmts))
+    }
+
     pub(super) fn bitwise_compute(
         &mut self,
         op: Operation,

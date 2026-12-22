@@ -1,0 +1,392 @@
+//! Focused unit tests for the Compat ES5 timer backend.
+//!
+//! Every test drives the real production descriptors from
+//! [`super::timer_host_module`] through a fixture catalog and a compiled
+//! fixture program, so slot assignment, admission, cancellation and the
+//! post-script drain are exercised through the real owned dispatch and the
+//! real `register_owned_timer` handoff. No guest JavaScript is needed: the
+//! fixture emits the exact IR the timer frontend slice emits.
+
+use std::sync::{Arc, Mutex};
+
+use vm::compiler::ir::ClosureExpr;
+use vm::{
+    CallOutcome, CallReturn, Expr as E, FrontendIr, HostApiCatalog, HostFunction,
+    HostFunctionRegistry, HostFunctionSchema, HostParamSchema, HostParamPassing, HostTypeSchema,
+    ParseError, SourcePlugin, Stmt as S, TimerBackend, TypeSchema as T, Value, Vm, VmError,
+    VmStatus,
+};
+
+use super::{ES5_TIMER_SLOTS, Es5TimerBackend, extend_catalog, install_es5_timer_runtime, timer_host_module};
+
+const FIXTURE_ID: &str = "es5-timer-backend-fixture";
+
+fn note_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(
+        "timer_fixture::note",
+        vec![HostParamSchema::value("value", HostTypeSchema::Int)],
+        HostTypeSchema::Unit,
+    )
+}
+
+fn fixture_catalog() -> Arc<HostApiCatalog> {
+    let base = HostApiCatalog::builder()
+        .build()
+        .expect("empty base catalog");
+    let base = extend_catalog(&base);
+    let mut builder = HostApiCatalog::builder();
+    for resource in base.resources() {
+        builder.resource(resource.clone());
+    }
+    for schema in base.structs() {
+        builder.named_struct(schema.clone());
+    }
+    for function in base.functions() {
+        builder.function(function.clone());
+    }
+    builder.function(note_schema());
+    Arc::new(builder.build().expect("fixture catalog should build"))
+}
+
+struct Note(Arc<Mutex<Vec<i64>>>);
+
+impl HostFunction for Note {
+    fn call(&mut self, _: &mut Vm, args: &[Value]) -> vm::VmResult<CallOutcome> {
+        if let Some(Value::Int(value)) = args.first() {
+            self.0.lock().unwrap().push(*value);
+        }
+        Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
+    }
+}
+
+/// One scripted timer registration.
+struct Registration {
+    delay_ms: i64,
+    /// Value the callback passes to `timer_fixture::note` when it fires.
+    payload: i64,
+}
+
+struct Fixture {
+    registrations: Vec<Registration>,
+    /// Extra `clearTimeout` arguments emitted after every registration; the
+    /// handle slot of the first registration is always slot 0, so `E::Var(0)`
+    /// cancels it.
+    cancels: Vec<E>,
+    /// Note the returned handle after each registration so slot assignment is
+    /// observable in the fixture's own trace.
+    note_handles: bool,
+}
+
+fn next_slot(ir: &mut FrontendIr) -> u16 {
+    let index = u16::try_from(ir.locals).expect("fixture slot fits u16");
+    ir.locals += 1;
+    index
+}
+
+impl SourcePlugin for Fixture {
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: vm::FrontendId::new(FIXTURE_ID),
+            extensions: &["timerfixture"],
+            typing_policy: vm::FrontendTypingPolicy::Strict,
+            supports_ownership_checking: true,
+        }
+    }
+
+    fn parse_source(
+        &self,
+        _: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
+        let mut ir = FrontendIr {
+            stmts: vec![],
+            locals: 0,
+            local_bindings: vec![],
+            struct_schemas: Default::default(),
+            unknown_type_spans: vec![],
+            functions: vec![],
+            function_impls: Default::default(),
+            stmt_sources: vec![],
+            function_sources: Default::default(),
+            use_declarations: vec![],
+            implicit_extern_names: vec![],
+            host_api_metadata: None,
+            semantic_index: None,
+            parsed_semantic_index: None,
+            catalog_visibility: None,
+            lexer_tokens: vec![],
+        };
+        let note = context.install_host_function(&mut ir, "timer_fixture::note", 1)?;
+        let set_timeout = context.install_host_function(&mut ir, "compat_timer::set_timeout", 2)?;
+        // An installed-but-unused import carries no resolved schema in the
+        // compiled program, so only declare the canceller when the fixture
+        // actually calls it.
+        let clear_timeout = if self.cancels.is_empty() {
+            0
+        } else {
+            context.install_host_function(&mut ir, "compat_timer::clear_timeout", 1)?
+        };
+        let zero_args = T::Callable {
+            params: vec![],
+            result: Box::new(T::Unknown),
+        };
+        let bool_arg = T::Callable {
+            params: vec![T::Bool],
+            result: Box::new(T::Unknown),
+        };
+        let handle_slots: Vec<u16> = (0..self.registrations.len())
+            .map(|_| next_slot(&mut ir))
+            .collect();
+        for (index, registration) in self.registrations.iter().enumerate() {
+            let callback = next_slot(&mut ir);
+            let captured = next_slot(&mut ir);
+            let parameter = next_slot(&mut ir);
+            let adapter = next_slot(&mut ir);
+            ir.stmts.push(S::Let {
+                index: callback,
+                declared_schema: Some(zero_args.clone()),
+                expr: E::Closure(ClosureExpr {
+                    param_slots: vec![],
+                    capture_copies: vec![],
+                    body: Box::new(E::Call(
+                        note,
+                        vec![],
+                        vec![E::Int(registration.payload)],
+                        None,
+                        None,
+                    )),
+                }),
+                line: 1,
+            });
+            ir.stmts.push(S::Let {
+                index: adapter,
+                declared_schema: Some(bool_arg.clone()),
+                expr: E::Closure(ClosureExpr {
+                    param_slots: vec![parameter],
+                    capture_copies: vec![(callback, captured)],
+                    body: Box::new(E::LocalCall(captured, vec![], vec![], None)),
+                }),
+                line: 1,
+            });
+            ir.stmts.push(S::Let {
+                index: handle_slots[index],
+                declared_schema: Some(T::Int),
+                expr: E::Call(
+                    set_timeout,
+                    vec![],
+                    vec![E::Int(registration.delay_ms), E::Var(adapter)],
+                    None,
+                    None,
+                ),
+                line: 1,
+            });
+            if self.note_handles {
+                ir.stmts.push(S::Expr {
+                    expr: E::Call(
+                        note,
+                        vec![],
+                        vec![E::Var(handle_slots[index])],
+                        None,
+                        None,
+                    ),
+                    line: 1,
+                });
+            }
+        }
+        if !self.cancels.is_empty() {
+            for cancel in &self.cancels {
+                ir.stmts.push(S::Expr {
+                    expr: E::Call(clear_timeout, vec![], vec![cancel.clone()], None, None),
+                    line: 1,
+                });
+            }
+        }
+        ir.stmts.push(S::Expr {
+            expr: handle_slots
+                .last()
+                .map_or(E::Int(0), |slot| E::Var(*slot)),
+            line: 1,
+        });
+        Ok(ir)
+    }
+}
+
+fn compile_fixture(fixture: &'static Fixture, catalog: &Arc<HostApiCatalog>) -> vm::Program {
+    vm::compile_source_with_flavor_and_options(
+        "es5 timer backend fixture",
+        vm::SourceFlavor::Plugin(vm::FrontendId::new(FIXTURE_ID)),
+        vm::CompileSourceFileOptions::new()
+            .with_source_plugin(fixture)
+            .with_host_api_catalog(Arc::clone(catalog)),
+    )
+    .unwrap_or_else(|error| panic!("fixture rejected: {error:?}"))
+    .program
+}
+
+fn run_fixture(fixture: Fixture) -> (Arc<Es5TimerBackend>, Vec<i64>, Result<VmStatus, VmError>) {
+    let fixture: &'static Fixture = Box::leak(Box::new(fixture));
+    let catalog = fixture_catalog();
+    let program = compile_fixture(fixture, &catalog);
+    let notes = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(Es5TimerBackend::new());
+    let mut registry = HostFunctionRegistry::restricted();
+    timer_host_module()
+        .install_from_catalog(&mut registry, &catalog)
+        .expect("timer descriptors should install from the fixture catalog");
+    let schema = vm::catalog_import_schemas(&catalog, "timer_fixture::note")
+        .into_iter()
+        .next()
+        .expect("note import schema");
+    let sink = Arc::clone(&notes);
+    registry
+        .register_catalog(schema, move || Box::new(Note(Arc::clone(&sink))))
+        .expect("note adapter should register");
+    registry.authorize_registered_builtin_import("timer_fixture::note");
+
+    let mut machine = Vm::new(program);
+    machine.set_jit_config(vm::JitConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    machine.set_fuel(10_000_000);
+    registry
+        .bind_vm_cached(&mut machine)
+        .expect("fixture adapters should bind");
+    install_es5_timer_runtime(&mut machine, Arc::clone(&backend));
+    let status = machine.run();
+    backend.drain();
+    let notes = notes.lock().unwrap().clone();
+    (backend, notes, status)
+}
+
+#[test]
+fn slots_are_lowest_free_and_drain_orders_by_due_time() {
+    let (backend, notes, status) = run_fixture(Fixture {
+        registrations: vec![
+            Registration {
+                delay_ms: 30,
+                payload: 1,
+            },
+            Registration {
+                delay_ms: 10,
+                payload: 2,
+            },
+            Registration {
+                delay_ms: 20,
+                payload: 3,
+            },
+        ],
+        cancels: Vec::new(),
+        note_handles: true,
+    });
+    assert_eq!(status.expect("fixture halts"), VmStatus::Halted);
+    // Registration-time notes record the returned handles, which are the
+    // lowest free slots 0, 1, 2. The callback notes then follow the drain
+    // order: 10 ms (payload 2), 20 ms (payload 3), 30 ms (payload 1).
+    assert_eq!(notes, vec![0, 1, 2, 2, 3, 1]);
+    assert_eq!(backend.pending_count(), 0);
+    assert_eq!(backend.running_count(), 0);
+}
+
+#[test]
+fn cancelled_slot_does_not_fire_and_unknown_handles_are_silent() {
+    let mut fixture = Fixture {
+        registrations: vec![Registration {
+            delay_ms: 0,
+            payload: 7,
+        }],
+        cancels: Vec::new(),
+        note_handles: true,
+    };
+    // After registration 0 (slot 0), cancel the live slot and two handles
+    // that do not exist. Every `clearTimeout` returns Unit and none of them
+    // raises.
+    fixture.cancels = vec![E::Var(0), E::Int(99), E::Int(-1)];
+    let (backend, notes, status) = run_fixture(fixture);
+    assert_eq!(status.expect("fixture halts"), VmStatus::Halted);
+    // Only the handle note remains: the cancelled callback never ran.
+    assert_eq!(notes, vec![0]);
+    assert_eq!(backend.pending_count(), 0);
+}
+
+#[test]
+fn seventeenth_live_timer_raises_too_many_timers() {
+    let registrations = (0..=ES5_TIMER_SLOTS)
+        .map(|_| Registration {
+            delay_ms: 0,
+            payload: 1,
+        })
+        .collect();
+    let (backend, notes, status) = run_fixture(Fixture {
+        registrations,
+        cancels: Vec::new(),
+        note_handles: true,
+    });
+    let error = status.expect_err("the seventeenth live timer must fail");
+    let message = format!("{error}");
+    assert!(
+        message.contains("too many timers"),
+        "unexpected error: {message}"
+    );
+    // The first sixteen registrations succeeded and were still live when the
+    // script aborted; the drain then runs them once, in slot order.
+    assert_eq!(notes[..ES5_TIMER_SLOTS], (0..16).collect::<Vec<i64>>()[..]);
+    assert_eq!(notes[ES5_TIMER_SLOTS..], [1; ES5_TIMER_SLOTS][..]);
+    assert_eq!(backend.pending_count(), 0);
+}
+
+#[test]
+fn drain_runs_same_deadline_timers_in_slot_order() {
+    let registrations = (0..4)
+        .map(|payload| Registration {
+            delay_ms: 0,
+            payload,
+        })
+        .collect();
+    let (_, notes, status) = run_fixture(Fixture {
+        registrations,
+        cancels: Vec::new(),
+        note_handles: false,
+    });
+    assert_eq!(status.expect("fixture halts"), VmStatus::Halted);
+    assert_eq!(notes, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn cancel_by_slot_is_silent_outside_the_slot_range() {
+    let backend = Es5TimerBackend::new();
+    assert!(!backend.cancel(-1).expect("cancel is infallible here"));
+    assert!(!backend.cancel(16).expect("cancel is infallible here"));
+    assert!(!backend.cancel(7).expect("cancel is infallible here"));
+    assert_eq!(backend.pending_count(), 0);
+}
+
+#[test]
+fn catalog_publishes_the_two_exact_signatures() {
+    let catalog = timer_host_module()
+        .catalog()
+        .expect("timer module catalog should build");
+    let names: Vec<String> = catalog
+        .functions()
+        .iter()
+        .map(|function| function.name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["compat_timer::set_timeout", "compat_timer::clear_timeout"]
+    );
+    let set_timeout = &catalog.functions()[0];
+    assert_eq!(set_timeout.params[0].ty, HostTypeSchema::Int);
+    assert_eq!(set_timeout.params[1].passing, HostParamPassing::TakeOwned);
+    assert_eq!(
+        set_timeout.params[1].ty,
+        HostTypeSchema::Callable {
+            params: vec![HostTypeSchema::Bool],
+            result: Box::new(HostTypeSchema::Unknown),
+        }
+    );
+    assert_eq!(set_timeout.return_type, HostTypeSchema::Int);
+    let clear = &catalog.functions()[1];
+    assert_eq!(clear.params[0].ty, HostTypeSchema::Int);
+    assert_eq!(clear.return_type, HostTypeSchema::Unit);
+}

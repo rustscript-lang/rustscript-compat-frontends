@@ -207,6 +207,22 @@ pub(super) struct Lowerer<'a> {
     /// Host index of `compat_performance::now_ms`, installed only when
     /// `performance_used`.
     pub(super) performance_now_host: Option<u16>,
+    /// Unshadowed `setTimeout` call or read. A source that never spells the
+    /// name pays no host import.
+    pub(super) set_timeout_used: std::cell::Cell<bool>,
+    /// An admitted `setTimeout(...)` call (not merely a read) selects the owned
+    /// timer import; an unused catalog import would fail the binding plan.
+    pub(super) set_timeout_called: std::cell::Cell<bool>,
+    /// Host index of `compat_timer::set_timeout`, installed only when
+    /// `set_timeout_used`.
+    pub(super) set_timeout_host: Option<u16>,
+    /// Unshadowed `clearTimeout` call or read.
+    pub(super) clear_timeout_used: std::cell::Cell<bool>,
+    /// An admitted `clearTimeout(...)` call selects its owned timer import.
+    pub(super) clear_timeout_called: std::cell::Cell<bool>,
+    /// Host index of `compat_timer::clear_timeout`, installed only when
+    /// `clear_timeout_used`.
+    pub(super) clear_timeout_host: Option<u16>,
     pub(super) global_this_used: std::cell::Cell<bool>,
     pub(super) global_this_aliases: std::collections::HashSet<scope::BindingId>,
     pub(super) number_namespace_used: std::cell::Cell<bool>,
@@ -5406,6 +5422,22 @@ impl Lowerer<'_> {
             }
             _ => None,
         };
+        if construct.is_none()
+            && let Some(ident) = bare_ident.as_deref()
+        {
+            // The two ES5 timer globals are lowered at their own call site:
+            // the delay coercion and the adapter closure are specific to
+            // this call shape, and the callee read has no side effect.
+            match reference::resolve(self, ident.sym.as_str()) {
+                reference::NameHit::BuiltinSetTimeout => {
+                    return super::prelude::timer::lower_set_timeout(self, call);
+                }
+                reference::NameHit::BuiltinClearTimeout => {
+                    return super::prelude::timer::lower_clear_timeout(self, call);
+                }
+                _ => {}
+            }
+        }
         let (func, receiver) = if let Some(ident) = bare_ident {
             let callee = reference::lower_get(self, ident.as_ref())?;
             reference::admit_callable_kind(self, ident.span, callee.kind)?;
@@ -7846,6 +7878,12 @@ fn lower_primitive(
         date_now_host: None,
         performance_used: std::cell::Cell::new(false),
         performance_now_host: None,
+        set_timeout_used: std::cell::Cell::new(false),
+    set_timeout_called: std::cell::Cell::new(false),
+        set_timeout_host: None,
+        clear_timeout_used: std::cell::Cell::new(false),
+    clear_timeout_called: std::cell::Cell::new(false),
+        clear_timeout_host: None,
         global_this_used: std::cell::Cell::new(false),
         global_this_aliases: std::collections::HashSet::new(),
         number_namespace_used: std::cell::Cell::new(false),
@@ -8395,6 +8433,12 @@ fn lower_with_realm(
         date_now_host: None,
         performance_used: std::cell::Cell::new(false),
         performance_now_host: None,
+        set_timeout_used: std::cell::Cell::new(false),
+    set_timeout_called: std::cell::Cell::new(false),
+        set_timeout_host: None,
+        clear_timeout_used: std::cell::Cell::new(false),
+    clear_timeout_called: std::cell::Cell::new(false),
+        clear_timeout_host: None,
         global_this_used: std::cell::Cell::new(false),
         global_this_aliases: std::collections::HashSet::new(),
         number_namespace_used: std::cell::Cell::new(false),
@@ -8697,6 +8741,59 @@ helper_construct: None,
             &mut base_ir,
             "compat_performance::now_ms",
             0,
+        )?);
+    }
+    if lower.set_timeout_called.get() {
+        let catalog = context
+            .host_api_catalog
+            .ok_or_else(|| lower.error(probe_span, "setTimeout requires the approved catalog"))?;
+        let candidates = catalog.functions_named("compat_timer::set_timeout");
+        if !matches!(
+            candidates.as_slice(),
+            [c] if c.params.len() == 2
+                && c.params[0].ty == vm::HostTypeSchema::Int
+                && c.params[0].passing == vm::HostParamPassing::Value
+                && c.params[1].passing == vm::HostParamPassing::TakeOwned
+                && matches!(
+                    &c.params[1].ty,
+                    vm::HostTypeSchema::Callable { params, result }
+                        if params.as_slice() == [vm::HostTypeSchema::Bool]
+                            && **result == vm::HostTypeSchema::Unknown
+                )
+                && c.return_type == vm::HostTypeSchema::Int
+        ) {
+            return Err(lower.error(
+                probe_span,
+                "setTimeout requires exact compat_timer::set_timeout(Int, Callable{Bool->Unknown} TakeOwned) -> Int",
+            ));
+        }
+        lower.set_timeout_host = Some(context.install_host_function(
+            &mut base_ir,
+            "compat_timer::set_timeout",
+            2,
+        )?);
+    }
+    if lower.clear_timeout_called.get() {
+        let catalog = context.host_api_catalog.ok_or_else(|| {
+            lower.error(probe_span, "clearTimeout requires the approved catalog")
+        })?;
+        let candidates = catalog.functions_named("compat_timer::clear_timeout");
+        if !matches!(
+            candidates.as_slice(),
+            [c] if c.params.len() == 1
+                && c.params[0].ty == vm::HostTypeSchema::Int
+                && c.params[0].passing == vm::HostParamPassing::Value
+                && c.return_type == vm::HostTypeSchema::Unit
+        ) {
+            return Err(lower.error(
+                probe_span,
+                "clearTimeout requires exact compat_timer::clear_timeout(Int) -> Unit",
+            ));
+        }
+        lower.clear_timeout_host = Some(context.install_host_function(
+            &mut base_ir,
+            "compat_timer::clear_timeout",
+            1,
         )?);
     }
     // Script strictness from the exact raw prologue; inherited by every

@@ -44,6 +44,8 @@ pub(super) enum NameHit {
     BuiltinGc,
     BuiltinPrint,
     BuiltinConsole,
+    BuiltinSetTimeout,
+    BuiltinClearTimeout,
     BuiltinNumeric(u8),
     BuiltinUri(u8),
     BuiltinNumber(bool),
@@ -177,6 +179,16 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
         NameHit::BuiltinPrint
     } else if name == "console" {
         NameHit::BuiltinConsole
+    } else if name == "setTimeout" {
+        // A local binding of the same name is found by the scope walk above,
+        // so a shadow never selects the timer host. Naming it demands no
+        // realm by itself: only an admitted call does (see
+        // `note_expr_for_builtins`).
+        lower.set_timeout_used.set(true);
+        NameHit::BuiltinSetTimeout
+    } else if name == "clearTimeout" {
+        lower.clear_timeout_used.set(true);
+        NameHit::BuiltinClearTimeout
     } else if let Some(i @ 6..=9) = super::global_binding::index(name) {
         NameHit::BuiltinUri(i - 6)
     } else {
@@ -298,6 +310,19 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
             array_length: None,
             owned_roots: Vec::new(),
         }),
+        NameHit::BuiltinSetTimeout | NameHit::BuiltinClearTimeout => {
+            // Direct calls are lowered at their own call site. This slice
+            // publishes no first-class function value for either name, so a
+            // bare read resolves to `undefined`; calling that value fails at
+            // the realm dispatch boundary instead of running a wrong handler.
+            lower.needs_ordinary_realm.set(true);
+            Ok(Lowered {
+                expr: value::undefined(),
+                kind: Kind::Function,
+                array_length: None,
+                owned_roots: Vec::new(),
+            })
+        }
         NameHit::BuiltinConsole => Ok(Lowered {
             expr: Lowerer::guest_call(
                 lower.intrinsics.expect("console realm").root,
@@ -1211,6 +1236,12 @@ pub(super) fn try_global_property_read(
         NameHit::BuiltinConsole if !super::global_binding::console_requested(&lower.globals) => {
             Ok(None)
         }
+        NameHit::BuiltinSetTimeout if !super::global_binding::set_timeout_requested(&lower.globals) => {
+            Ok(None)
+        }
+        NameHit::BuiltinClearTimeout if !super::global_binding::clear_timeout_requested(&lower.globals) => {
+            Ok(None)
+        }
         _ => {
             let ident =
                 ast::Ident::new(key.into(), member.span, swc_common::SyntaxContext::empty());
@@ -1265,6 +1296,11 @@ fn note_global_property_read(lower: &Lowerer<'_>, member: &ast::MemberExpr) {
                 .set(lower.numeric_globals.get() | (1 << i));
         }
         NameHit::BuiltinUri(i) => note_original(lower, i + 6),
+        NameHit::BuiltinSetTimeout | NameHit::BuiltinClearTimeout => {
+            // A `globalThis.setTimeout` read already demands the realm through
+            // `globalThis`; the timer value itself is `undefined` in this
+            // slice, so it adds no demand of its own.
+        }
         NameHit::BuiltinNumberNamespace => {
             lower.needs_ordinary_realm.set(true);
             lower.number_namespace_used.set(true);
@@ -4403,6 +4439,8 @@ pub(super) fn store_local(
         | NameHit::BuiltinGc
         | NameHit::BuiltinPrint
         | NameHit::BuiltinConsole
+        | NameHit::BuiltinSetTimeout
+        | NameHit::BuiltinClearTimeout
         | NameHit::BuiltinNumeric(_)
         | NameHit::BuiltinUri(_)
         | NameHit::BuiltinNumber(_)
@@ -5709,6 +5747,20 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
         ast::Expr::Call(call) => {
             if direct_range_error_one(lower, call, None) {
                 note_range_error_one(lower);
+            }
+            // Only an admitted call installs the owned timer import. A bare
+            // read of either name stays import-free, so an unused catalog
+            // import never reaches the binding plan.
+            if let ast::Callee::Expr(callee) = &call.callee
+                && let ast::Expr::Ident(ident) = unwrap_parens(callee)
+            {
+                // A shadowed spelling resolves to a local binding and never
+                // selects the owned timer import.
+                match resolve(lower, ident.sym.as_str()) {
+                    NameHit::BuiltinSetTimeout => lower.set_timeout_called.set(true),
+                    NameHit::BuiltinClearTimeout => lower.clear_timeout_called.set(true),
+                    _ => {}
+                }
             }
             if let ast::Callee::Expr(callee) = &call.callee
                 && !is_bare_date_ident(callee)
@@ -7506,6 +7558,9 @@ fn ident_fact(
         }
         NameHit::BuiltinPrint => {
             lower.needs_ordinary_realm.set(true);
+            Ok(ProfileFact::scalar(Kind::Function))
+        }
+        NameHit::BuiltinSetTimeout | NameHit::BuiltinClearTimeout => {
             Ok(ProfileFact::scalar(Kind::Function))
         }
         NameHit::BuiltinConsole => {
