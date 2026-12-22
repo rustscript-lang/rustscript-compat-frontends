@@ -3634,9 +3634,9 @@ impl LuaHeap {
         let Some(state) = self.mark.as_ref() else {
             return false;
         };
-        self.slots.get(slot as usize).is_some_and(|s| {
-            s.rescan_epoch == state.rescan_epoch && state.owner != Some(slot)
-        })
+        self.slots
+            .get(slot as usize)
+            .is_some_and(|s| s.rescan_epoch == state.rescan_epoch && state.owner != Some(slot))
     }
 
     /// Late-mode queue ends. Reads the saved header only. Does not walk, unlink,

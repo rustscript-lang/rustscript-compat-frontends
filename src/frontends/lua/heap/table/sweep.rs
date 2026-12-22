@@ -793,7 +793,9 @@ impl<'a> SweepSession<'a> {
         // LuaJIT layout of an integer within the possible array range is
         // therefore not claimed.
         let hash_key = match &edge.key {
-            EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Object { .. } => true,
+            EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Object { .. } => {
+                true
+            }
             EdgeKey::Field(field) => *field == LuaHeap::MODE_FIELD,
             EdgeKey::Number(bits) => {
                 let number = f64::from_bits(*bits);
@@ -1356,8 +1358,17 @@ impl ClosePublish {
     }
 
     /// Repairs the parked Owners edge cursor when the mutator unlinks an edge.
-    pub(super) fn repair_cursor(&mut self, owner: u32, prev: Option<u32>, index: u32, next: Option<u32>) {
-        if self.phase != ClosePublishPhase::Owners || !self.owner_open || self.owner != owner as usize {
+    pub(super) fn repair_cursor(
+        &mut self,
+        owner: u32,
+        prev: Option<u32>,
+        index: u32,
+        next: Option<u32>,
+    ) {
+        if self.phase != ClosePublishPhase::Owners
+            || !self.owner_open
+            || self.owner != owner as usize
+        {
             return;
         }
         if self.cursor == Some(index) {
@@ -1405,19 +1416,21 @@ impl ClosePublish {
             }
         }
         let finalized_value = match value {
-            EdgeValue::Userdata { slot, generation } => heap
-                .slots
-                .get(*slot as usize)
-                .is_some_and(|s| {
+            EdgeValue::Userdata { slot, generation } => {
+                heap.slots.get(*slot as usize).is_some_and(|s| {
                     s.kind == HandleKind::Userdata
                         && s.generation == *generation
                         && (s.pending_finalizer || s.finalizer_settled)
-                }),
+                })
+            }
             _ => false,
         };
         if mode.keys && !mode.values && finalized_value {
             let hash_key = match key {
-                EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Object { .. } => true,
+                EdgeKey::Utf8(_)
+                | EdgeKey::Bytes(_)
+                | EdgeKey::Bool(_)
+                | EdgeKey::Object { .. } => true,
                 EdgeKey::Field(field) => *field == LuaHeap::MODE_FIELD,
                 EdgeKey::Number(bits) => {
                     let number = f64::from_bits(*bits);
@@ -1431,40 +1444,36 @@ impl ClosePublish {
         if mode.values {
             let val_dead = match value {
                 EdgeValue::Scalar(_) => false,
-                EdgeValue::Table { slot, generation } => !heap
-                    .slots
-                    .get(*slot as usize)
-                    .is_some_and(|s| {
+                EdgeValue::Table { slot, generation } => {
+                    !heap.slots.get(*slot as usize).is_some_and(|s| {
                         matches!(s.state, SlotState::Live { marked: true })
                             && s.kind == HandleKind::Table
                             && s.generation == *generation
-                    }),
-                EdgeValue::Closure { slot, generation } => !heap
-                    .slots
-                    .get(*slot as usize)
-                    .is_some_and(|s| {
+                    })
+                }
+                EdgeValue::Closure { slot, generation } => {
+                    !heap.slots.get(*slot as usize).is_some_and(|s| {
                         matches!(s.state, SlotState::Live { marked: true })
                             && s.kind == HandleKind::Closure
                             && s.generation == *generation
-                    }),
-                EdgeValue::Upvalue { slot, generation } => !heap
-                    .slots
-                    .get(*slot as usize)
-                    .is_some_and(|s| {
+                    })
+                }
+                EdgeValue::Upvalue { slot, generation } => {
+                    !heap.slots.get(*slot as usize).is_some_and(|s| {
                         matches!(s.state, SlotState::Live { marked: true })
                             && s.kind == HandleKind::Upvalue
                             && s.generation == *generation
-                    }),
-                EdgeValue::Userdata { slot, generation } => heap
-                    .slots
-                    .get(*slot as usize)
-                    .is_none_or(|s| {
+                    })
+                }
+                EdgeValue::Userdata { slot, generation } => {
+                    heap.slots.get(*slot as usize).is_none_or(|s| {
                         !matches!(s.state, SlotState::Live { marked: true })
                             || s.kind != HandleKind::Userdata
                             || s.generation != *generation
                             || s.pending_finalizer
                             || s.finalizer_settled
-                    }),
+                    })
+                }
             };
             if val_dead {
                 return true;
@@ -1489,7 +1498,12 @@ impl ClosePublish {
         if mt.mode_generation != mt_gen || mt.mode_round != self.modes.round {
             return WeakMode::default();
         }
-        match self.modes.modes.as_ref().and_then(|m| m.get(mt_slot as usize)) {
+        match self
+            .modes
+            .modes
+            .as_ref()
+            .and_then(|m| m.get(mt_slot as usize))
+        {
             Some(mode) => *mode,
             None => mt.mode_weak,
         }
@@ -1564,7 +1578,11 @@ impl ClosePublish {
 
     /// Advances Select / Snapshot / Owners by at most `*budget` units.
     /// Returns `Some(SweepTail)` once weak publication completes.
-    pub(super) fn step_sweep(&mut self, heap: &mut LuaHeap, budget: &mut u64) -> (u64, Option<SweepTail>) {
+    pub(super) fn step_sweep(
+        &mut self,
+        heap: &mut LuaHeap,
+        budget: &mut u64,
+    ) -> (u64, Option<SweepTail>) {
         let mut spent = 0u64;
         while *budget > 0 {
             match self.phase {
@@ -1777,7 +1795,9 @@ impl ClosePublish {
             }
         };
         let hash_key = match &edge.key {
-            EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Object { .. } => true,
+            EdgeKey::Utf8(_) | EdgeKey::Bytes(_) | EdgeKey::Bool(_) | EdgeKey::Object { .. } => {
+                true
+            }
             EdgeKey::Field(field) => *field == LuaHeap::MODE_FIELD,
             EdgeKey::Number(bits) => {
                 let number = f64::from_bits(*bits);

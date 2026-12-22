@@ -130,12 +130,12 @@ pub use resource::{LuaTableResource, LuaUserdataResource};
 pub(crate) use resource::{TableCloseEvent, TableCloseProbe};
 #[cfg(test)]
 pub(crate) use table::SelectingPendingMark;
-pub(crate) use table::{PendingFinalizerTicket, TailOrigin};
 pub use table::{
     CellValue, CollectReport, GuestClass, GuestKey, HeapError, HeapLimits, HeapStats, LJ_MAX_MEM,
     LuaHeap, ObserveFault, PublishedRead, RootFrameId, SAFEPOINT_GRAPH_EDGE_BOUND,
     SAFEPOINT_GRAPH_SLOT_BOUND, ScanMeter, SchedulerState, StoredField,
 };
+pub(crate) use table::{PendingFinalizerTicket, TailOrigin};
 #[cfg(test)]
 pub use table::{SavedTailPhase, SavedTailState};
 
@@ -1563,7 +1563,9 @@ pub(crate) fn abandon_published_userdata(
 pub(crate) fn peek_published_pending_finalizer_production(
     host: &mut HostContext,
 ) -> Result<Option<(PendingFinalizerTicket, PendingFinalizerAction)>, HeapError> {
-    with_heap(host, |heap| heap.peek_published_pending_finalizer_production())
+    with_heap(host, |heap| {
+        heap.peek_published_pending_finalizer_production()
+    })
 }
 
 pub(crate) fn finish_pending_sweep_for_close(host: &mut HostContext) -> Result<(), HeapError> {
@@ -1650,6 +1652,24 @@ pub(crate) fn abandon_published_table(
     close_confirmed_token::<LuaTableResource>(host, handle)?;
     with_heap(host, |heap| heap.unbind_token(table))?;
     with_heap(host, |heap| heap.rollback(table))
+}
+
+/// Production variant of [`abandon_published_table`] that also works during
+/// an ordinary parked sweep tail and clears any partial edges touching `table`.
+pub(crate) fn abandon_published_table_production(
+    host: &mut HostContext,
+    table: TableRef,
+    token: i64,
+) -> Result<(), HeapError> {
+    let raw = u64::try_from(token).map_err(|_| HeapError::CarrierOutOfRange)?;
+    let bound = with_heap(host, |heap| heap.bound_token(table))?;
+    if bound != raw {
+        return Err(HeapError::TokenMismatch);
+    }
+    let handle = vm::ResourceHandle::from_raw(raw).map_err(|_| HeapError::CarrierOutOfRange)?;
+    close_confirmed_token::<LuaTableResource>(host, handle)?;
+    with_heap(host, |heap| heap.unbind_token_production(table))?;
+    with_heap(host, |heap| heap.rollback_table_production(table))
 }
 
 /// Allocates one bare userdata and publishes its private typed resource token.
@@ -3455,6 +3475,13 @@ pub fn stats(host: &mut HostContext) -> Result<HeapStats, HeapError> {
 pub fn live_tables(host: &HostContext) -> Vec<TableRef> {
     host.scope_state::<LuaHeap>()
         .map(LuaHeap::live_table_refs)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub fn live_production_tables(host: &HostContext) -> Vec<TableRef> {
+    host.scope_state::<LuaHeap>()
+        .map(LuaHeap::live_production_table_refs)
         .unwrap_or_default()
 }
 

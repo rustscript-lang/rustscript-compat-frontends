@@ -936,7 +936,9 @@ impl EdgeKey {
                 generation,
                 kind,
             } => Some((slot, generation, kind)),
-            Self::Field(_) | Self::Utf8(_) | Self::Bytes(_) | Self::Bool(_) | Self::Number(_) => None,
+            Self::Field(_) | Self::Utf8(_) | Self::Bytes(_) | Self::Bool(_) | Self::Number(_) => {
+                None
+            }
         }
     }
 
@@ -5956,6 +5958,20 @@ impl LuaHeap {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_production_table_refs(&self) -> Vec<TableRef> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                matches!(slot.state, SlotState::Live { .. })
+                    && slot.kind == HandleKind::Table
+                    && slot.token.is_some()
+            })
+            .map(|(index, slot)| TableRef::table(self.domain, index as u32, slot.generation))
+            .collect()
+    }
+
     /// Accrues one committed allocation before any pulse decision.
     pub(crate) fn note_safepoint_commit(&mut self) {
         self.safepoint_committed = self.safepoint_committed.saturating_add(1);
@@ -5985,6 +6001,53 @@ impl LuaHeap {
             return Err(HeapError::EdgeCapacity);
         }
         Ok(())
+    }
+
+    /// Preflight room for an atomic production `table.pack` transaction.
+    /// Checks sweep availability, node slots (accounting for free list),
+    /// root frame slots, and edge capacity without underflow when
+    /// `occupied_edges > limits.edges`.
+    pub(crate) fn preflight_stdlib_pack(
+        &self,
+        extra_nodes: u32,
+        extra_roots: u32,
+        extra_edges: u32,
+    ) -> Result<(), HeapError> {
+        self.ensure_production_sweep_open()?;
+        if self.occupied_edges > self.limits.edges
+            || self
+                .occupied_edges
+                .checked_add(extra_edges)
+                .is_none_or(|total| total > self.limits.edges)
+        {
+            return Err(HeapError::EdgeCapacity);
+        }
+        let need_grow = (extra_nodes as usize).saturating_sub(self.free_list.len());
+        if need_grow > 0
+            && (self.slots.len() > self.limits.nodes as usize
+                || self
+                    .slots
+                    .len()
+                    .checked_add(need_grow)
+                    .is_none_or(|total| total > self.limits.nodes as usize))
+        {
+            return Err(HeapError::NodeCapacity);
+        }
+        if extra_roots > 0 {
+            self.root_batch_fits(extra_roots as usize)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_handle_from_parts(
+        &self,
+        slot: u32,
+        generation: u32,
+    ) -> Result<TableRef, HeapError> {
+        let handle = TableRef::table(self.domain, slot, generation);
+        self.require_live(handle)?;
+        Ok(handle)
     }
 
     /// Complete a preflighted pack immediately after publishing its empty table.
@@ -7575,6 +7638,16 @@ impl LuaHeap {
         Ok(())
     }
 
+    /// Production variant of [`Self::unbind_token`] that also works during an
+    /// ordinary parked sweep tail so late-published table rollback cannot fail
+    /// with `SweepPending` after closing its typed resource token.
+    pub(crate) fn unbind_token_production(&mut self, table: TableRef) -> Result<(), HeapError> {
+        self.require_live(table)?;
+        self.ensure_production_sweep_open()?;
+        self.clear_slot_token(table.slot());
+        Ok(())
+    }
+
     /// Records one close attempt. The attempt is counted even when close
     /// returns an error, so a later retry can be metered on its own.
     pub(super) fn note_token_close(&mut self) {
@@ -8333,7 +8406,7 @@ impl LuaHeap {
         )
     }
 
-    fn require_closure(&self, handle: ClosureRef) -> Result<(), HeapError> {
+    pub(crate) fn require_closure(&self, handle: ClosureRef) -> Result<(), HeapError> {
         self.require_kind(
             handle.domain(),
             handle.slot(),
@@ -9946,11 +10019,7 @@ impl LuaHeap {
         self.write_slot_edge_production(from.slot(), key, value)
     }
 
-    fn clear_edge_production(
-        &mut self,
-        from: TableRef,
-        key: &EdgeKey,
-    ) -> Result<(), HeapError> {
+    fn clear_edge_production(&mut self, from: TableRef, key: &EdgeKey) -> Result<(), HeapError> {
         self.clear_slot_edge_production(from.slot(), key)
     }
 
