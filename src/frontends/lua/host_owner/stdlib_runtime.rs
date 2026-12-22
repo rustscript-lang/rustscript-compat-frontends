@@ -19,6 +19,13 @@ pub(crate) const OP_TEST_RECORD_CLOSE: i64 = 9002;
 pub(crate) struct TestUserdataHostAdapter {
     pub(crate) close_markers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub(crate) created_userdata: Vec<(super::super::heap::UserdataRef, i64)>,
+    #[cfg(test)]
+    pub(crate) pinned_frames: Vec<(
+        super::super::heap::RootFrameId,
+        super::super::heap::UserdataRef,
+    )>,
+    #[cfg(test)]
+    pub(crate) on_marker: Option<fn(&mut Vm, &str) -> Result<bool, VmError>>,
 }
 pub(crate) const OP_RAWSET: i64 = 2;
 pub(crate) const OP_RAWEQUAL: i64 = 3;
@@ -83,8 +90,11 @@ pub(crate) const SCAN_EXCLUSIONS_KEY: &[u8] = b"\0scan_exclusions";
 pub(crate) enum StdlibResult {
     /// Returned values whose table/closure payloads are NOT yet retained for the completion.
     Ok(Vec<Payload>),
-    /// One newly allocated table payload that ALREADY carries one lease hold for the completion.
+    /// One newly allocated payload that ALREADY carries one lease hold for the completion.
     OkHeld(Payload),
+    /// One newly constructed `table.pack` transaction that owns its table, typed token,
+    /// hold, and optional fresh anchor until completion handoff commits or rolls back.
+    OkPacked(table_runtime::PackTableTransaction),
     /// Guest-catchable Lua error message.
     Err(String),
 }
@@ -135,7 +145,10 @@ fn expected_type(index: usize, func: &str, expected: &str, got: &Payload) -> Std
     bad_arg(
         index,
         func,
-        &format!("{expected} expected, got {}", value_carrier::type_label(got)),
+        &format!(
+            "{expected} expected, got {}",
+            value_carrier::type_label(got)
+        ),
     )
 }
 
@@ -186,12 +199,7 @@ fn check_int(args: &[Payload], index: usize, func: &str) -> Result<i64, StdlibRe
     Ok(value.trunc() as i64)
 }
 
-fn opt_int(
-    args: &[Payload],
-    index: usize,
-    func: &str,
-    default: i64,
-) -> Result<i64, StdlibResult> {
+fn opt_int(args: &[Payload], index: usize, func: &str, default: i64) -> Result<i64, StdlibResult> {
     match arg(args, index) {
         Payload::Nil => Ok(default),
         _ => check_int(args, index, func),
@@ -304,7 +312,8 @@ fn op_tonumber(args: &[Payload]) -> StdlibResult {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return StdlibResult::Ok(vec![Payload::Nil]);
     };
-    let trimmed = text.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let trimmed =
+        text.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
     if trimmed.is_empty() {
         return StdlibResult::Ok(vec![Payload::Nil]);
     }
@@ -343,9 +352,12 @@ fn op_tostring_raw(args: &[Payload]) -> StdlibResult {
         Payload::Number(bits) => value_carrier::number_to_bytes(f64::from_bits(*bits)),
         Payload::Bytes(bytes) => bytes.clone(),
         Payload::Table { token, .. } => format!("table: 0x{token:x}").into_bytes(),
-        Payload::Closure { closure } => {
-            format!("function: 0x{:x}_{:x}", closure.slot(), closure.generation()).into_bytes()
-        }
+        Payload::Closure { closure } => format!(
+            "function: 0x{:x}_{:x}",
+            closure.slot(),
+            closure.generation()
+        )
+        .into_bytes(),
         Payload::Userdata { token, .. } => format!("userdata: 0x{token:x}").into_bytes(),
     };
     StdlibResult::Ok(vec![Payload::Bytes(bytes)])
@@ -416,20 +428,16 @@ fn op_table_concat(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmErro
             _ => {
                 return Ok(StdlibResult::Err(
                     "too many values for 'concat'".to_string(),
-                ))
+                ));
             }
         };
         for step in 0..count {
             let val = table_runtime::raw_get_unretained(vm, table, &num((i + step) as f64))?;
             match coerce_bytes(&val) {
                 Some(bytes) => {
-                    if let Err(msg) = append_concat_step(
-                        &mut out,
-                        &sep,
-                        &bytes,
-                        step > 0,
-                        MAX_STRING_REP_BYTES,
-                    ) {
+                    if let Err(msg) =
+                        append_concat_step(&mut out, &sep, &bytes, step > 0, MAX_STRING_REP_BYTES)
+                    {
                         return Ok(StdlibResult::Err(msg.to_string()));
                     }
                 }
@@ -447,26 +455,8 @@ fn op_table_concat(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmErro
 }
 
 fn op_table_pack(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmError> {
-    let table_payload = table_runtime::new_table_untracked(vm)?;
-    let Payload::Table { table, .. } = table_payload else {
-        return Err(super::fault("new_table_untracked did not return a table"));
-    };
-    for (idx, val) in args.iter().enumerate() {
-        if !matches!(val, Payload::Nil) {
-            let key = num((idx + 1) as f64);
-            if let Err(msg) = table_runtime::raw_set_checked(vm, table, &key, val)? {
-                let _ = table_runtime::release(vm, table);
-                return Ok(StdlibResult::Err(msg.to_string()));
-            }
-        }
-    }
-    let n_key = Payload::Bytes(b"n".to_vec());
-    let n_val = num(args.len() as f64);
-    if let Err(msg) = table_runtime::raw_set_checked(vm, table, &n_key, &n_val)? {
-        let _ = table_runtime::release(vm, table);
-        return Ok(StdlibResult::Err(msg.to_string()));
-    }
-    Ok(StdlibResult::OkHeld(table_payload))
+    let txn = table_runtime::pack_table_atomic(vm, args)?;
+    Ok(StdlibResult::OkPacked(txn))
 }
 
 fn op_table_unpack(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmError> {
@@ -495,7 +485,11 @@ fn op_table_unpack(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmErro
     let mut out = Vec::with_capacity(count as usize);
     let mut k = i;
     loop {
-        out.push(table_runtime::raw_get_unretained(vm, table, &num(k as f64))?);
+        out.push(table_runtime::raw_get_unretained(
+            vm,
+            table,
+            &num(k as f64),
+        )?);
         if k == j {
             break;
         }
@@ -513,8 +507,7 @@ fn op_table_insert(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmErro
     let end = len + 1;
     match args.len() {
         2 => {
-            if let Err(msg) =
-                table_runtime::raw_set_checked(vm, table, &num(end as f64), &args[1])?
+            if let Err(msg) = table_runtime::raw_set_checked(vm, table, &num(end as f64), &args[1])?
             {
                 return Ok(StdlibResult::Err(msg.to_string()));
             }
@@ -532,23 +525,25 @@ fn op_table_insert(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmErro
                         return Ok(StdlibResult::Err(
                             "table.insert position is outside the supported shift range"
                                 .to_string(),
-                        ))
+                        ));
                     }
                 };
                 for step in (1..=shift).rev() {
                     let dst = pos + step;
-                    let prev = table_runtime::raw_get_unretained(vm, table, &num((dst - 1) as f64))?;
+                    let prev =
+                        table_runtime::raw_get_unretained(vm, table, &num((dst - 1) as f64))?;
                     let _ = table_runtime::raw_set_checked(vm, table, &num(dst as f64), &prev)?;
                 }
             }
-            if let Err(msg) =
-                table_runtime::raw_set_checked(vm, table, &num(pos as f64), &args[2])?
+            if let Err(msg) = table_runtime::raw_set_checked(vm, table, &num(pos as f64), &args[2])?
             {
                 return Ok(StdlibResult::Err(msg.to_string()));
             }
             Ok(StdlibResult::Ok(Vec::new()))
         }
-        _ => Ok(StdlibResult::Err("wrong number of arguments to 'insert'".to_string())),
+        _ => Ok(StdlibResult::Err(
+            "wrong number of arguments to 'insert'".to_string(),
+        )),
     }
 }
 
@@ -631,7 +626,7 @@ fn op_table_move(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmError>
             _ => {
                 return Ok(StdlibResult::Err(
                     "table.move range is too large".to_string(),
-                ))
+                ));
             }
         };
         let reverse = t > f && t <= e && a1 == a2;
@@ -759,14 +754,11 @@ fn op_string_rep(args: &[Payload]) -> StdlibResult {
         return StdlibResult::Err("too many repetitions".to_string());
     }
     let count = n as usize;
-    let total = bytes
-        .len()
-        .checked_mul(count)
-        .and_then(|body| {
-            sep.len()
-                .checked_mul(count.saturating_sub(1))
-                .and_then(|separators| body.checked_add(separators))
-        });
+    let total = bytes.len().checked_mul(count).and_then(|body| {
+        sep.len()
+            .checked_mul(count.saturating_sub(1))
+            .and_then(|separators| body.checked_add(separators))
+    });
     let Some(total) = total else {
         return StdlibResult::Err("resulting string too large".to_string());
     };
@@ -1160,11 +1152,10 @@ fn op_require_prepare(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmE
         return Ok(StdlibResult::Ok(vec![cur]));
     }
     let mut loader: Option<Payload> = None;
-    if let Payload::Table { table: preload_tbl, .. } = table_runtime::raw_get_unretained(
-        vm,
-        pkg_tbl,
-        &Payload::Bytes(b"preload".to_vec()),
-    )? {
+    if let Payload::Table {
+        table: preload_tbl, ..
+    } = table_runtime::raw_get_unretained(vm, pkg_tbl, &Payload::Bytes(b"preload".to_vec()))?
+    {
         let pre = table_runtime::raw_get_unretained(vm, preload_tbl, &name_payload)?;
         if !matches!(pre, Payload::Nil) {
             loader = Some(pre);
@@ -1237,9 +1228,7 @@ fn op_require_prepare(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, VmE
         }
     }
     let Some(loader_fn) = loader else {
-        return Ok(StdlibResult::Err(format!(
-            "module '{name_str}' not found:"
-        )));
+        return Ok(StdlibResult::Err(format!("module '{name_str}' not found:")));
     };
     let _ = table_runtime::raw_set_checked(vm, loaded_tbl, &name_payload, &require_sentinel())?;
     Ok(StdlibResult::Ok(vec![loader_fn, name_payload]))
@@ -1316,7 +1305,10 @@ fn op_test_new_userdata(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, V
     {
         return Ok(StdlibResult::Err("attempt to call a nil value".to_string()));
     }
-    let with_meta = !matches!(args.first(), None | Some(Payload::Nil) | Some(Payload::Bool(false)));
+    let with_meta = !matches!(
+        args.first(),
+        None | Some(Payload::Nil) | Some(Payload::Bool(false))
+    );
     let (userdata, token) = {
         let mut host = vm.host_context();
         table_runtime::alloc_with_gc_retry(&mut host, |host| {
@@ -1325,11 +1317,8 @@ fn op_test_new_userdata(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, V
         })?
     };
     if let Err(error) = table_runtime::retain_userdata(vm, userdata) {
-        let _ = super::super::heap::abandon_published_userdata(
-            &mut vm.host_context(),
-            userdata,
-            token,
-        );
+        let _ =
+            super::super::heap::abandon_published_userdata(&mut vm.host_context(), userdata, token);
         return Err(error);
     }
     if with_meta {
@@ -1406,6 +1395,20 @@ fn op_test_record_close(vm: &mut Vm, args: &[Payload]) -> Result<StdlibResult, V
         Some(other) => format!("{other:?}"),
         None => String::new(),
     };
+    #[cfg(test)]
+    let marker_hook = {
+        let mut host = vm.host_context();
+        let Some(adapter) = host.scope_state_mut::<TestUserdataHostAdapter>() else {
+            return Ok(StdlibResult::Err("attempt to call a nil value".to_string()));
+        };
+        adapter.on_marker
+    };
+    #[cfg(test)]
+    if let Some(hook) = marker_hook {
+        if hook(vm, &text)? {
+            return Ok(StdlibResult::Ok(Vec::new()));
+        }
+    }
     let mut host = vm.host_context();
     let Some(adapter) = host.scope_state_mut::<TestUserdataHostAdapter>() else {
         return Ok(StdlibResult::Err("attempt to call a nil value".to_string()));
@@ -1450,7 +1453,10 @@ mod tests {
         );
         assert_eq!(out, b"abcd");
         assert_eq!(out.capacity(), cap_before);
-        assert_eq!(checked_concat_next_len(usize::MAX - 2, 3, 0, usize::MAX), None);
+        assert_eq!(
+            checked_concat_next_len(usize::MAX - 2, 3, 0, usize::MAX),
+            None
+        );
         assert_eq!(checked_concat_next_len(4, 3, usize::MAX, usize::MAX), None);
         assert_eq!(checked_concat_next_len(4, 2, 2, 8), Some(8));
     }
@@ -1469,18 +1475,33 @@ mod tests {
         push_entry(&mut encoded, b'F', "pkg", "m064.lua", "file-cap");
         push_entry(&mut encoded, b'D', "deep", "", "depth-cap");
 
-        assert_eq!(match_scan_exclusion(&encoded, "lib/a.lua"), Some("whole-lib"));
+        assert_eq!(
+            match_scan_exclusion(&encoded, "lib/a.lua"),
+            Some("whole-lib")
+        );
         assert_eq!(match_scan_exclusion(&encoded, "lib.lua"), None);
         assert_eq!(match_scan_exclusion(&encoded, "lib2/a.lua"), None);
 
         assert_eq!(match_scan_exclusion(&encoded, "pkg/m063.lua"), None);
-        assert_eq!(match_scan_exclusion(&encoded, "pkg/m064.lua"), Some("file-cap"));
-        assert_eq!(match_scan_exclusion(&encoded, "pkg/z/sub.lua"), Some("file-cap"));
+        assert_eq!(
+            match_scan_exclusion(&encoded, "pkg/m064.lua"),
+            Some("file-cap")
+        );
+        assert_eq!(
+            match_scan_exclusion(&encoded, "pkg/z/sub.lua"),
+            Some("file-cap")
+        );
 
         assert_eq!(match_scan_exclusion(&encoded, "deep/at_limit.lua"), None);
-        assert_eq!(match_scan_exclusion(&encoded, "deep/sub/too_deep.lua"), Some("depth-cap"));
+        assert_eq!(
+            match_scan_exclusion(&encoded, "deep/sub/too_deep.lua"),
+            Some("depth-cap")
+        );
 
-        assert_eq!(normalize_candidate_rel("./lib//a.lua"), Some("lib/a.lua".to_string()));
+        assert_eq!(
+            normalize_candidate_rel("./lib//a.lua"),
+            Some("lib/a.lua".to_string())
+        );
         assert_eq!(normalize_candidate_rel("../escape.lua"), None);
         assert_eq!(normalize_candidate_rel("/abs/path.lua"), None);
     }

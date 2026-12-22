@@ -249,9 +249,8 @@ where
                     continue;
                 }
                 if state.dirs >= MODULE_SCAN_MAX_DIRS {
-                    let reason = format!(
-                        "module catalog directory limit ({MODULE_SCAN_MAX_DIRS}) exceeded"
-                    );
+                    let reason =
+                        format!("module catalog directory limit ({MODULE_SCAN_MAX_DIRS}) exceeded");
                     state.scan.exclusions.push(ScanExclusion {
                         dir: rel_dir.to_string(),
                         kind: ScanExclusionKind::FromEntry(name.clone()),
@@ -261,9 +260,8 @@ where
                     return;
                 }
                 if state.scan.files.len() >= MODULE_SCAN_MAX_FILES {
-                    let reason = format!(
-                        "module catalog file limit ({MODULE_SCAN_MAX_FILES}) exceeded"
-                    );
+                    let reason =
+                        format!("module catalog file limit ({MODULE_SCAN_MAX_FILES}) exceeded");
                     state.scan.exclusions.push(ScanExclusion {
                         dir: rel_dir.to_string(),
                         kind: ScanExclusionKind::FromEntry(name.clone()),
@@ -299,9 +297,8 @@ where
                     continue;
                 }
                 if state.scan.files.len() >= MODULE_SCAN_MAX_FILES {
-                    let reason = format!(
-                        "module catalog file limit ({MODULE_SCAN_MAX_FILES}) exceeded"
-                    );
+                    let reason =
+                        format!("module catalog file limit ({MODULE_SCAN_MAX_FILES}) exceeded");
                     state.scan.exclusions.push(ScanExclusion {
                         dir: rel_dir.to_string(),
                         kind: ScanExclusionKind::FromEntry(name.clone()),
