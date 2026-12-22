@@ -18,9 +18,9 @@
 use std::sync::Arc;
 
 use vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendImportSyntax, FrontendIr,
-    HostFunctionRegistry, HostImportSchema, HostOwnedFunction, OwnedHostCall, ParseError,
-    SourceFlavor, SourcePlugin, Value, VmError, VmStatus,
+    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendIr, HostFunctionRegistry,
+    HostImportSchema, HostOwnedFunction, OwnedHostCall, ParseError, SourcePlugin, Value, VmError,
+    VmStatus,
 };
 
 use super::candidate;
@@ -57,19 +57,20 @@ impl HostOwnedFunction for NoteHost {
 struct RawequalPlugin;
 
 impl SourcePlugin for RawequalPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower(source, catalog())
     }
 }
@@ -84,10 +85,14 @@ fn attempt(source: &str) -> Result<Attempt, String> {
     let options = CompileSourceFileOptions::new()
         .with_source_plugin(&RawequalPlugin)
         .with_host_api_catalog(Arc::clone(&catalog));
-    let mut vm = vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, options)
-        .map_err(|error| error.to_string())?
-        .into_vm()
-        .map_err(|error| error.to_string())?;
+    let mut vm = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        options,
+    )
+    .map_err(|error| error.to_string())?
+    .into_vm()
+    .map_err(|error| error.to_string())?;
     let mut registry = HostFunctionRegistry::empty();
     candidate::register(&mut registry, &catalog).map_err(|error| error.to_string())?;
     register_witnesses(&mut registry, &catalog);

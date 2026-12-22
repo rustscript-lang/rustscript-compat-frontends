@@ -47,18 +47,11 @@ fn parse_js_import_from_block(block: &str, line: usize) -> Option<ModuleImport> 
         let clause = parse_import_clause_head(head.strip_prefix("import")?.trim())?;
         let tail = &block[from_idx + " from ".len()..];
         let (spec, _) = extract_quoted_literal(tail)?;
-        return Some(ModuleImport {
-            spec: spec.to_string(),
-            clause,
-            line,
-        });
+        return Some(ModuleImport::value(spec, clause, line));
     }
     let tail = block.strip_prefix("import ")?;
-    extract_quoted_literal(tail).map(|(spec, _)| ModuleImport {
-        spec: spec.to_string(),
-        clause: ImportClause::AllPublic,
-        line,
-    })
+    extract_quoted_literal(tail)
+        .map(|(spec, _)| ModuleImport::value(spec, ImportClause::AllPublic, line))
 }
 
 fn parse_import_clause_head(head: &str) -> Option<ImportClause> {
@@ -72,12 +65,8 @@ fn parse_import_clause_head(head: &str) -> Option<ImportClause> {
         let named = parse_named_imports(inner)?;
         return Some(ImportClause::Named(named));
     }
-    is_valid_ident(trimmed).then(|| {
-        ImportClause::Named(vec![NamedImport {
-            imported: "default".to_string(),
-            local: trimmed.to_string(),
-        }])
-    })
+    is_valid_ident(trimmed)
+        .then(|| ImportClause::Named(vec![NamedImport::value("default", trimmed)]))
 }
 
 fn parse_named_imports(input: &str) -> Option<Vec<NamedImport>> {
@@ -94,20 +83,14 @@ fn parse_named_imports(input: &str) -> Option<Vec<NamedImport>> {
             if !is_valid_ident(imported) || !is_valid_ident(local) {
                 return None;
             }
-            named.push(NamedImport {
-                imported: imported.to_string(),
-                local: local.to_string(),
-            });
+            named.push(NamedImport::value(imported, local));
             continue;
         }
 
         if !is_valid_ident(entry) {
             return None;
         }
-        named.push(NamedImport {
-            imported: entry.to_string(),
-            local: entry.to_string(),
-        });
+        named.push(NamedImport::value(entry, entry));
     }
 
     Some(named)

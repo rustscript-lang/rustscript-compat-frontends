@@ -292,12 +292,8 @@ fn fuel_pause_is_not_a_guest_fault_and_resume_finishes() {
         pauses.len() >= 2,
         "need multiple fuel pauses, got {pauses:?}"
     );
-    let first_ip = pauses[0].0;
-    let deepest = pauses.iter().map(|sample| sample.0).max().expect("pause");
-    assert!(
-        deepest > first_ip,
-        "a later pause must advance past the first yield, pauses={pauses:?}"
-    );
+    // The loop's backward branch can make later fuel-yield IPs smaller than
+    // the first one. Reaching Halt with the exact result below proves progress.
     assert!(
         pauses.iter().skip(1).any(|sample| sample.1 > 0),
         "a later pause must see a live shell, not only a preamble yield: {pauses:?}"

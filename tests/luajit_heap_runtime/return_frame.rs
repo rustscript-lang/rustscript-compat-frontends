@@ -9,8 +9,8 @@ use super::candidate::{self, EdgeView, ReturnWitness, ReturnedElement};
 use super::{catalog, heap, register_witnesses};
 use std::sync::Arc;
 use vm::{
-    CompileSourceFileOptions, FrontendImportSyntax, FrontendIr, HostFunctionRegistry, OpCode,
-    ParseError, Program, SourceFlavor, SourcePlugin, Value, VmStatus,
+    CompileSourceFileOptions, FrontendIr, HostFunctionRegistry, OpCode, ParseError, Program,
+    SourcePlugin, Value, VmStatus,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,37 +254,39 @@ struct PublishingReturn;
 struct UnpublishedReturn;
 
 impl SourcePlugin for PublishingReturn {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower_returning(source, catalog(), true)
     }
 }
 
 impl SourcePlugin for UnpublishedReturn {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower_returning(source, catalog(), false)
     }
 }
@@ -292,19 +294,20 @@ impl SourcePlugin for UnpublishedReturn {
 struct ExportedChunk;
 
 impl SourcePlugin for ExportedChunk {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower_exported_chunk(source, catalog(), true)
     }
 }
@@ -317,10 +320,14 @@ fn run(source: &str, publish_results: bool) -> vm::Vm {
         CompileSourceFileOptions::new().with_source_plugin(&UnpublishedReturn)
     }
     .with_host_api_catalog(Arc::clone(&catalog));
-    let mut vm = vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, options)
-        .expect("compile Lua text")
-        .into_vm()
-        .expect("create VM");
+    let mut vm = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        options,
+    )
+    .expect("compile Lua text")
+    .into_vm()
+    .expect("create VM");
     let mut registry = HostFunctionRegistry::empty();
     candidate::register(&mut registry, &catalog).expect("register candidate runtime");
     register_witnesses(&mut registry, &catalog);
@@ -1745,10 +1752,14 @@ fn bind_exported(source: &str) -> vm::Vm {
     let options = CompileSourceFileOptions::new()
         .with_source_plugin(&ExportedChunk)
         .with_host_api_catalog(Arc::clone(&catalog));
-    let mut vm = vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, options)
-        .expect("compile exported chunk")
-        .into_vm()
-        .expect("create VM");
+    let mut vm = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        options,
+    )
+    .expect("compile exported chunk")
+    .into_vm()
+    .expect("create VM");
     let mut registry = HostFunctionRegistry::empty();
     candidate::register(&mut registry, &catalog).expect("register candidate runtime");
     register_witnesses(&mut registry, &catalog);

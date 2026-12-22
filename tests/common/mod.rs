@@ -541,10 +541,9 @@ fn common_helpers_are_referenced() {
 /// shared helpers still cover public plugin registration; Lua uses the
 /// production `strict_lua_compile_options()` entry.
 pub fn compile_options_for(flavor: SourceFlavor) -> CompileSourceFileOptions {
-    match flavor {
-        SourceFlavor::Lua => {
-            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict Lua options")
-        }
-        _ => pd_vm_compat_frontends::compile_options(),
+    if flavor == pd_vm_compat_frontends::LUA_FLAVOR {
+        pd_vm_compat_frontends::strict_lua_compile_options().expect("strict Lua options")
+    } else {
+        pd_vm_compat_frontends::compile_options()
     }
 }

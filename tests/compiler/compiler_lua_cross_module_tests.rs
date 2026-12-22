@@ -97,8 +97,15 @@ fn assert_halted(args: &[&Path], expected_stack: &str) {
 fn edges_of(plugin: &dyn SourcePlugin, name: &str) -> Result<Vec<ModuleImport>, String> {
     let path = fixture(name);
     let source = read_fixture(name);
+    let context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: Some(&path),
+        phase: vm::ParsePhase::Standalone,
+        host_api_catalog: None,
+        imports: &[],
+    };
     plugin
-        .parse_module_imports(&source, &path)
+        .parse_module_imports(&source, &path, &context)
         .map_err(|error| error.to_string())
 }
 
@@ -256,8 +263,16 @@ fn ordinary_require_call_is_not_a_static_dependency_or_deleted_statement() {
             "ordinary require was classified as a static link: {specs:?}"
         );
     }
+    let ordinary_path = fixture("ordinary-require.lua");
+    let ordinary_context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: Some(&ordinary_path),
+        phase: vm::ParsePhase::Standalone,
+        host_api_catalog: None,
+        imports: &[],
+    };
     if let Ok(edges) =
-        STRICT_LUA_PLUGIN.parse_module_imports(&source, &fixture("ordinary-require.lua"))
+        STRICT_LUA_PLUGIN.parse_module_imports(&source, &ordinary_path, &ordinary_context)
     {
         for spec in ORDINARY {
             assert!(

@@ -9,9 +9,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use vm::{
-    CompileSourceFileOptions, FrontendImportSyntax, FrontendIr, HostImportSchema, ModuleImport,
-    ParseError, Program, SourceFlavor, SourcePathError, SourcePlugin, Value, Vm, VmError, VmStatus,
-    VmYieldReason,
+    CompileSourceFileOptions, FrontendIr, FrontendTypingPolicy, HostImportSchema, ModuleImport,
+    ParseError, Program, SourceFrontendContext, SourceFrontendDescriptor, SourcePathError,
+    SourcePlugin, Value, Vm, VmError, VmStatus, VmYieldReason,
 };
 
 pub(super) const BEGIN: &str = "lua_internal::module_begin";
@@ -230,19 +230,19 @@ impl BundlePlugin {
     }
 }
 impl SourcePlugin for BundlePlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
+    fn descriptor(&self) -> SourceFrontendDescriptor {
+        SourceFrontendDescriptor {
+            id: crate::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
     fn parse_module_imports(
         &self,
         text: &str,
         path: &Path,
+        _context: &SourceFrontendContext<'_>,
     ) -> Result<Vec<ModuleImport>, SourcePathError> {
         Self::seal(text).map_err(|e| SourcePathError::InvalidImportSyntax {
             path: path.into(),
@@ -251,10 +251,15 @@ impl SourcePlugin for BundlePlugin {
         })?;
         Ok(Vec::new())
     }
-    fn parse_source(&self, text: &str) -> Result<FrontendIr, ParseError> {
-        emit::emit_bundle(&Self::seal(text)?)
+    fn parse_source(
+        &self,
+        text: &str,
+        context: &SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
+        let ir = emit::emit_bundle(&Self::seal(text)?)
             .map(|(ir, _)| ir)
-            .map_err(|e| ParseError::new(e.to_string()))
+            .map_err(|e| ParseError::new(e.to_string()))?;
+        crate::attach_lua_host_catalog_metadata(ir, context)
     }
 }
 
@@ -271,7 +276,7 @@ pub(super) fn compile_bundle(inputs: SealedInputs) -> Result<SealedBundle, Bundl
     let compiled = vm::compile_source_at_path_with_flavor_and_options(
         &inputs.main.path,
         &src,
-        SourceFlavor::Lua,
+        crate::LUA_FLAVOR,
         CompileSourceFileOptions::new().with_source_plugin(&BUNDLE_PLUGIN),
     )
     .map_err(|e| compile_diagnostic(e, &origins, &inputs))?;

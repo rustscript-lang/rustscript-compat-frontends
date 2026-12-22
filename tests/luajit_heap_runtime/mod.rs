@@ -4,11 +4,11 @@
 
 use vm::compiler::ir::{ResolvedHostCall, ResolvedHostParam};
 use vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, Expr, FrontendImportSyntax, FrontendIr,
-    HostApiBuilder, HostApiCatalog, HostFunctionRegistry, HostFunctionSchema, HostImportSchema,
-    HostOwnedFunction, HostParamPassing, HostParamSchema, HostStructField, HostStructSchema,
-    HostTypeSchema, LocalIrBuilder, LocalSlot, OwnedHostCall, ParseError, ResourceTypeKey,
-    ResourceTypeSchema, SourceFlavor, SourcePlugin, Stmt, TypeSchema, Value, VmError, VmStatus,
+    CallOutcome, CallReturn, CompileSourceFileOptions, Expr, FrontendIr, HostApiBuilder,
+    HostApiCatalog, HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostOwnedFunction,
+    HostParamPassing, HostParamSchema, HostStructField, HostStructSchema, HostTypeSchema,
+    LocalIrBuilder, LocalSlot, OwnedHostCall, ParseError, ResourceTypeKey, ResourceTypeSchema,
+    SourcePlugin, Stmt, TypeSchema, Value, VmError, VmStatus,
 };
 
 use super::heap::{self, LuaTableResource, TableRef};
@@ -64,20 +64,23 @@ pub struct ProbeResult {
 struct ProbePlugin;
 
 impl SourcePlugin for ProbePlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
-        build_ir(source.trim())
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
+        let mut ir = build_ir(source.trim())?;
+        bind_host_catalog_metadata(&mut ir, context)?;
+        Ok(ir)
     }
 }
 
@@ -86,7 +89,7 @@ pub fn run_probe(probe: Probe) -> Result<ProbeResult, ProbeError> {
     let source = probe_source(probe);
     let compiled = vm::compile_source_with_flavor_and_options(
         &source,
-        SourceFlavor::Lua,
+        pd_vm_compat_frontends::LUA_FLAVOR,
         CompileSourceFileOptions::new()
             .with_source_plugin(&ProbePlugin)
             .with_host_api_catalog(std::sync::Arc::new(catalog.clone())),
@@ -132,7 +135,7 @@ pub fn run_probe(probe: Probe) -> Result<ProbeResult, ProbeError> {
 pub fn with_idle_vm<T>(body: impl FnOnce(&mut vm::Vm) -> T) -> T {
     let compiled = vm::compile_source_with_flavor_and_options(
         "idle",
-        SourceFlavor::Lua,
+        pd_vm_compat_frontends::LUA_FLAVOR,
         CompileSourceFileOptions::new().with_source_plugin(&ProbePlugin),
     )
     .expect("idle program");
@@ -543,6 +546,54 @@ fn note_alive(host: &mut HostContext<'_>) {
 
 fn host_error(error: impl ToString) -> VmError {
     VmError::HostError(error.to_string())
+}
+
+fn bind_host_catalog_metadata(
+    ir: &mut FrontendIr,
+    context: &vm::SourceFrontendContext<'_>,
+) -> Result<(), ParseError> {
+    let Some(catalog) = context.host_api_catalog else {
+        return Ok(());
+    };
+    if let Some(metadata) = ir.host_api_metadata.as_ref()
+        && metadata.fingerprint() != catalog.fingerprint()
+    {
+        return Err(ParseError::new(
+            "frontend IR host metadata belongs to a different caller catalog",
+        ));
+    }
+    let mut indices: Vec<u16> = ir
+        .functions
+        .iter()
+        .filter(|function| {
+            !ir.function_impls.contains_key(&function.index)
+                && !catalog.functions_named(&function.name).is_empty()
+                && ir
+                    .host_api_metadata
+                    .as_ref()
+                    .is_none_or(|metadata| metadata.candidates(function.index).is_none())
+        })
+        .map(|function| function.index)
+        .collect();
+    indices.sort_unstable();
+    for index in indices {
+        let Some(pos) = ir.functions.iter().position(|f| f.index == index) else {
+            continue;
+        };
+        let original = ir.functions.remove(pos);
+        let installed = context.install_host_function(ir, &original.name, original.arity)?;
+        if installed != original.index {
+            return Err(ParseError::new(format!(
+                "host catalog metadata binding moved function '{}' from index {} to {installed}",
+                original.name, original.index
+            )));
+        }
+        if let Some(synth_pos) = ir.functions.iter().position(|f| f.index == installed) {
+            ir.functions.remove(synth_pos);
+        }
+        ir.functions.insert(pos, original);
+    }
+    Ok(())
 }
 
 fn build_ir(source: &str) -> Result<FrontendIr, ParseError> {

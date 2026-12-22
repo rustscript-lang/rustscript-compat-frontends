@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use vm::{
-    CompileSourceFileOptions, FrontendImportSyntax, FrontendIr, HostFunctionRegistry, ParseError,
-    SourceFlavor, SourcePlugin, Value, VmStatus,
+    CompileSourceFileOptions, FrontendIr, HostFunctionRegistry, ParseError, SourcePlugin, Value,
+    VmStatus,
 };
 
 use super::candidate;
@@ -18,19 +18,20 @@ use super::candidate;
 struct Plugin;
 
 impl SourcePlugin for Plugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower(source, super::catalog())
     }
 }
@@ -40,10 +41,14 @@ fn bool_result(source: &str) -> bool {
     let options = CompileSourceFileOptions::new()
         .with_source_plugin(&Plugin)
         .with_host_api_catalog(Arc::clone(&catalog));
-    let mut vm = vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, options)
-        .unwrap_or_else(|error| panic!("lower Lua text: {error}"))
-        .into_vm()
-        .unwrap_or_else(|error| panic!("vm: {error}"));
+    let mut vm = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        options,
+    )
+    .unwrap_or_else(|error| panic!("lower Lua text: {error}"))
+    .into_vm()
+    .unwrap_or_else(|error| panic!("vm: {error}"));
     let mut registry = HostFunctionRegistry::empty();
     candidate::register(&mut registry, &catalog).expect("register candidate hosts");
     super::register_witnesses(&mut registry, &catalog);

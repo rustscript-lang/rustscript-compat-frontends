@@ -19046,6 +19046,7 @@ fn type_schema(schema: &HostTypeSchema) -> TypeSchema {
     match schema {
         HostTypeSchema::Unknown => TypeSchema::Unknown,
         HostTypeSchema::Null => TypeSchema::Null,
+        HostTypeSchema::Unit => TypeSchema::Unit,
         HostTypeSchema::Int => TypeSchema::Int,
         HostTypeSchema::Float => TypeSchema::Float,
         HostTypeSchema::Number => TypeSchema::Number,
@@ -19055,25 +19056,33 @@ fn type_schema(schema: &HostTypeSchema) -> TypeSchema {
         HostTypeSchema::Resource(key) => TypeSchema::Resource(key.clone()),
         HostTypeSchema::Array(inner) => TypeSchema::Array(Box::new(type_schema(inner))),
         HostTypeSchema::Optional(inner) => TypeSchema::Optional(Box::new(type_schema(inner))),
+        HostTypeSchema::Option(inner) => TypeSchema::Option(Box::new(type_schema(inner))),
         HostTypeSchema::Map(inner) => TypeSchema::Map(Box::new(type_schema(inner))),
         HostTypeSchema::Callable { params, result } => TypeSchema::Callable {
             params: params.iter().map(type_schema).collect(),
             result: Box::new(type_schema(result)),
         },
         HostTypeSchema::Named { name, .. } => TypeSchema::Named(name.clone(), Vec::new()),
+        HostTypeSchema::Result { ok, err } => TypeSchema::Result {
+            ok: Box::new(type_schema(ok)),
+            err: Box::new(type_schema(err)),
+        },
     }
 }
 
 fn coarse_value_type(schema: &HostTypeSchema) -> ValueType {
     match schema {
-        HostTypeSchema::Null => ValueType::Null,
+        HostTypeSchema::Null | HostTypeSchema::Unit => ValueType::Null,
         HostTypeSchema::Int => ValueType::Int,
         HostTypeSchema::Float | HostTypeSchema::Number => ValueType::Float,
         HostTypeSchema::Bool => ValueType::Bool,
         HostTypeSchema::String => ValueType::String,
         HostTypeSchema::Bytes => ValueType::Bytes,
         HostTypeSchema::Array(_) => ValueType::Array,
-        HostTypeSchema::Map(_) | HostTypeSchema::Named { .. } => ValueType::Map,
+        HostTypeSchema::Map(_)
+        | HostTypeSchema::Named { .. }
+        | HostTypeSchema::Option(_)
+        | HostTypeSchema::Result { .. } => ValueType::Map,
         _ => ValueType::Unknown,
     }
 }

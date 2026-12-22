@@ -7,8 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use pd_vm_compat_frontends::{LuaCollection, install_lua_runtime, register_lua_hosts};
 use vm::{
-    CompiledProgram, HostApiCatalog, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    VmYieldReason,
+    CompiledProgram, HostApiCatalog, HostFunctionRegistry, Value, Vm, VmStatus, VmYieldReason,
 };
 
 use plan::{BuiltinOp, Phase, PlanError, PlanErrorKind, PlannedUnit, S1A_CAPS};
@@ -75,19 +74,20 @@ struct SealedPlanPlugin;
 static SEALED_PLAN_PLUGIN: SealedPlanPlugin = SealedPlanPlugin;
 
 impl vm::SourcePlugin for SealedPlanPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> vm::FrontendImportSyntax {
-        vm::FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<vm::FrontendIr, vm::ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<vm::FrontendIr, vm::ParseError> {
         let planned = plan::seal_source(source, &catalog())
             .map_err(|err| vm::ParseError::new(err.to_string()))?;
         emit::emit(&planned).map_err(|err| vm::ParseError::new(format!("{err:?}")))
@@ -97,6 +97,7 @@ impl vm::SourcePlugin for SealedPlanPlugin {
         &self,
         _source: &str,
         _path: &std::path::Path,
+        _context: &vm::SourceFrontendContext<'_>,
     ) -> Result<Vec<vm::ModuleImport>, vm::SourcePathError> {
         Ok(Vec::new())
     }
@@ -115,7 +116,7 @@ fn compile_fixture() -> CompiledProgram {
 fn compile_source(source: &str) -> vm::Program {
     vm::compile_source_with_flavor_and_options(
         source,
-        SourceFlavor::Lua,
+        pd_vm_compat_frontends::LUA_FLAVOR,
         sealed_plan_compile_options(),
     )
     .unwrap_or_else(|error| panic!("sealed plan compile failed: {error}"))

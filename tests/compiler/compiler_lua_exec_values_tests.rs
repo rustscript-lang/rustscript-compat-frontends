@@ -11,15 +11,19 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use pd_vm_compat_frontends::strict_lua_compile_options;
-use vm::{OpCode, SourceFlavor, Value};
+use vm::{OpCode, Value};
 
 fn strict_options() -> vm::CompileSourceFileOptions {
     strict_lua_compile_options().expect("strict Lua catalog")
 }
 
 fn compile(source: &str) -> vm::CompiledProgram {
-    vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, strict_options())
-        .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
+    vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        strict_options(),
+    )
+    .unwrap_or_else(|error| panic!("strict compile failed: {error}"))
 }
 
 fn write_source(label: &str, source: &str) -> PathBuf {

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vm::{
-    CompileSourceFileOptions, FrontendImportSyntax, FrontendIr, HostFunctionRegistry, ParseError,
-    SourceFlavor, SourcePlugin, Value, VmStatus,
+    CompileSourceFileOptions, FrontendIr, HostFunctionRegistry, ParseError, SourcePlugin, Value,
+    VmStatus,
 };
 
 use super::candidate;
@@ -19,19 +19,20 @@ use super::candidate;
 struct MetatablePlugin;
 
 impl SourcePlugin for MetatablePlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower(source, super::catalog())
     }
 }

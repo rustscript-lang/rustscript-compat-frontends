@@ -10,10 +10,9 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
 use vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, Expr, FrontendImportSyntax, FrontendIr,
-    HostFunctionRegistry, HostImportSchema, HostOwnedFunction, HostParamPassing, HostParamSchema,
-    HostTypeSchema, OpCode, OwnedHostCall, ParseError, Program, SourceFlavor, SourcePlugin, Stmt,
-    Value, VmError, VmStatus,
+    CallOutcome, CallReturn, CompileSourceFileOptions, Expr, FrontendIr, HostFunctionRegistry,
+    HostImportSchema, HostOwnedFunction, HostParamPassing, HostParamSchema, HostTypeSchema, OpCode,
+    OwnedHostCall, ParseError, Program, SourcePlugin, Stmt, Value, VmError, VmStatus,
 };
 
 use super::ObservedTable;
@@ -258,19 +257,20 @@ static DUE_ONLY_PLUGIN: Plugin = Plugin {
 };
 
 impl SourcePlugin for Plugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower(source, plugin_catalog(self))
     }
 }
@@ -900,8 +900,12 @@ fn drive_plugin_opts(
     let options = CompileSourceFileOptions::new()
         .with_source_plugin(plugin)
         .with_host_api_catalog(Arc::clone(&catalog));
-    let prepared = vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, options)
-        .unwrap_or_else(|error| panic!("compile rejected the source: {error}\n{source}"));
+    let prepared = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        options,
+    )
+    .unwrap_or_else(|error| panic!("compile rejected the source: {error}\n{source}"));
     let mut vm = prepared.into_vm().expect("create VM");
     assert_return_window(vm.program());
     let mut registry = HostFunctionRegistry::empty();
@@ -2703,8 +2707,12 @@ fn bind_control(source: &str) -> vm::Vm {
     let options = CompileSourceFileOptions::new()
         .with_source_plugin(&CONTROL_PLUGIN)
         .with_host_api_catalog(Arc::clone(&catalog));
-    let prepared = vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, options)
-        .unwrap_or_else(|error| panic!("compile rejected the source: {error}"));
+    let prepared = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        options,
+    )
+    .unwrap_or_else(|error| panic!("compile rejected the source: {error}"));
     let mut vm = prepared.into_vm().expect("create VM");
     assert_return_window(vm.program());
     let mut registry = HostFunctionRegistry::empty();
@@ -5462,8 +5470,12 @@ fn run_auto_roots(source: &str, roots: u32) -> RootArm {
     let options = CompileSourceFileOptions::new()
         .with_source_plugin(plugin)
         .with_host_api_catalog(Arc::clone(&catalog));
-    let prepared = vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, options)
-        .unwrap_or_else(|error| panic!("compile rejected the source: {error}"));
+    let prepared = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        options,
+    )
+    .unwrap_or_else(|error| panic!("compile rejected the source: {error}"));
     let mut vm = prepared.into_vm().expect("create VM");
     assert_return_window(vm.program());
     let mut registry = HostFunctionRegistry::empty();

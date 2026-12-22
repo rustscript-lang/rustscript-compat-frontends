@@ -25,9 +25,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use vm::compiler::HostCallResolver;
 use vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendImportSyntax, FrontendIr,
-    HostApiBuilder, HostApiCatalog, HostFunction, HostFunctionSchema, HostParamSchema,
-    HostTypeSchema, ParseError, SourceFlavor, SourcePlugin, Value, Vm, VmError, VmStatus,
+    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendIr, HostApiBuilder, HostApiCatalog,
+    HostFunction, HostFunctionSchema, HostParamSchema, HostTypeSchema, ParseError, SourcePlugin,
+    Value, Vm, VmError, VmStatus,
 };
 
 use crate::heap;
@@ -40,19 +40,20 @@ struct TransferPlugin;
 static TRANSFER_PLUGIN: TransferPlugin = TransferPlugin;
 
 impl SourcePlugin for TransferPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let resolver = HostCallResolver::new(catalog());
         lower::lower_source_with_roots(source, Some(&resolver))
     }

@@ -76,11 +76,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use vm::compiler::HostCallResolver;
 use vm::vm::VmFrameContinuation;
 use vm::{
-    CallOutcome, CallReturn, ClosureExpr, CompileSourceFileOptions, Expr, FrontendImportSyntax,
-    FrontendIr, HostApiBuilder, HostApiCatalog, HostFunctionRegistry, HostFunctionSchema,
-    HostImport, HostImportSchema, HostParamSchema, HostTypeSchema, JitConfig, LocalSlot,
-    ParseError, ResourceTypeSchema, SourceError, SourceFlavor, SourcePathError, SourcePlugin, Stmt,
-    TypeSchema, Value, Vm, VmError, VmStatus,
+    CallOutcome, CallReturn, ClosureExpr, CompileSourceFileOptions, Expr, FrontendIr,
+    HostApiBuilder, HostApiCatalog, HostFunctionRegistry, HostFunctionSchema, HostImport,
+    HostImportSchema, HostParamSchema, HostTypeSchema, JitConfig, LocalSlot, ParseError,
+    ResourceTypeSchema, SourceError, SourcePathError, SourcePlugin, Stmt, TypeSchema, Value, Vm,
+    VmError, VmStatus,
 };
 
 use super::{FUEL_BUDGET, FUEL_CHECK_INTERVAL, decoded_call_sites};
@@ -168,6 +168,33 @@ fn typed_callable_schema_with(parameters: usize) -> TypeSchema {
     TypeSchema::Callable {
         params: vec![TypeSchema::Unknown; parameters],
         result: Box::new(TypeSchema::Unknown),
+    }
+}
+
+/// The completion lowerer emits the chunk's `local function` bindings as plain
+/// closure lets with no declared schema. Core master infers a closure
+/// expression's schema from the body and the closure's parameter slots, so an
+/// undeclared chunk-level binding is compiled with a body-derived schema
+/// instead of the open `(Unknown ..) -> Unknown` shape this pin records for
+/// those bindings. Declare that exact open schema on the chunk-level bindings;
+/// nested closure bindings (`make`'s `callback`) stay undeclared, so their
+/// prototypes still carry no compiled schema.
+fn declare_chunk_closure_schemas(stmts: &mut [Stmt]) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::Let {
+                declared_schema,
+                expr: Expr::Closure(closure),
+                ..
+            } => {
+                *declared_schema = Some(typed_callable_schema_with(closure.param_slots.len()));
+            }
+            Stmt::Expr {
+                expr: Expr::Block { stmts, .. },
+                ..
+            } => declare_chunk_closure_schemas(stmts),
+            _ => {}
+        }
     }
 }
 
@@ -585,24 +612,26 @@ struct PatchReport {
 }
 
 impl SourcePlugin for ActivePlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let resolver = HostCallResolver::new(active_catalog());
         let mut ir = super::lower::lower_source_with(source, Some(&resolver))?;
         let report = patch_ir(&mut ir, self.mode, self.declared_parameters)?;
         *PATCH.lock().expect("active typed patch report") = Some(report);
-        Ok(ir)
+        declare_chunk_closure_schemas(&mut ir.stmts);
+        crate::attach_lua_host_catalog_metadata(ir, _context)
     }
 }
 

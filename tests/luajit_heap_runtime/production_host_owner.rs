@@ -1033,7 +1033,7 @@ fn sealed_catalog_inventory_matches_manifest() {
     assert_eq!(actual.functions(), expected.functions());
     assert_eq!(actual.resources(), expected.resources());
     assert_eq!(actual.fingerprint(), expected.fingerprint());
-    assert_eq!(actual.fingerprint().as_u64(), 0x4d4e_d1ac_8a4d_eade);
+    assert_eq!(actual.fingerprint().as_u64(), 0x0246_8956_7c64_7b8d);
     assert_eq!(
         actual
             .functions()

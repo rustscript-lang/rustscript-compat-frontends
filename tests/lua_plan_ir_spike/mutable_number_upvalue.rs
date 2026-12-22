@@ -59,17 +59,15 @@ fn sample_expr(ir: &mut vm::FrontendIr) -> Option<&mut Expr> {
 
 struct CopySample;
 impl SourcePlugin for CopySample {
-    fn flavor(&self) -> SourceFlavor {
-        STRICT_LUA_PLUGIN.flavor()
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        STRICT_LUA_PLUGIN.descriptor()
     }
-    fn extensions(&self) -> &'static [&'static str] {
-        STRICT_LUA_PLUGIN.extensions()
-    }
-    fn import_syntax(&self) -> vm::FrontendImportSyntax {
-        STRICT_LUA_PLUGIN.import_syntax()
-    }
-    fn parse_source(&self, source: &str) -> Result<vm::FrontendIr, vm::ParseError> {
-        let mut ir = STRICT_LUA_PLUGIN.parse_source(source)?;
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<vm::FrontendIr, vm::ParseError> {
+        let mut ir = STRICT_LUA_PLUGIN.parse_source(source, context)?;
         let sample = sample_expr(&mut ir).unwrap();
         let Expr::BorrowMut(operand) = std::mem::replace(sample, Expr::Null) else {
             panic!("expected BorrowMut sample")

@@ -57,10 +57,9 @@ use std::time::{Duration, Instant};
 
 use vm::compiler::HostCallResolver;
 use vm::{
-    CallOutcome, CallReturn, CallableValue, CompileSourceFileOptions, FrontendImportSyntax,
-    FrontendIr, HostApiBuilder, HostApiCatalog, HostFunctionRegistry, HostFunctionSchema,
-    HostImportSchema, HostParamSchema, HostTypeSchema, JitConfig, ParseError, SourceFlavor,
-    SourcePlugin, Value, Vm, VmError, VmStatus,
+    CallOutcome, CallReturn, CallableValue, CompileSourceFileOptions, FrontendIr, HostApiBuilder,
+    HostApiCatalog, HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostParamSchema,
+    HostTypeSchema, JitConfig, ParseError, SourcePlugin, Value, Vm, VmError, VmStatus,
 };
 
 use super::{FUEL_BUDGET, FUEL_CHECK_INTERVAL, lower};
@@ -380,21 +379,23 @@ struct RawCallPlugin;
 static RAW_CALL_PLUGIN: RawCallPlugin = RawCallPlugin;
 
 impl SourcePlugin for RawCallPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let resolver = HostCallResolver::new(raw_call_catalog());
-        lower::lower_source_with(source, Some(&resolver))
+        let ir = lower::lower_source_with(source, Some(&resolver))?;
+        crate::attach_lua_host_catalog_metadata(ir, _context)
     }
 }
 

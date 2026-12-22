@@ -1,8 +1,8 @@
 use vm::compiler::ir::FunctionImpl;
 use vm::{
-    BuiltinFunction, CompileSourceFileOptions, Expr, FrontendImportSyntax, FrontendIr,
-    LocalIrBuilder, OpCode, ParseError, Program, SourceFlavor, SourcePlugin, Stmt, TypeSchema,
-    Value, ValueType, Vm, VmStatus, compile_source_with_flavor_and_options,
+    BuiltinFunction, CompileSourceFileOptions, Expr, FrontendIr, LocalIrBuilder, OpCode,
+    ParseError, Program, SourcePlugin, Stmt, TypeSchema, Value, ValueType, Vm, VmStatus,
+    compile_source_with_flavor_and_options,
 };
 
 struct Probe;
@@ -13,19 +13,20 @@ fn builtin(op: BuiltinFunction, args: Vec<Expr>) -> Expr {
 }
 
 impl SourcePlugin for Probe {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, route: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        route: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let mut builder = LocalIrBuilder::new();
         builder.declare_function("producer", Some(2))?;
         let index = builder.function_index("producer").unwrap();
@@ -104,7 +105,7 @@ fn pinned_core_distinguishes_forbidden_callable_routes() {
     let compile = |route| {
         compile_source_with_flavor_and_options(
             route,
-            SourceFlavor::Lua,
+            pd_vm_compat_frontends::LUA_FLAVOR,
             CompileSourceFileOptions::new().with_source_plugin(&PROBE),
         )
     };

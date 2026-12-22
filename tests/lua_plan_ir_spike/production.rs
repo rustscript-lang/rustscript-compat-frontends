@@ -2066,9 +2066,7 @@ fn strict_file_executes_exact_weak_table_one_or_two() {
 
     assert!(matches!(
         vm::compile_source_file_with_options(&path, pd_vm_compat_frontends::compile_options()),
-        Err(vm::SourcePathError::MissingFrontendPlugin(
-            vm::SourceFlavor::Lua
-        ))
+        Err(vm::SourcePathError::UnsupportedExtension(ref ext)) if ext == "lua"
     ));
 }
 
@@ -2505,13 +2503,20 @@ fn strict_hooks_refuse_unsupported_source_at_same_span() {
     // probe_module_cost), while strict lowering refuses it at the exact token
     // span.
     let source = "-- first\r\nlocal result = 1LL\r\n";
+    let context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: Some(Path::new("strict.lua")),
+        phase: vm::ParsePhase::Standalone,
+        host_api_catalog: None,
+        imports: &[],
+    };
     let imports = STRICT_LUA_PLUGIN
-        .parse_module_imports(source, Path::new("strict.lua"))
+        .parse_module_imports(source, Path::new("strict.lua"), &context)
         .expect("structured import admission must keep cdata deferred to lowering");
     assert!(imports.is_empty());
 
     let strict = STRICT_LUA_PLUGIN
-        .parse_source(source)
+        .parse_source(source, &context)
         .expect_err("strict lowering must refuse cdata");
     assert_eq!(strict.line, 2);
     assert!(
@@ -2528,9 +2533,11 @@ fn strict_hooks_refuse_unsupported_source_at_same_span() {
     // Genuine invalid syntax is refused by both strict hooks with the exact
     // same non-empty diagnostic and concrete source span.
     let broken = "-- first\r\nlocal result = (\r\n";
-    let lower = STRICT_LUA_PLUGIN.parse_source(broken).unwrap_err();
+    let lower = STRICT_LUA_PLUGIN
+        .parse_source(broken, &context)
+        .unwrap_err();
     let Err(vm::SourcePathError::Source(vm::SourceError::Parse(scan))) =
-        STRICT_LUA_PLUGIN.parse_module_imports(broken, Path::new("strict.lua"))
+        STRICT_LUA_PLUGIN.parse_module_imports(broken, Path::new("strict.lua"), &context)
     else {
         panic!("strict discovery must refuse invalid syntax before any edge");
     };

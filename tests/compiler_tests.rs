@@ -1,5 +1,57 @@
 #![allow(clippy::duplicate_mod)]
 
+#[allow(dead_code, unused_imports)]
+use pd_vm_compat_frontends::{LUA_FLAVOR, LUA_FRONTEND_ID};
+
+#[allow(dead_code)]
+fn attach_lua_host_catalog_metadata(
+    mut ir: vm::FrontendIr,
+    context: &vm::SourceFrontendContext<'_>,
+) -> Result<vm::FrontendIr, vm::ParseError> {
+    let Some(catalog) = context.host_api_catalog else {
+        return Ok(ir);
+    };
+    if let Some(metadata) = ir.host_api_metadata.as_ref()
+        && metadata.fingerprint() != catalog.fingerprint()
+    {
+        return Err(vm::ParseError::new(
+            "frontend IR host metadata belongs to a different caller catalog",
+        ));
+    }
+    let mut indices: Vec<u16> = ir
+        .functions
+        .iter()
+        .filter(|function| {
+            !ir.function_impls.contains_key(&function.index)
+                && !catalog.functions_named(&function.name).is_empty()
+                && ir
+                    .host_api_metadata
+                    .as_ref()
+                    .is_none_or(|metadata| metadata.candidates(function.index).is_none())
+        })
+        .map(|function| function.index)
+        .collect();
+    indices.sort_unstable();
+    for index in indices {
+        let Some(pos) = ir.functions.iter().position(|f| f.index == index) else {
+            continue;
+        };
+        let original = ir.functions.remove(pos);
+        let installed = context.install_host_function(&mut ir, &original.name, original.arity)?;
+        if installed != original.index {
+            return Err(vm::ParseError::new(format!(
+                "host catalog metadata binding moved function '{}' from index {} to {installed}",
+                original.name, original.index
+            )));
+        }
+        if let Some(synth_pos) = ir.functions.iter().position(|f| f.index == installed) {
+            ir.functions.remove(synth_pos);
+        }
+        ir.functions.insert(pos, original);
+    }
+    Ok(ir)
+}
+
 // A direct #[path] to src/frontends/lua/heap.rs would compile that file's
 // cfg(test) observation harness into this binary. The link is deep enough
 // that those relative paths land on empty stubs. handle, resource, and table

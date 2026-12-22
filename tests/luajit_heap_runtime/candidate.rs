@@ -2576,7 +2576,60 @@ pub(super) fn lower_returning(
     }
     let mut ir = lower.builder.finish(lower.stmts);
     ir.function_impls = lower.function_impls;
+    attach_candidate_host_metadata(&mut ir, catalog)?;
     Ok(ir)
+}
+
+fn attach_candidate_host_metadata(
+    ir: &mut FrontendIr,
+    catalog: &HostApiCatalog,
+) -> Result<(), ParseError> {
+    let context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: None,
+        phase: vm::ParsePhase::Standalone,
+        host_api_catalog: Some(catalog),
+        imports: &[],
+    };
+    if let Some(metadata) = ir.host_api_metadata.as_ref()
+        && metadata.fingerprint() != catalog.fingerprint()
+    {
+        return Err(ParseError::new(
+            "frontend IR host metadata belongs to a different caller catalog",
+        ));
+    }
+    let mut indices: Vec<u16> = ir
+        .functions
+        .iter()
+        .filter(|function| {
+            !ir.function_impls.contains_key(&function.index)
+                && !catalog.functions_named(&function.name).is_empty()
+                && ir
+                    .host_api_metadata
+                    .as_ref()
+                    .is_none_or(|metadata| metadata.candidates(function.index).is_none())
+        })
+        .map(|function| function.index)
+        .collect();
+    indices.sort_unstable();
+    for index in indices {
+        let Some(pos) = ir.functions.iter().position(|f| f.index == index) else {
+            continue;
+        };
+        let original = ir.functions.remove(pos);
+        let installed = context.install_host_function(ir, &original.name, original.arity)?;
+        if installed != original.index {
+            return Err(ParseError::new(format!(
+                "host catalog metadata binding moved function '{}' from index {} to {installed}",
+                original.name, original.index
+            )));
+        }
+        if let Some(synth_pos) = ir.functions.iter().position(|f| f.index == installed) {
+            ir.functions.remove(synth_pos);
+        }
+        ir.functions.insert(pos, original);
+    }
+    Ok(())
 }
 
 /// Wrap one real, already-lowered chunk as an exported script callable.

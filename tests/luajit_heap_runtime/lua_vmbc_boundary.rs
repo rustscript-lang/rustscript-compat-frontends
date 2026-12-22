@@ -96,8 +96,8 @@ fn emit(scratch: &Scratch, source: &Path) -> Program {
     );
     assert_eq!(
         bytes.get(..8),
-        Some(b"VMBC\x0d\x00\x00\x00".as_slice()),
-        "VMBC v13 with zero flags"
+        Some(b"VMBC\x0e\x00\x00\x00".as_slice()),
+        "VMBC v14 with zero flags"
     );
     let program = decode_program(&bytes).expect("decode actual emitted VMBC");
     validate_program(&program, 0).expect("validate bytecode against its import table");

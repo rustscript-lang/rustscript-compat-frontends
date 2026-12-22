@@ -96,18 +96,13 @@ pub(super) mod parity_links {
     fn module_import(lines: &PhysicalMap, link: ClassifiedLink) -> ModuleImport {
         let clause = match link.member {
             None => ImportClause::Namespace(link.alias),
-            Some(member) => ImportClause::Named(vec![NamedImport {
+            Some(member) => ImportClause::Named(vec![NamedImport::value(
                 // Core binds this local name. The export stays in `imported`,
                 // matching the line scanner's declared-name split.
-                imported: member,
-                local: link.alias,
-            }]),
+                member, link.alias,
+            )]),
         };
-        ModuleImport {
-            spec: link.spec,
-            line: lines.line_of(link.name_start) as usize,
-            clause,
-        }
+        ModuleImport::value(link.spec, clause, lines.line_of(link.name_start) as usize)
     }
 
     struct RequireLink {
@@ -713,8 +708,15 @@ fn incomplete_require_is_a_parser_error_not_a_module_read() {
         }
         other => panic!("expected a parser error, not a module read, got {other:?}"),
     }
+    let context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: None,
+        phase: vm::ParsePhase::Standalone,
+        host_api_catalog: None,
+        imports: &[],
+    };
     let err = pd_vm_compat_frontends::STRICT_LUA_PLUGIN
-        .parse_source(source)
+        .parse_source(source, &context)
         .expect_err("strict parser must reject incomplete require");
     assert!(!err.message.is_empty());
 }

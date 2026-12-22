@@ -5,11 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use vm::{
-    SourceFlavor, SourcePathError, Value, Vm, VmStatus, compile_source,
+    FrontendId, SourceFlavor, SourcePathError, Value, Vm, VmStatus, compile_source,
     compile_source_file_with_options, compile_source_with_flavor_and_options, encode_program,
 };
 
-const CORE_REV: &str = "5119713296ac3aba18c4a0864680544e4fb4a3ac";
+/// Flavor of the JavaScript plugin registered by
+/// `pd_vm_compat_frontends::compile_options()`.
+const JS_FLAVOR: SourceFlavor = SourceFlavor::Plugin(FrontendId::new("javascript"));
+
+const CORE_REV: &str = "11c9ee908a29365bd02573311f56e9308eb7dbe6";
 const FROZEN_STRINGS_ORIGIN_REV: &str = "b1d6cffede77f49410bf63525f30b9a46b02dc01";
 const RUSTSCRIPT_GIT: &str = "https://github.com/rustscript-lang/rustscript";
 const FROZEN_STRINGS_RSS: &str = include_str!("fixtures/frozen_stdlib/strings.rss");
@@ -1169,7 +1173,9 @@ mod lua_cli {
                 .find(needle)
                 .unwrap_or_else(|| panic!("{name}: missing {needle}"));
             let end = start + needle.len();
-            let line_loc = format!("{filename}:1:1");
+            // Core master spans the refused literal itself, so the reported
+            // column is the literal's one-based offset on this single-line source.
+            let line_loc = format!("{filename}:1:{}", start + 1);
             assert!(
                 result.stderr.contains(&line_loc) && result.stderr.contains(source),
                 "{name}: expected line location '{line_loc}' and source snippet '{source}': {}",
@@ -1177,9 +1183,19 @@ mod lua_cli {
             );
             // Core's file loader widens ParseError spans to the full line; verify
             // that StrictLuaPlugin::parse_source itself reports exact token bounds.
-            let err =
-                vm::SourcePlugin::parse_source(&pd_vm_compat_frontends::STRICT_LUA_PLUGIN, source)
-                    .expect_err("strict plugin must refuse cdata literal");
+            let context = vm::SourceFrontendContext {
+                source_id: 0,
+                original_path: None,
+                phase: vm::ParsePhase::Standalone,
+                host_api_catalog: None,
+                imports: &[],
+            };
+            let err = vm::SourcePlugin::parse_source(
+                &pd_vm_compat_frontends::STRICT_LUA_PLUGIN,
+                source,
+                &context,
+            )
+            .expect_err("strict plugin must refuse cdata literal");
             assert_eq!(err.line, 1, "{name}: expected line 1, got {err:?}");
             assert!(
                 err.message.contains(&reason),
@@ -2550,7 +2566,7 @@ fn assert_example_corpus_boundaries() {
             );
             assert!(matches!(
                 default_err,
-                SourcePathError::MissingFrontendPlugin(SourceFlavor::Lua)
+                SourcePathError::UnsupportedExtension(ref ext) if ext == "lua"
             ));
             let result = run_cli(|command| {
                 command.arg(&runnable_path);
@@ -2670,7 +2686,7 @@ fn javascript_map_array_and_callable_semantics_survive_the_frozen_core() {
             const arr = [1, 2, 3];
             add(obj.score, arr[1]);
         "#,
-        SourceFlavor::JavaScript,
+        JS_FLAVOR,
         pd_vm_compat_frontends::compile_options(),
     )
     .expect("map/array/callable fixture should compile");
@@ -2700,7 +2716,7 @@ fn lua_map_array_and_callable_semantics_survive_the_frozen_core() {
             local arr = {1, 2, 3}
             return add(obj.score, arr[2])
         "#,
-        SourceFlavor::Lua,
+        pd_vm_compat_frontends::LUA_FLAVOR,
         pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
     )
     .expect("lua map/array/callable fixture should compile");
@@ -2864,7 +2880,7 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
     let js_error = expect_err(
         compile_source_with_flavor_and_options(
             "function (",
-            SourceFlavor::JavaScript,
+            JS_FLAVOR,
             pd_vm_compat_frontends::compile_options(),
         ),
         "invalid JS should fail",
@@ -2879,7 +2895,7 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
     let lua_error = expect_err(
         compile_source_with_flavor_and_options(
             "function (",
-            SourceFlavor::Lua,
+            pd_vm_compat_frontends::LUA_FLAVOR,
             pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
         ),
         "invalid Lua should fail",
@@ -2919,9 +2935,9 @@ fn public_entry_rejects_a_lua_path_with_missing_lua_frontend() {
     assert!(
         matches!(
             error,
-            SourcePathError::MissingFrontendPlugin(SourceFlavor::Lua)
+            SourcePathError::UnsupportedExtension(ref ext) if ext == "lua"
         ),
-        "a .lua path through compile_options() must fail with MissingFrontendPlugin(Lua): {error:?}"
+        "a .lua path through compile_options() must fail with UnsupportedExtension(lua): {error:?}"
     );
 }
 

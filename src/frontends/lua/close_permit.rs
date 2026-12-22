@@ -8,10 +8,14 @@ use std::{path::Path, sync::Arc};
 use vm::execution_scope::{ScopeCloseOutcome, ScopeState};
 use vm::resource::{ResourceCloseReason, ResourceErrorCode};
 use vm::{
-    CallableKind, CallableTarget, CallableValue, CompileSourceFileOptions, FrontendImportSyntax,
-    FrontendIr, HostApiCatalog, OpCode, ParseError, Program, SourceFlavor, SourcePathError,
-    SourcePlugin, TypeSchema, Value, Vm, VmStatus,
+    CallableKind, CallableTarget, CallableValue, CompileSourceFileOptions, FrontendId, FrontendIr,
+    FrontendTypingPolicy, HostApiCatalog, OpCode, ParseError, ParsePhase, Program, SourceFlavor,
+    SourceFrontendContext, SourceFrontendDescriptor, SourcePathError, SourcePlugin, TypeSchema,
+    Value, Vm, VmStatus,
 };
+
+const LUA_FRONTEND_ID: FrontendId = FrontendId::new("lua");
+const LUA_FLAVOR: SourceFlavor = SourceFlavor::Plugin(LUA_FRONTEND_ID);
 
 fn seal(source: &str, catalog: &HostApiCatalog) -> Result<plan::PlannedUnit, ParseError> {
     let plan = plan::seal_source(source, catalog).map_err(|error| ParseError {
@@ -33,20 +37,20 @@ fn seal(source: &str, catalog: &HostApiCatalog) -> Result<plan::PlannedUnit, Par
 struct InstallPlugin;
 
 impl SourcePlugin for InstallPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
+    fn descriptor(&self) -> SourceFrontendDescriptor {
+        SourceFrontendDescriptor {
+            id: LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
     fn parse_module_imports(
         &self,
         source: &str,
         _: &Path,
+        _context: &SourceFrontendContext<'_>,
     ) -> Result<Vec<vm::ModuleImport>, SourcePathError> {
         let catalog = host_owner::catalog()
             .map_err(|error| ParseError::at_line(1, error.to_string()))
@@ -56,7 +60,11 @@ impl SourcePlugin for InstallPlugin {
         Ok(Vec::new())
     }
 
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let catalog =
             host_owner::catalog().map_err(|error| ParseError::at_line(1, error.to_string()))?;
         let plan = seal(source, &catalog)?;
@@ -128,7 +136,7 @@ fn issue(path: &Path, source: Box<str>) -> Result<SealedInstallRun, Box<dyn std:
     let compiled = vm::compile_source_at_path_with_flavor_and_options(
         path,
         &source,
-        SourceFlavor::Lua,
+        LUA_FLAVOR,
         CompileSourceFileOptions::new().with_source_plugin(&InstallPlugin),
     )?;
     let program = Arc::new(compiled.program.with_local_count(compiled.locals));
@@ -1392,7 +1400,7 @@ mod tests {
         let compiled = vm::compile_source_at_path_with_flavor_and_options(
             path,
             source,
-            SourceFlavor::Lua,
+            LUA_FLAVOR,
             pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
         )?;
         Ok(compiled.program.with_local_count(compiled.locals))
@@ -1442,7 +1450,17 @@ mod tests {
             let changed = INSTALL.replace(from, to);
             assert_ne!(changed, INSTALL);
             assert!(issue(path, changed.clone().into()).is_err(), "{to}");
-            assert!(InstallPlugin.parse_source(&changed).is_err(), "{to}");
+            let context = SourceFrontendContext {
+                source_id: 0,
+                original_path: None,
+                phase: ParsePhase::Standalone,
+                host_api_catalog: None,
+                imports: &[],
+            };
+            assert!(
+                InstallPlugin.parse_source(&changed, &context).is_err(),
+                "{to}"
+            );
         }
     }
 

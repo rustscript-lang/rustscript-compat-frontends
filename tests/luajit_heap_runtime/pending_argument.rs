@@ -5,10 +5,9 @@
 use std::sync::{Arc, OnceLock};
 
 use vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendImportSyntax, FrontendIr,
-    HostFunctionRegistry, HostImportSchema, HostOwnedFunction, HostParamPassing, HostParamSchema,
-    HostTypeSchema, OwnedHostCall, ParseError, SourceFlavor, SourcePlugin, Value, VmError,
-    VmStatus,
+    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendIr, HostFunctionRegistry,
+    HostImportSchema, HostOwnedFunction, HostParamPassing, HostParamSchema, HostTypeSchema,
+    OwnedHostCall, ParseError, SourcePlugin, Value, VmError, VmStatus,
 };
 
 use super::ObservedTable;
@@ -64,19 +63,20 @@ struct Snap {
 struct Plugin;
 
 impl SourcePlugin for Plugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower(source, catalog())
     }
 }
@@ -336,8 +336,12 @@ fn run_with(source: &str, roots: Option<u32>) -> Ran {
     let options = CompileSourceFileOptions::new()
         .with_source_plugin(&Plugin)
         .with_host_api_catalog(Arc::clone(&catalog));
-    let prepared = vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, options)
-        .unwrap_or_else(|error| panic!("compile rejected the source: {error}"));
+    let prepared = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        options,
+    )
+    .unwrap_or_else(|error| panic!("compile rejected the source: {error}"));
     let mut vm = prepared.into_vm().expect("create VM");
     if let Some(roots) = roots {
         heap::install(

@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use pd_vm_compat_frontends::{
     LuaCollection, install_lua_runtime, register_lua_hosts, strict_lua_compile_options,
 };
-use vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmError, VmStatus,
-};
+use vm::{CompileSourceFileOptions, HostFunctionRegistry, Value, Vm, VmError, VmStatus};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -42,9 +40,12 @@ fn run_fixture(name: &str) -> Vec<Value> {
 }
 
 fn run_source(source: &str) -> Result<Vec<Value>, VmError> {
-    let compiled =
-        vm::compile_source_with_flavor_and_options(source, SourceFlavor::Lua, strict_options())
-            .expect("strict source compiles");
+    let compiled = vm::compile_source_with_flavor_and_options(
+        source,
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        strict_options(),
+    )
+    .expect("strict source compiles");
     run_compiled(compiled)
 }
 

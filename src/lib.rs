@@ -29,9 +29,12 @@ const _: () = {
 use std::path::Path;
 
 use vm::{
-    FrontendImportSyntax, FrontendIr, ModuleImport, ParseError, ParserDialect, SourceFlavor,
-    SourcePathError, SourcePlugin,
+    FrontendId, FrontendIr, FrontendTypingPolicy, ModuleImport, ParseError, ParserDialect,
+    SourceFlavor, SourceFrontendContext, SourceFrontendDescriptor, SourcePathError, SourcePlugin,
 };
+
+pub const LUA_FRONTEND_ID: FrontendId = FrontendId::new("lua");
+pub const LUA_FLAVOR: SourceFlavor = SourceFlavor::Plugin(LUA_FRONTEND_ID);
 
 pub struct JavaScriptPlugin;
 
@@ -41,25 +44,26 @@ pub static JAVASCRIPT_PLUGIN: JavaScriptPlugin = JavaScriptPlugin;
 ///
 /// No Lua plugin is included in the default set, so a `.lua` path compiled
 /// through `compile_options()` is rejected by the loader with
-/// `MissingFrontendPlugin(Lua)` before any frontend runs.
+/// `UnsupportedExtension("lua")` before any frontend runs.
 pub fn plugins() -> [&'static dyn SourcePlugin; 1] {
     [&JAVASCRIPT_PLUGIN]
 }
 
 impl SourcePlugin for JavaScriptPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::JavaScript
+    fn descriptor(&self) -> SourceFrontendDescriptor {
+        SourceFrontendDescriptor {
+            id: FrontendId::new("javascript"),
+            extensions: &["js", "mjs"],
+            typing_policy: FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["js", "mjs"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::JavaScript
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         javascript::lower_to_ir(source)
     }
 
@@ -71,6 +75,7 @@ impl SourcePlugin for JavaScriptPlugin {
         &self,
         source: &str,
         _path: &Path,
+        _context: &SourceFrontendContext<'_>,
     ) -> Result<Vec<ModuleImport>, SourcePathError> {
         Ok(source_loader::parse_js_imports(source))
     }
@@ -79,7 +84,7 @@ impl SourcePlugin for JavaScriptPlugin {
 /// JavaScript-only compile options.
 ///
 /// This entry selects no Lua plugin, so a `.lua` path is rejected by the loader
-/// with `MissingFrontendPlugin(Lua)` before any frontend runs. The default
+/// with `UnsupportedExtension("lua")` before any frontend runs. The default
 /// entry therefore serves JavaScript alone; Lua reaches this crate through
 /// `strict_lua_compile_options()` and `StrictLuaPlugin`.
 pub fn compile_options() -> vm::CompileSourceFileOptions {
@@ -100,27 +105,79 @@ pub struct StrictLuaPlugin;
 pub static STRICT_LUA_PLUGIN: StrictLuaPlugin = StrictLuaPlugin;
 
 #[cfg(not(test))]
+pub(crate) fn attach_lua_host_catalog_metadata(
+    mut ir: FrontendIr,
+    context: &SourceFrontendContext<'_>,
+) -> Result<FrontendIr, ParseError> {
+    let Some(catalog) = context.host_api_catalog else {
+        return Ok(ir);
+    };
+    if let Some(metadata) = ir.host_api_metadata.as_ref()
+        && metadata.fingerprint() != catalog.fingerprint()
+    {
+        return Err(ParseError::new(
+            "frontend IR host metadata belongs to a different caller catalog",
+        ));
+    }
+    let mut indices: Vec<u16> = ir
+        .functions
+        .iter()
+        .filter(|function| {
+            !ir.function_impls.contains_key(&function.index)
+                && !catalog.functions_named(&function.name).is_empty()
+                && ir
+                    .host_api_metadata
+                    .as_ref()
+                    .is_none_or(|metadata| metadata.candidates(function.index).is_none())
+        })
+        .map(|function| function.index)
+        .collect();
+    indices.sort_unstable();
+    for index in indices {
+        let Some(pos) = ir.functions.iter().position(|f| f.index == index) else {
+            continue;
+        };
+        let original = ir.functions.remove(pos);
+        let installed = context.install_host_function(&mut ir, &original.name, original.arity)?;
+        if installed != original.index {
+            return Err(ParseError::new(format!(
+                "host catalog metadata binding moved function '{}' from index {} to {installed}",
+                original.name, original.index
+            )));
+        }
+        if let Some(synth_pos) = ir.functions.iter().position(|f| f.index == installed) {
+            ir.functions.remove(synth_pos);
+        }
+        ir.functions.insert(pos, original);
+    }
+    Ok(ir)
+}
+
+#[cfg(not(test))]
 impl SourcePlugin for StrictLuaPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> SourceFrontendDescriptor {
+        SourceFrontendDescriptor {
+            id: LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
-        lua::lower_strict(source)
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
+        let ir = lua::lower_strict(source)?;
+        attach_lua_host_catalog_metadata(ir, context)
     }
 
     fn parse_module_imports(
         &self,
         source: &str,
         path: &Path,
+        _context: &SourceFrontendContext<'_>,
     ) -> Result<Vec<ModuleImport>, SourcePathError> {
         lua::strict_module_imports_at_path(source, path)
     }

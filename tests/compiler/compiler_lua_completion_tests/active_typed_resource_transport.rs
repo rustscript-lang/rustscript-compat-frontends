@@ -156,11 +156,10 @@ use vm::compiler::{HostCallResolver, ResolvedHostCall};
 use vm::vm::VmFrameContinuation;
 use vm::{
     BuiltinFunction, CallOutcome, CallReturn, ClosureExpr, CompileSourceFileOptions, Expr,
-    FrontendImportSyntax, FrontendIr, FunctionDecl, HostApiBuilder, HostApiCatalog,
-    HostFunctionRegistry, HostFunctionSchema, HostImport, HostImportSchema, HostParamPassing,
-    HostParamSchema, HostTypeSchema, JitConfig, LocalSlot, OpCode, ParseError, Program,
-    ResourceHandle, ResourceTypeSchema, SourceFlavor, SourcePlugin, Stmt, TypeSchema, Value, Vm,
-    VmError, VmStatus,
+    FrontendIr, FunctionDecl, HostApiBuilder, HostApiCatalog, HostFunctionRegistry,
+    HostFunctionSchema, HostImport, HostImportSchema, HostParamPassing, HostParamSchema,
+    HostTypeSchema, JitConfig, LocalSlot, OpCode, ParseError, Program, ResourceHandle,
+    ResourceTypeSchema, SourcePlugin, Stmt, TypeSchema, Value, Vm, VmError, VmStatus,
 };
 
 use super::{FUEL_BUDGET, FUEL_CHECK_INTERVAL, decoded_call_sites};
@@ -3516,19 +3515,20 @@ struct PatchReport {
 }
 
 impl SourcePlugin for TransportPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let resolver = HostCallResolver::new(transport_catalog());
         let mut ir = super::lower::lower_source_with(source, Some(&resolver))?;
         let report = patch_ir(&mut ir, &resolver, self.gate_mode)?;
@@ -3536,7 +3536,7 @@ impl SourcePlugin for TransportPlugin {
         if self.pause_on_compile {
             compile_interleave_gate().park(InterleavePoint::Compile);
         }
-        Ok(ir)
+        crate::attach_lua_host_catalog_metadata(ir, _context)
     }
 }
 
@@ -4204,6 +4204,15 @@ fn patch_sibling_closures(
                 }
                 Some(OTHER_LABEL) => {
                     *declared_schema = Some(table_callable_schema());
+                    // The declared second-parameter key (`lua.table`) is the
+                    // only difference from `target`; the declared result is the
+                    // same `Bool`. Core master validates the declared result
+                    // against the closure body, so the private completion
+                    // wrapper must be stripped here exactly as it is for the
+                    // typed `target` and `alternate` bindings.
+                    if let Expr::Block { expr, .. } = closure.body.as_mut() {
+                        **expr = Expr::Bool(true);
+                    }
                     report.other_declared = true;
                 }
                 _ => {}
@@ -4722,6 +4731,15 @@ fn patch_stmts(
                     }
                     Some(OTHER_LABEL) => {
                         *declared_schema = Some(table_callable_schema());
+                        // The declared second-parameter key (`lua.table`) is
+                        // the only difference from `target`; the declared result
+                        // is the same `Bool`. Core master validates the declared
+                        // result against the closure body, so the private
+                        // completion wrapper must be stripped here exactly as
+                        // it is for the typed `target` and `alternate` bindings.
+                        if let Expr::Block { expr, .. } = closure.body.as_mut() {
+                            **expr = Expr::Bool(true);
+                        }
                         report.other_declared = true;
                     }
                     _ => {}

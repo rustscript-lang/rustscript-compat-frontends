@@ -16,13 +16,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.run()
     } else {
         // Core still handles modes that never execute a guest instruction.
-        vm::cli::main_file_runner(
+        vm::cli::main_with_services(
             vm::cli::CliRuntime {
                 binary_name: NAME,
                 default_source: "",
                 compile_options: strict_compile_options,
             },
-            register_lua_hosts,
+            vm::cli::CliHostServices::default(),
         )
     }
 }
@@ -95,7 +95,12 @@ impl<'a> Execution<'a> {
             return Ok(None);
         }
         match args.peek().copied() {
-            None | Some("fmt" | "repl") => return Ok(None),
+            None | Some("repl") => {
+                return Err(io::Error::other(
+                    "file runner mode requires a source path; REPL mode is not available",
+                ));
+            }
+            Some("fmt") => return Ok(None),
             Some("debug") => {
                 cfg.debug = true;
                 args.next();
@@ -108,8 +113,13 @@ impl<'a> Execution<'a> {
                     .ok_or_else(|| io::Error::other(format!("missing value for {flag}")))
             };
             match flag {
-                "-h" | "--help" | "--repl" | "--emit-vmbc" | "--disasm-vmbc" | "--view-record" => {
+                "-h" | "--help" | "--emit-vmbc" | "--disasm-vmbc" | "--view-record" => {
                     return Ok(None);
+                }
+                "--repl" => {
+                    return Err(io::Error::other(
+                        "file runner mode requires a source path; REPL mode is not available",
+                    ));
                 }
                 "--debug" => cfg.debug = true,
                 "--tcp" => {

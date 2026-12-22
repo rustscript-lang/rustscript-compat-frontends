@@ -47,10 +47,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use vm::compiler::HostCallResolver;
 use vm::vm::{VmExecutionFrameSnapshot, VmFrameContinuation};
 use vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendImportSyntax, FrontendIr,
-    HostApiBuilder, HostApiCatalog, HostFunction, HostFunctionSchema, HostParamSchema,
-    HostTypeSchema, OpCode, ParseError, Program, SourceError, SourceFlavor, SourcePathError,
-    SourcePlugin, Value, Vm, VmError, VmStatus,
+    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendIr, HostApiBuilder, HostApiCatalog,
+    HostFunction, HostFunctionSchema, HostParamSchema, HostTypeSchema, OpCode, ParseError, Program,
+    SourceError, SourcePathError, SourcePlugin, Value, Vm, VmError, VmStatus,
 };
 
 const FUEL_BUDGET: u64 = 1_000_000;
@@ -61,21 +60,23 @@ struct CompletionLuaPlugin;
 static COMPLETION_LUA_PLUGIN: CompletionLuaPlugin = CompletionLuaPlugin;
 
 impl SourcePlugin for CompletionLuaPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let resolver = HostCallResolver::new(catalog());
-        lower::lower_source_with(source, Some(&resolver))
+        let ir = lower::lower_source_with(source, Some(&resolver))?;
+        crate::attach_lua_host_catalog_metadata(ir, _context)
     }
 }
 

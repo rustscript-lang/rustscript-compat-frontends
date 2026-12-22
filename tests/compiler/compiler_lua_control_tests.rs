@@ -26,10 +26,10 @@ use std::sync::{Arc, OnceLock};
 
 use vm::compiler::HostCallResolver;
 use vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, Expr, FrontendImportSyntax, FrontendIr,
-    HostApiBuilder, HostApiCatalog, HostFunctionRegistry, HostFunctionSchema, HostImportSchema,
-    HostOwnedFunction, HostParamSchema, HostTypeSchema, JitConfig, LocalSlot, OwnedHostCall,
-    ParseError, SourceFlavor, SourcePlugin, Stmt, Value, Vm, VmError, VmStatus,
+    CallOutcome, CallReturn, CompileSourceFileOptions, Expr, FrontendIr, HostApiBuilder,
+    HostApiCatalog, HostFunctionRegistry, HostFunctionSchema, HostImportSchema, HostOwnedFunction,
+    HostParamSchema, HostTypeSchema, JitConfig, LocalSlot, OwnedHostCall, ParseError, SourcePlugin,
+    Stmt, Value, Vm, VmError, VmStatus,
 };
 
 const FUEL_BUDGET: u64 = 8_192;
@@ -53,27 +53,30 @@ pub(super) struct ControlLuaPlugin;
 pub(super) static CONTROL_LUA_PLUGIN: ControlLuaPlugin = ControlLuaPlugin;
 
 impl SourcePlugin for ControlLuaPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let resolver = HostCallResolver::new(holds_catalog());
-        control::lower_source_with(source, Some(&resolver))
+        let ir = control::lower_source_with(source, Some(&resolver))?;
+        crate::attach_lua_host_catalog_metadata(ir, _context)
     }
 
     fn parse_module_imports(
         &self,
         source: &str,
         _path: &Path,
+        _context: &vm::SourceFrontendContext<'_>,
     ) -> Result<Vec<vm::ModuleImport>, vm::SourcePathError> {
         imports::static_module_imports(source)
     }

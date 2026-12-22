@@ -50,26 +50,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use vm::{
-    CompileSourceFileOptions, FrontendImportSyntax, FrontendIr, HostFunctionRegistry, ParseError,
-    SourceFlavor, SourcePlugin, Value, VmStatus,
+    CompileSourceFileOptions, FrontendIr, HostFunctionRegistry, ParseError, SourcePlugin, Value,
+    VmStatus,
 };
 
 struct CandidateFilePlugin;
 
 impl SourcePlugin for CandidateFilePlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         candidate::lower(source, catalog())
     }
 }
@@ -122,9 +123,9 @@ fn assert_production_is_not_candidate(path: &Path) {
     assert!(
         matches!(
             error,
-            vm::SourcePathError::MissingFrontendPlugin(vm::SourceFlavor::Lua)
+            vm::SourcePathError::UnsupportedExtension(ref ext) if ext == "lua"
         ),
-        "default compile_options() must reject {} with MissingFrontendPlugin(Lua), got {error:?}",
+        "default compile_options() must reject {} with UnsupportedExtension(lua), got {error:?}",
         path.display()
     );
 }
@@ -1109,7 +1110,7 @@ mod carrier_b {
     use super::fixture;
     use super::heap::{self, HeapStats, LuaHeap, ScanMeter, TableRef};
     use std::path::Path;
-    use vm::{JitConfig, Program, SourceFlavor, Value, Vm, VmError, VmStatus};
+    use vm::{JitConfig, Program, Value, Vm, VmError, VmStatus};
 
     const ADMITTED_WEAK_VALUE_CYCLE: &str = "\
 local weak = {}
@@ -1157,7 +1158,7 @@ return 41
     fn compile_source(source: &str) -> Result<Program, String> {
         match vm::compile_source_with_flavor_and_options(
             source,
-            SourceFlavor::Lua,
+            pd_vm_compat_frontends::LUA_FLAVOR,
             pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
         ) {
             Ok(compiled) => Ok(compiled.program.with_local_count(compiled.locals)),

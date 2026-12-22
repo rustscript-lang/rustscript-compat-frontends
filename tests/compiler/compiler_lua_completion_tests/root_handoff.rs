@@ -49,9 +49,8 @@ use std::sync::{Arc, Mutex};
 use vm::compiler::HostCallResolver;
 use vm::vm::VmFrameContinuation;
 use vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendImportSyntax, FrontendIr,
-    HostFunction, ParseError, SourceError, SourceFlavor, SourcePathError, SourcePlugin, Value, Vm,
-    VmError, VmStatus, VmYieldReason,
+    CallOutcome, CallReturn, CompileSourceFileOptions, FrontendIr, HostFunction, ParseError,
+    SourceError, SourcePathError, SourcePlugin, Value, Vm, VmError, VmStatus, VmYieldReason,
 };
 
 use super::{
@@ -439,21 +438,23 @@ struct RootHandoffPlugin;
 static ROOT_HANDOFF_PLUGIN: RootHandoffPlugin = RootHandoffPlugin;
 
 impl SourcePlugin for RootHandoffPlugin {
-    fn flavor(&self) -> SourceFlavor {
-        SourceFlavor::Lua
+    fn descriptor(&self) -> vm::SourceFrontendDescriptor {
+        vm::SourceFrontendDescriptor {
+            id: pd_vm_compat_frontends::LUA_FRONTEND_ID,
+            extensions: &["lua"],
+            typing_policy: vm::FrontendTypingPolicy::Dynamic,
+            supports_ownership_checking: false,
+        }
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-
-    fn import_syntax(&self) -> FrontendImportSyntax {
-        FrontendImportSyntax::Lua
-    }
-
-    fn parse_source(&self, source: &str) -> Result<FrontendIr, ParseError> {
+    fn parse_source(
+        &self,
+        source: &str,
+        _context: &vm::SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
         let resolver = HostCallResolver::new(catalog());
-        lower::lower_source_with_roots(source, Some(&resolver))
+        let ir = lower::lower_source_with_roots(source, Some(&resolver))?;
+        crate::attach_lua_host_catalog_metadata(ir, _context)
     }
 }
 
