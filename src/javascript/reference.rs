@@ -5138,14 +5138,80 @@ fn member_named(member: &ast::MemberExpr, name: &str) -> bool {
     }
 }
 
-/// A computed member key that is not a string literal cannot be resolved
-/// statically, so it may name `split` at runtime. The split capacity-refusal
-/// path returns a bootstrap-reserved error template and must be selected
-/// whenever split can be reached; otherwise a tight heap would have to
-/// allocate the error on refusal. Treat any unresolved computed key as a
-/// possible `split` member access, conservatively. Literal numbers,
-/// booleans and null are excluded: ToString of those values can never be
-/// the name `split`, so they keep their precise (unreserved) path.
+/// One computed member key that constant-folds to a String name.
+///
+/// Only `+` concatenations whose every leaf is a string literal fold. The
+/// evaluated key runs no guest code, so the resulting name is exact at
+/// compile time. Returns `None` for a bare literal (which keeps its own
+/// literal route) and for every unresolved expression.
+fn folded_computed_key_text(expression: &ast::Expr) -> Option<String> {
+    fn text(expression: &ast::Expr) -> Option<String> {
+        match unwrap_parens(expression) {
+            ast::Expr::Lit(ast::Lit::Str(literal)) => {
+                literal.value.as_atom().map(|atom| atom.to_string())
+            }
+            ast::Expr::Bin(binary) if binary.op == ast::BinaryOp::Add => {
+                let mut left = text(&binary.left)?;
+                let right = text(&binary.right)?;
+                left.push_str(&right);
+                Some(left)
+            }
+            _ => None,
+        }
+    }
+    match unwrap_parens(expression) {
+        ast::Expr::Bin(binary) if binary.op == ast::BinaryOp::Add => text(expression),
+        _ => None,
+    }
+}
+
+/// True when a computed key is a foldable string concatenation. Structural
+/// only, so it agrees with `Lowerer::fold_string_key_units` even for a literal
+/// whose atom cannot represent a lone surrogate: such a name can never be a
+/// gated member spelling, and the admission still decodes it exactly.
+fn is_folded_string_key(expression: &ast::Expr) -> bool {
+    fn foldable(expression: &ast::Expr) -> bool {
+        match unwrap_parens(expression) {
+            ast::Expr::Lit(ast::Lit::Str(_)) => true,
+            ast::Expr::Bin(binary) if binary.op == ast::BinaryOp::Add => {
+                foldable(&binary.left) && foldable(&binary.right)
+            }
+            _ => false,
+        }
+    }
+    matches!(
+        unwrap_parens(expression),
+        ast::Expr::Bin(binary) if binary.op == ast::BinaryOp::Add
+    ) && foldable(expression)
+}
+
+/// Computed key that statically names `name`: a string literal or a
+/// constant-folded string concatenation. Identifier spellings are separate
+/// checks; this only widens the computed-key spelling, never a dynamic key.
+fn computed_member_named(member: &ast::MemberExpr, name: &str) -> bool {
+    let ast::MemberProp::Computed(computed) = &member.prop else {
+        return false;
+    };
+    if matches!(
+        unwrap_parens(&computed.expr),
+        ast::Expr::Lit(ast::Lit::Str(literal)) if literal.value == name
+    ) {
+        return true;
+    }
+    folded_computed_key_text(&computed.expr).as_deref() == Some(name)
+}
+
+/// A computed member key that is not a string literal and does not
+/// constant-fold to one cannot be resolved statically, so it may name
+/// `split` at runtime. The split capacity-refusal path returns a
+/// bootstrap-reserved error template and must be selected whenever split can
+/// be reached; otherwise a tight heap would have to allocate the error on
+/// refusal. Treat any unresolved computed key as a possible `split` member
+/// access, conservatively, even though a String receiver keeps its refusal.
+/// Literal numbers, booleans and null are excluded: ToString of those values
+/// can never be the name `split`, and a folded concatenation is resolved
+/// exactly (its own folded-name check selects the reservation when it is
+/// `split`), so all three keep their precise (unreserved) path.
 fn computed_member_key_unresolved(member: &ast::MemberExpr) -> bool {
     match &member.prop {
         ast::MemberProp::Computed(computed) => {
@@ -5157,9 +5223,38 @@ fn computed_member_key_unresolved(member: &ast::MemberExpr) -> bool {
                         | ast::Lit::Bool(_)
                         | ast::Lit::Null(_)
                 )
-            )
+            ) && !is_folded_string_key(&computed.expr)
         }
         _ => false,
+    }
+}
+
+/// Install the gated String-prototype rows a folded computed key can name.
+///
+/// A known String receiver admits a constant-folded key exactly like the
+/// literal spelling, so the row, its key String and any allocator it needs
+/// must be installed under the same gate. Identifier and literal computed
+/// spellings keep their existing checks; this covers only the folded spelling
+/// and only the rows that are demand-gated (the base seventeen rows are
+/// always bootstrapped).
+fn note_folded_string_member(lower: &Lowerer<'_>, member: &ast::MemberExpr) {
+    if computed_member_named(member, super::prelude::intrinsics::STRING_REPLACE_ALL_NAME) {
+        lower.string_replace_all_used.set(true);
+    }
+    if computed_member_named(member, super::prelude::intrinsics::STRING_SEARCH_NAME) {
+        lower.string_search_used.set(true);
+        lower.needs_ordinary_realm.set(true);
+    }
+    if computed_member_named(member, super::prelude::intrinsics::STRING_MATCH_NAME) {
+        lower.string_match_used.set(true);
+        lower.needs_ordinary_realm.set(true);
+    }
+    if computed_member_named(member, super::prelude::intrinsics::STRING_SPLIT_NAME) {
+        lower.string_split_used.set(true);
+    }
+    if computed_member_named(member, super::prelude::intrinsics::STRING_REPEAT_NAME) {
+        lower.range_error_used.set(true);
+        lower.needs_ordinary_realm.set(true);
     }
 }
 
@@ -5603,6 +5698,7 @@ fn note_expr_for_builtins(lower: &Lowerer<'_>, expression: &ast::Expr) -> Result
                 lower.range_error_used.set(true);
                 lower.needs_ordinary_realm.set(true);
             }
+            note_folded_string_member(lower, member);
             note_resolved_from_code_point(
                 lower,
                 member,
@@ -5722,7 +5818,7 @@ fn note_target_member_for_builtins(lower: &Lowerer<'_>, member: &ast::MemberExpr
             matches!(
                 unwrap_parens(&computed.expr),
                 ast::Expr::Lit(ast::Lit::Str(literal)) if literal.value == name
-            )
+            ) || folded_computed_key_text(&computed.expr).as_deref() == Some(name)
         }
         _ => false,
     };
@@ -5858,6 +5954,7 @@ fn note_function_expr(
             if computed_member_key_unresolved(member) {
                 lower.string_split_used.set(true);
             }
+            note_folded_string_member(lower, member);
             note_resolved_from_code_point(lower, member, scope);
             Ok(())
         }
@@ -7985,45 +8082,25 @@ fn validate_expr(
                     let base = validate_member_base(lower, member, facts)?;
                     note_global_property_read(lower, member);
                     receiver_shape_stale = base.kind == Kind::Array;
-                    let named = named_primitive_read(lower, member, base.kind)?;
-                    let mut primitive_admitted = false;
-                    let mut key_validated = false;
-                    // A known String receiver with an unresolved computed key
-                    // reaches the prepared Reference route, which the plain
-                    // object domain would reject before the key is judged.
-                    // Every other shape keeps the original order exactly.
-                    if !named
-                        && base.kind == Kind::String
-                        && let Some(key_expr) = Lowerer::open_computed_key(member)
-                    {
-                        let key = validate_computed_key(lower, key_expr, facts)?;
-                        primitive_admitted = lower.admit_primitive_member(
-                            member,
-                            base.kind,
-                            key.kind,
-                            super::lowerer::primitive_key::Role::Call,
-                        )?;
-                        key_validated = true;
-                    }
-                    if !named && !primitive_admitted {
+                    if !named_primitive_read(lower, member, base.kind)? {
                         admit_object_receiver(lower, member.span, base.kind)?;
                     }
-                    if !key_validated
-                        && let Some(key_expr) = Lowerer::open_computed_key(member)
-                    {
+                    if let Some(key_expr) = Lowerer::open_computed_key(member) {
                         let key = validate_computed_key(lower, key_expr, facts)?;
-                        primitive_admitted = lower.admit_primitive_member(
+                        if lower.admit_primitive_member(
                             member,
                             base.kind,
                             key.kind,
                             super::lowerer::primitive_key::Role::Call,
-                        )?;
-                    }
-                    if primitive_admitted {
-                        if nullish_kind(base.kind) {
-                            lower.set_validation_abrupt(true);
+                        )? {
+                            if nullish_kind(base.kind) {
+                                lower.set_validation_abrupt(true);
+                            }
+                            admit_callable_kind(lower, member.span, Kind::Dynamic)?;
+                        } else {
+                            let callee_kind = admit_object_member_read(lower, member, base.kind)?;
+                            admit_callable_kind(lower, member.span, callee_kind)?;
                         }
-                        admit_callable_kind(lower, member.span, Kind::Dynamic)?;
                     } else {
                         let callee_kind = admit_object_member_read(lower, member, base.kind)?;
                         admit_callable_kind(lower, member.span, callee_kind)?;
@@ -9169,27 +9246,9 @@ fn validate_source_construct(
     // private gate runs after every actual and before `Get(F, "prototype")`,
     // so `new ({}) (k=1)` still throws the pinned guest TypeError with the
     // actual already evaluated. Member reads and call results stay Dynamic
-    // and keep their compile-time refusal, except the one `constructor`
-    // member that can name the reserved private InternalError constructor.
+    // and keep their compile-time refusal.
     let proven_non_callable = fact.kind == Kind::Object;
-    // The unbound private InternalError constructor is reached through the
-    // caught error's own `constructor` row. The split reservation installs
-    // that receiver-private function with `INTERNAL_ERROR_CODE`, so a
-    // `new caughtError.constructor(...)` site over this one member name is
-    // admitted into the same runtime callee gate instead of keeping the
-    // compile-time member-callee refusal.
-    let private_constructor_member =
-        super::prelude::intrinsics::split_fallback_private_proto_live(lower)
-            && matches!(
-                unwrap_parens(&construct.callee),
-                ast::Expr::Member(member)
-                    if member_named(member, "constructor")
-            );
-    if fact.kind != Kind::Function
-        && !dynamic_formal
-        && !proven_non_callable
-        && !private_constructor_member
-    {
+    if fact.kind != Kind::Function && !dynamic_formal && !proven_non_callable {
         return Err(refused());
     }
     lower.function_prototype_used.set(true);
@@ -9658,7 +9717,7 @@ pub(super) fn admit_member_read(
         return Ok(Kind::Dynamic);
     }
     if matches!(kind, Kind::String | Kind::Dynamic)
-        && lower.member_key_units(member)? == [108, 101, 110, 103, 116, 104]
+        && lower.string_member_key_units(member, kind)? == [108, 101, 110, 103, 116, 104]
     {
         lower.record_string_length_site(member)?;
         lower.needs_ordinary_realm.set(true);
@@ -9674,13 +9733,17 @@ pub(super) fn admit_member_read(
 /// Static name on a known String, Number, or Boolean receiver.
 ///
 /// Identifier keys stay admitted. A computed key is admitted only when its
-/// expression is itself a string literal; parentheses are not peeled. Every
-/// other key returns false before decoding, so a dynamic `o[key]` or `a[key]`
-/// call keeps its prepared route. Only then does `member_key_units` decode
-/// length and escapes. A String whose decoded name is a canonical index, the
-/// `append_index_key` rule, stays on the existing frontend refusal. Number
-/// and Boolean decimal names are ordinary named reads. This is the same
-/// Reference Get, not a method whitelist or a second route.
+/// expression is itself a string literal; parentheses are not peeled. A
+/// known String receiver additionally admits a computed key that
+/// constant-folds to a string literal (`s["sp" + "lit"]` is exactly
+/// `s["split"]`), because the fold runs no guest code and yields the precise
+/// name. Every other key returns false before decoding, so a dynamic
+/// `o[key]` or `a[key]` call keeps its prepared route and a String receiver
+/// keeps its refusal. Only then does the key decode length and escapes. A
+/// String whose decoded name is a canonical index, the `append_index_key`
+/// rule, stays on the existing frontend refusal. Number and Boolean decimal
+/// names are ordinary named reads. This is the same Reference Get, not a
+/// method whitelist or a second route.
 pub(super) fn named_primitive_read(
     lower: &Lowerer<'_>,
     member: &ast::MemberExpr,
@@ -9693,13 +9756,14 @@ pub(super) fn named_primitive_read(
         ast::MemberProp::Ident(_) => true,
         ast::MemberProp::Computed(property) => {
             matches!(property.expr.as_ref(), ast::Expr::Lit(ast::Lit::Str(_)))
+                || (kind == Kind::String && is_folded_string_key(&property.expr))
         }
         _ => false,
     };
     if !static_name {
         return Ok(false);
     }
-    let units = lower.member_key_units(member)?;
+    let units = lower.string_member_key_units(member, kind)?;
     if kind == Kind::String && canonical_index_units(&units) {
         return Ok(false);
     }
@@ -9739,7 +9803,7 @@ pub(super) fn admit_object_member_read(
         return Ok(Kind::Dynamic);
     }
     admit_object_receiver(lower, member.span, kind)?;
-    let key = lower.member_key_units(member)?;
+    let key = lower.string_member_key_units(member, kind)?;
     if kind == Kind::Function && key == "length".encode_utf16().collect::<Vec<_>>() {
         return Ok(Kind::Number);
     }

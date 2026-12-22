@@ -3027,14 +3027,14 @@ splitShapeOk;
     assert!(ok, "non-bound InternalError fallback shape must match mqjs");
 }
 
-/// Computed-key `split` under the same tight-memory fixture. The key
-/// expression `"sp" + "lit"` is not a literal, so the member name is only
-/// known at runtime; the conservative reservation must still cover it. The
-/// prepared String/Reference consumer resolves the real `split` row, and the
-/// capacity-refusal branch returns the reserved managed `InternalError`
-/// instead of reaching any terminal dispatch assertion. A constant String
-/// computed key keeps the precise literal route and still returns the
-/// ordinary parts Array.
+/// Computed-key `split` under the same tight-memory fixture. The key expression
+/// `"sp" + "lit"` is a compile-time constant string concatenation, so it folds
+/// to the exact name `split` and takes the precise named String route; no
+/// runtime key discovery is admitted. The folded-name scan must still select
+/// the reserve, and the capacity-refusal branch returns the reserved managed
+/// `InternalError` instead of reaching any terminal dispatch assertion. A
+/// constant String computed key keeps the precise literal route and still
+/// returns the ordinary parts Array.
 #[test]
 fn regexp_cew38_split_computed_key_tight_memory_managed_error() {
     let pattern254 = format!("{}{}", "(".repeat(254), format!(".{}", ")".repeat(254)));
@@ -3044,6 +3044,12 @@ fn regexp_cew38_split_computed_key_tight_memory_managed_error() {
 var splitComputedLiteral = "a,b"["split"](",");
 var splitComputedLiteralOk = splitComputedLiteral.length === 2
     && splitComputedLiteral[0] === "a" && splitComputedLiteral[1] === "b";
+var splitComputedFolded = "a,b"["sp" + "lit"](",");
+var splitComputedFoldedOk = splitComputedFolded.length === 2
+    && splitComputedFolded[0] === "a" && splitComputedFolded[1] === "b";
+var splitComputedNested = "a,b"[("s" + "p") + "lit"](",");
+var splitComputedNestedOk = splitComputedNested.length === 2
+    && splitComputedNested[0] === "a" && splitComputedNested[1] === "b";
 var splitComputedKeyCaught = false;
 try {{
     var splitComputedSubject = "{subject}";
@@ -3052,7 +3058,8 @@ try {{
     splitComputedKeyCaught = splitComputedKeyError.name === "InternalError"
         && splitComputedKeyError.message === "out of memory";
 }}
-splitComputedLiteralOk && splitComputedKeyCaught;
+splitComputedLiteralOk && splitComputedFoldedOk && splitComputedNestedOk
+    && splitComputedKeyCaught;
 "#
     );
     let ok = run_split_tight_source(&script, false);
@@ -3063,17 +3070,23 @@ splitComputedLiteralOk && splitComputedKeyCaught;
 }
 
 /// The unbound private `InternalError` constructor is reachable through the
-/// caught split refusal's prototype `constructor` row. Calling it (with or
-/// without `new`) must publish a fresh Error-branded instance on that same
-/// private prototype, with the private constructor identity, inherited
-/// `name`, no own `name`/`message`, and the first actual as its message
-/// (`""` when absent or Undefined; non-Strings convert through the ordinary
-/// String-hint ToString). This is the mqjs observable shape of
-/// `new InternalError(message)`.
+/// caught split refusal's prototype `constructor` row. Calling it must publish
+/// a fresh Error-branded instance on that same private prototype, with the
+/// private constructor identity, inherited `name`, no own `name`/`message`,
+/// and the first actual as its message (`""` when absent or Undefined; non-Strings
+/// convert through the ordinary String-hint ToString). This is the mqjs
+/// observable shape of `new InternalError(message)`.
+///
+/// The `new` form is exercised through a formal parameter, the existing
+/// runtime-gated admission: `new F(argument)` accepts the reserved private
+/// constructor at run time exactly like a source function. The member callee
+/// spelling `new caughtError.constructor(...)` stays a compile-time refusal
+/// (see the refusal test below); it is not a general constructor-call widening.
 #[test]
 fn regexp_cew38_split_unbound_internal_error_constructor_dispatch() {
     let ok = run_split_tight_source(
         r#"
+function splitMakeInternalError(F, argument) { return new F(argument); }
 var splitCtorOk = false;
 try {
     "abcdefghij".split("");
@@ -3082,9 +3095,9 @@ try {
     var splitCtorProto = Object.getPrototypeOf(splitCtorError);
     var splitCtor = splitCtorError.constructor;
     var splitCalled = splitCtor("x");
-    var splitNew = new splitCtorError.constructor("y");
+    var splitNew = splitMakeInternalError(splitCtor, "y");
     var splitEmpty = splitCtor();
-    var splitNewEmpty = new splitCtorError.constructor();
+    var splitNewEmpty = splitMakeInternalError(splitCtor);
     var splitNumber = splitCtor(7);
     splitCtorOk = true;
     if (typeof splitCtor !== "function") splitCtorOk = false;
@@ -3141,6 +3154,63 @@ ctorShape;
             &[("unbound-internal-error-constructor", true)],
         );
     }
+}
+
+/// The private constructor member never widens `new` admission. A member callee
+/// stays outside the admitted source-construct slice even when the member is
+/// named `constructor` and the split reservation is live: an unrelated object's
+/// `constructor` can be an arbitrary source function, and the caught split
+/// error's own `constructor` row is only a run-time value. Both must keep the
+/// compile-time refusal; only the formal-parameter admission can hand the
+/// reserved private constructor to the construct helper at run time.
+#[test]
+fn regexp_cew38_private_constructor_member_new_is_refused() {
+    for (label, source) in [
+        (
+            "unrelated-object-constructor",
+            "var unrelatedCtor = {constructor: function () { return 1; }};\nnew unrelatedCtor.constructor();\n",
+        ),
+        (
+            "unrelated-literal-constructor",
+            "var unrelatedLiteral = {};\nnew unrelatedLiteral.constructor();\n",
+        ),
+        (
+            "caught-split-constructor",
+            "var caughtCtorOk = false;\ntry {\n    \"abcdefghij\".split(\"\");\n} catch (caughtCtorError) {\n    new caughtCtorError.constructor(\"x\");\n}\ncaughtCtorOk;\n",
+        ),
+    ] {
+        let error = match compile_javascript_es5_source(source) {
+            Ok(_) => panic!("{label}: member-callee new must stay refused"),
+            Err(error) => error,
+        };
+        let text = format!("{error:?}");
+        assert!(
+            text.contains("unsupported JavaScript ES5 P0 primitive expression"),
+            "{label}: member-callee new must keep the source-construct refusal: {text}"
+        );
+    }
+}
+
+/// An unresolved computed key never reaches the String prepared read: the key
+/// name is only known at run time, so the member-call refusal stays in place.
+/// The scan still sets the conservative `string_split_used` reservation, but
+/// no admitted code path can reach split capacity without the reserved error
+/// because this call never compiles at all.
+#[test]
+fn regexp_cew38_unresolved_computed_string_call_is_refused() {
+    let source = r#"
+var splitUnresolvedKey = "sp" + "lit";
+"abcdefghij"[splitUnresolvedKey]("");
+"#;
+    let error = match compile_javascript_es5_source(source) {
+        Ok(_) => panic!("an unresolved computed call on a String receiver must not be admitted"),
+        Err(error) => error,
+    };
+    let text = format!("{error:?}");
+    assert!(
+        text.contains("P0 plain-object member reads require an object receiver"),
+        "unresolved computed String-receiver call must keep the receiver refusal: {text}"
+    );
 }
 
 /// An unresolved computed member key selects the split reservation even when

@@ -4994,7 +4994,7 @@ impl Lowerer<'_> {
         let mut owned_roots = base.owned_roots;
         let (base_slot, base_stmt) = self.bind_temp(base.expr, member.obj.span())?;
         owned_roots.push(base_slot);
-        let key_units = self.member_key_units(member)?;
+        let key_units = self.string_member_key_units(member, base.kind)?;
         let mut stmts = base_stmt;
         let (value_slot, saved) = self.bind_temp_bare(value::undefined(), member.span)?;
         stmts.push(saved);
@@ -5453,7 +5453,7 @@ impl Lowerer<'_> {
                         let (func, saved) = self.bind_temp_bare(value::undefined(), span)?;
                         stmts.push(saved);
                         let mut access = Vec::new();
-                        let units = self.member_key_units(member)?;
+                        let units = self.string_member_key_units(member, base.kind)?;
                         let key = self.emit_utf16_node(&units, span, &mut access)?;
                         owned.push(key);
                         let reference = value::reference(
@@ -6001,6 +6001,78 @@ impl Lowerer<'_> {
                 "P0 plain-object member reads admit only identifier and string-literal keys",
             )),
         }
+    }
+
+    /// Fold one computed member key to its exact String key units.
+    ///
+    /// Only a `+` concatenation whose every leaf is a string literal (through
+    /// parentheses) folds. Evaluating such a key runs no guest code and has
+    /// no side effect, so the folded units are exactly the runtime property
+    /// name. A bare string literal keeps its existing literal route and is not
+    /// folded here; every other expression stays unresolved so the caller
+    /// keeps its refusal.
+    pub(super) fn fold_string_key_units(
+        &self,
+        expression: &ast::Expr,
+    ) -> Result<Option<Vec<u16>>, ParseError> {
+        let ast::Expr::Bin(binary) = Self::unwrap_parens(expression) else {
+            return Ok(None);
+        };
+        if binary.op != ast::BinaryOp::Add {
+            return Ok(None);
+        }
+        self.fold_string_key_leaf(expression)
+    }
+
+    fn fold_string_key_leaf(
+        &self,
+        expression: &ast::Expr,
+    ) -> Result<Option<Vec<u16>>, ParseError> {
+        match Self::unwrap_parens(expression) {
+            ast::Expr::Lit(ast::Lit::Str(literal)) => {
+                Ok(Some(self.decode_string_token(literal.span)?))
+            }
+            ast::Expr::Bin(binary) if binary.op == ast::BinaryOp::Add => {
+                let Some(mut left) = self.fold_string_key_leaf(&binary.left)? else {
+                    return Ok(None);
+                };
+                let Some(right) = self.fold_string_key_leaf(&binary.right)? else {
+                    return Ok(None);
+                };
+                left.extend(right);
+                Ok(Some(left))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `member_key_units` for a known String receiver. A computed key that
+    /// constant-folds to a literal String is that exact named member, so it
+    /// decodes like the literal spelling and reaches the precise named route.
+    /// Every other key (including an unresolved dynamic key) keeps
+    /// `member_key_units`'s admission, which refuses it for a String receiver.
+    pub(super) fn string_member_key_units(
+        &self,
+        member: &ast::MemberExpr,
+        kind: Kind,
+    ) -> Result<Vec<u16>, ParseError> {
+        if kind == Kind::String
+            && let ast::MemberProp::Computed(computed) = &member.prop
+            && !matches!(
+                Self::unwrap_parens(&computed.expr),
+                ast::Expr::Lit(ast::Lit::Str(_))
+            )
+            && let Some(units) = self.fold_string_key_units(&computed.expr)?
+        {
+            if units.len() > MAX_LITERAL_UTF16_UNITS {
+                return Err(self.error(
+                    computed.expr.span(),
+                    &super::string_literal::literal_utf16_bound_message(),
+                ));
+            }
+            return Ok(units);
+        }
+        self.member_key_units(member)
     }
 
     pub(super) fn object_literal_entries(
