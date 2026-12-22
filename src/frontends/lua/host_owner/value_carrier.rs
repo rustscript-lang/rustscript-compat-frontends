@@ -247,7 +247,7 @@ impl HostOwnedFunction for Close {
             _ => {
                 return Err(carrier_fault(
                     "lua value close argument is not a resource handle",
-                ))
+                ));
             }
         };
         take_raw(call, raw)?;
@@ -464,9 +464,12 @@ pub(crate) fn eq_payload(left: &Payload, right: &Payload) -> bool {
         (Payload::Bytes(left), Payload::Bytes(right)) => left == right,
         (Payload::Table { table: left, .. }, Payload::Table { table: right, .. }) => left == right,
         (Payload::Closure { closure: left }, Payload::Closure { closure: right }) => left == right,
-        (Payload::Userdata { userdata: left, .. }, Payload::Userdata { userdata: right, .. }) => {
-            left == right
-        }
+        (
+            Payload::Userdata { userdata: left, .. },
+            Payload::Userdata {
+                userdata: right, ..
+            },
+        ) => left == right,
         _ => false,
     }
 }
@@ -557,7 +560,10 @@ fn bytes_arg(call: &OwnedHostCall<'_>, index: usize) -> Result<Vec<u8>, String> 
     }
 }
 
-pub(crate) fn borrow_payload(call: &mut OwnedHostCall<'_>, index: usize) -> Result<Payload, String> {
+pub(crate) fn borrow_payload(
+    call: &mut OwnedHostCall<'_>,
+    index: usize,
+) -> Result<Payload, String> {
     let raw = match call.args().get(index) {
         Some(Value::Int(raw)) => *raw as u64,
         _ => return Err(format!("value carrier argument {index} is not a handle")),

@@ -6,14 +6,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::heap::{self, GuestKey, LuaTableResource, StoredField, TableRef};
 use super::call_runtime::{self, GUEST_COLLECT as COLLECT, PACK_GET, PUBLISH};
 use super::value_carrier::{self, TableIdentity};
-use super::{install, register, Collection};
+use super::{Collection, install, register};
+use crate::heap::{self, GuestKey, LuaTableResource, StoredField, TableRef};
 use vm::resource::HostResource;
 use vm::{
-    compile_source_file_with_options, HostFunctionRegistry, JitConfig, OpCode, ResourceHandle,
-    Value, Vm, VmError, VmStatus,
+    JitConfig, OpCode, ResourceHandle, Value, Vm, VmError, VmStatus,
+    compile_source_file_with_options,
 };
 
 fn exclusive_dir(label: &str) -> PathBuf {
@@ -45,7 +45,7 @@ fn production_vm(name: &str, source: &str) -> Vm {
             ..Default::default()
         },
     );
-    let mut registry = HostFunctionRegistry::empty();
+    let mut registry = super::empty_registry_for_test();
     register(&mut registry).expect("owner register");
     registry
         .bind_vm_cached(&mut vm)
@@ -135,8 +135,7 @@ fn captured_table(vm: &mut Vm, closure: heap::ClosureRef) -> Option<TableRef> {
 }
 
 fn table_alive(vm: &mut Vm, table: TableRef) -> bool {
-    heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.alive(table)))
-        .unwrap_or(false)
+    heap::with_heap(&mut vm.host_context(), |heap| Ok(heap.alive(table))).unwrap_or(false)
 }
 
 fn step_call(vm: &mut Vm) {
@@ -263,6 +262,7 @@ fn filler_open(vm: &mut Vm, raw: u64) -> bool {
 fn refuse_producer(name: &str, source: &str, host: &str) {
     let mut vm = production_vm(name, source);
     step_before(&mut vm, host);
+    heap::scheduler_collect_production(&mut vm.host_context()).expect("settle before refusal");
     let before = graph(&mut vm);
     let leases = super::table_runtime::lease_total(&mut vm);
     let fillers = fill_until_full(&mut vm);
@@ -316,9 +316,8 @@ fn anonymous_arg_survives_collect_with_only_pack_ownership() {
         .copied()
         .unwrap_or_else(|| panic!("anonymous table was not visible in the pack, saw {tables:?}"));
     let in_pack = ints_of(&vm).iter().any(|raw| {
-        call_runtime::pack_tables(&mut vm, *raw).is_some_and(|tables| {
-            tables.iter().any(|table| table.token == original.token)
-        })
+        call_runtime::pack_tables(&mut vm, *raw)
+            .is_some_and(|tables| tables.iter().any(|table| table.token == original.token))
     });
     assert!(in_pack, "the earlier arg must be owned by the pack");
     step_call(&mut vm);
@@ -371,13 +370,19 @@ fn returned_closure_keeps_captured_table_after_source_owner_is_cleared() {
     let before = collections(&mut vm);
     let generation = table.generation;
     step_call(&mut vm);
-    assert!(collections(&mut vm) > before, "collect counter did not move");
+    assert!(
+        collections(&mut vm) > before,
+        "collect counter did not move"
+    );
     assert_eq!(table.table.generation(), generation);
     assert_eq!(
         captured_table(&mut vm, closure).expect("capture lost by collect"),
         table.table
     );
-    assert_eq!(tag_of(&mut vm, table.table).expect("captured content"), 19.0);
+    assert_eq!(
+        tag_of(&mut vm, table.table).expect("captured content"),
+        19.0
+    );
     vm.set_fuel(u64::MAX);
     assert_eq!(vm.run().expect("finish"), VmStatus::Halted);
     let product = Collection::product_values(&mut vm).expect("product");
@@ -397,7 +402,10 @@ fn xpcall_table_error_keeps_identity_across_handler_collect() {
         .find(|table| tag_of(&mut vm, table.table).ok() == Some(7.0))
         .expect("handler did not receive the original table");
     step_call(&mut vm);
-    assert!(collections(&mut vm) > before, "collect counter did not move");
+    assert!(
+        collections(&mut vm) > before,
+        "collect counter did not move"
+    );
     assert_eq!(original.table.generation(), original.generation);
     assert_eq!(tag_of(&mut vm, original.table).expect("error content"), 7.0);
     assert!(token_open(&mut vm, original.token));
@@ -446,12 +454,18 @@ fn unreferenced_table_is_collected_and_live_control_is_not() {
     );
     let before = collections(&mut vm);
     step_call(&mut vm);
-    assert!(collections(&mut vm) > before, "halt alone is not a collection");
+    assert!(
+        collections(&mut vm) > before,
+        "halt alone is not a collection"
+    );
     assert!(
         !table_alive(&mut vm, doomed.table),
         "unreferenced table survived collection"
     );
-    assert!(table_alive(&mut vm, live.table), "live control was collected");
+    assert!(
+        table_alive(&mut vm, live.table),
+        "live control was collected"
+    );
     assert_eq!(tag_of(&mut vm, live.table).expect("live content"), 5.0);
     assert_eq!(live.table.generation(), live.generation);
     vm.set_fuel(u64::MAX);
@@ -469,13 +483,13 @@ fn env_publish_completion_and_copy_roll_back_failed_native_issuance() {
         "return function() return 1 end\n",
         call_runtime::ENV_NEW,
     );
-    refuse_producer(
-        "publish.lua",
-        "return function() return 1 end\n",
-        PUBLISH,
-    );
+    refuse_producer("publish.lua", "return function() return 1 end\n", PUBLISH);
     refuse_producer("ok-pack.lua", "return { tag = 1 }\n", call_runtime::OK_PACK);
-    refuse_producer("fail-one.lua", "error({ tag = 1 })\n", call_runtime::FAIL_ONE);
+    refuse_producer(
+        "fail-one.lua",
+        "error({ tag = 1 })\n",
+        call_runtime::FAIL_ONE,
+    );
     refuse_producer(
         "pack-get.lua",
         "local function f(a) return a end\nreturn f({ tag = 1 })\n",
@@ -527,7 +541,11 @@ fn guest_get_and_resolve_guest_roll_back_and_isolate_pending_issue() {
     }
     let error = refusal.expect("full native table must refuse unrelated number shell");
     assert!(error.to_string().contains("resource_limit_exceeded"));
-    assert_eq!(graph(&mut vm), before, "unrelated shell failure mutated heap graph");
+    assert_eq!(
+        graph(&mut vm),
+        before,
+        "unrelated shell failure mutated heap graph"
+    );
     assert_eq!(
         super::table_runtime::lease_total(&mut vm),
         leases,
@@ -565,11 +583,7 @@ fn repeated_caught_nested_errors_keep_vm_resources_bounded() {
     assert_eq!(product, vec![Value::Float(800.0)]);
 }
 
-fn step_to_collect_tracking(
-    vm: &mut Vm,
-    targets: &[f64],
-    found: &mut Vec<Option<TableIdentity>>,
-) {
+fn step_to_collect_tracking(vm: &mut Vm, targets: &[f64], found: &mut Vec<Option<TableIdentity>>) {
     for _ in 0..400_000 {
         for table in visible_tables(vm) {
             if let Ok(tag) = tag_of(vm, table.table) {
@@ -658,7 +672,10 @@ fn weak_later_arg_collect_preserves_pack_arg_and_clears_orphan_and_control() {
         before_stats.0.collections,
         after_stats.0.collections
     );
-    assert_eq!(orphan_leases_before, 0, "orphan still had host lease before collect");
+    assert_eq!(
+        orphan_leases_before, 0,
+        "orphan still had host lease before collect"
+    );
     assert!(
         after_stats.1.weak_mode_bytes > before_stats.1.weak_mode_bytes,
         "__mode was not parsed as weak mode: weak_mode_bytes={} weak_values_cleared={} orphan_alive={} orphan_leases={}",
@@ -671,14 +688,32 @@ fn weak_later_arg_collect_preserves_pack_arg_and_clears_orphan_and_control() {
         after_stats.1.weak_values_cleared > before_stats.1.weak_values_cleared,
         "weak value entry was not cleared"
     );
-    assert!(!table_alive(&mut vm, orphan.table), "orphan survived collect");
-    assert!(!token_open(&mut vm, orphan.token), "orphan token stayed open");
-    assert!(table_alive(&mut vm, obj.table), "pending arg obj was collected");
+    assert!(
+        !table_alive(&mut vm, orphan.table),
+        "orphan survived collect"
+    );
+    assert!(
+        !token_open(&mut vm, orphan.token),
+        "orphan token stayed open"
+    );
+    assert!(
+        table_alive(&mut vm, obj.table),
+        "pending arg obj was collected"
+    );
     assert!(token_open(&mut vm, obj.token), "pending arg token closed");
     assert_eq!(obj.table.generation(), obj.generation);
-    assert_eq!(tag_of(&mut vm, obj.table).expect("obj.tag after hold collect"), 11.0);
-    assert!(table_alive(&mut vm, child.table), "pending arg child was collected");
-    assert!(token_open(&mut vm, child.token), "pending arg child token closed");
+    assert_eq!(
+        tag_of(&mut vm, obj.table).expect("obj.tag after hold collect"),
+        11.0
+    );
+    assert!(
+        table_alive(&mut vm, child.table),
+        "pending arg child was collected"
+    );
+    assert!(
+        token_open(&mut vm, child.token),
+        "pending arg child token closed"
+    );
     assert_eq!(child.table.generation(), child.generation);
     assert_eq!(
         numeric_field_of(&mut vm, child.table, b"n").expect("child.n after hold collect"),
@@ -701,8 +736,14 @@ fn weak_later_arg_collect_preserves_pack_arg_and_clears_orphan_and_control() {
         0,
         "released arg child still had host lease before control collect"
     );
-    assert_eq!(super::table_runtime::table_lease_count(&mut vm, ctrl.table), 0);
-    assert_eq!(super::table_runtime::table_lease_count(&mut vm, ctrl_orphan.table), 0);
+    assert_eq!(
+        super::table_runtime::table_lease_count(&mut vm, ctrl.table),
+        0
+    );
+    assert_eq!(
+        super::table_runtime::table_lease_count(&mut vm, ctrl_orphan.table),
+        0
+    );
     let ctrl_before = super::snapshot(&mut vm);
     step_call(&mut vm);
     let ctrl_after = super::snapshot(&mut vm);
@@ -727,10 +768,22 @@ fn weak_later_arg_collect_preserves_pack_arg_and_clears_orphan_and_control() {
         !token_open(&mut vm, child.token),
         "released arg child token stayed open after collect"
     );
-    assert!(!table_alive(&mut vm, ctrl.table), "control obj survived collect");
-    assert!(!token_open(&mut vm, ctrl.token), "control token stayed open");
-    assert!(!table_alive(&mut vm, ctrl_orphan.table), "control orphan survived collect");
-    assert!(!token_open(&mut vm, ctrl_orphan.token), "control orphan token stayed open");
+    assert!(
+        !table_alive(&mut vm, ctrl.table),
+        "control obj survived collect"
+    );
+    assert!(
+        !token_open(&mut vm, ctrl.token),
+        "control token stayed open"
+    );
+    assert!(
+        !table_alive(&mut vm, ctrl_orphan.table),
+        "control orphan survived collect"
+    );
+    assert!(
+        !token_open(&mut vm, ctrl_orphan.token),
+        "control orphan token stayed open"
+    );
 
     vm.set_fuel(u64::MAX);
     assert_eq!(vm.run().expect("finish"), VmStatus::Halted);
@@ -806,7 +859,10 @@ fn weak_call_receiver_collect_preserves_receiver_and_clears_orphan_and_control()
         numeric_field_of(&mut vm, child.table, b"n").expect("receiver child.n before hold collect"),
         1.0
     );
-    assert_eq!(super::table_runtime::table_lease_count(&mut vm, orphan.table), 0);
+    assert_eq!(
+        super::table_runtime::table_lease_count(&mut vm, orphan.table),
+        0
+    );
     let before = super::snapshot(&mut vm);
     step_call(&mut vm);
     let after = super::snapshot(&mut vm);
@@ -818,9 +874,18 @@ fn weak_call_receiver_collect_preserves_receiver_and_clears_orphan_and_control()
     assert!(table_alive(&mut vm, recv.table));
     assert!(token_open(&mut vm, recv.token));
     assert_eq!(recv.table.generation(), recv.generation);
-    assert_eq!(tag_of(&mut vm, recv.table).expect("recv.tag after hold collect"), 7.0);
-    assert!(table_alive(&mut vm, child.table), "pending receiver child was collected");
-    assert!(token_open(&mut vm, child.token), "pending receiver child token closed");
+    assert_eq!(
+        tag_of(&mut vm, recv.table).expect("recv.tag after hold collect"),
+        7.0
+    );
+    assert!(
+        table_alive(&mut vm, child.table),
+        "pending receiver child was collected"
+    );
+    assert!(
+        token_open(&mut vm, child.token),
+        "pending receiver child token closed"
+    );
     assert_eq!(child.table.generation(), child.generation);
     assert_eq!(
         numeric_field_of(&mut vm, child.table, b"n").expect("receiver child.n after hold collect"),
@@ -842,8 +907,14 @@ fn weak_call_receiver_collect_preserves_receiver_and_clears_orphan_and_control()
         0,
         "released receiver child still had host lease before control collect"
     );
-    assert_eq!(super::table_runtime::table_lease_count(&mut vm, ctrl.table), 0);
-    assert_eq!(super::table_runtime::table_lease_count(&mut vm, ctrl_orphan.table), 0);
+    assert_eq!(
+        super::table_runtime::table_lease_count(&mut vm, ctrl.table),
+        0
+    );
+    assert_eq!(
+        super::table_runtime::table_lease_count(&mut vm, ctrl_orphan.table),
+        0
+    );
     let ctrl_before = super::snapshot(&mut vm);
     step_call(&mut vm);
     let ctrl_after = super::snapshot(&mut vm);
@@ -868,10 +939,22 @@ fn weak_call_receiver_collect_preserves_receiver_and_clears_orphan_and_control()
         !token_open(&mut vm, child.token),
         "released receiver child token stayed open after collect"
     );
-    assert!(!table_alive(&mut vm, ctrl.table), "control obj survived collect");
-    assert!(!token_open(&mut vm, ctrl.token), "control token stayed open");
-    assert!(!table_alive(&mut vm, ctrl_orphan.table), "control orphan survived collect");
-    assert!(!token_open(&mut vm, ctrl_orphan.token), "control orphan token stayed open");
+    assert!(
+        !table_alive(&mut vm, ctrl.table),
+        "control obj survived collect"
+    );
+    assert!(
+        !token_open(&mut vm, ctrl.token),
+        "control token stayed open"
+    );
+    assert!(
+        !table_alive(&mut vm, ctrl_orphan.table),
+        "control orphan survived collect"
+    );
+    assert!(
+        !token_open(&mut vm, ctrl_orphan.token),
+        "control orphan token stayed open"
+    );
 
     vm.set_fuel(u64::MAX);
     assert_eq!(vm.run().expect("finish"), VmStatus::Halted);
@@ -942,8 +1025,14 @@ fn weak_returned_closure_hold_then_release_clears_captured_table() {
     let rel_after = super::snapshot(&mut vm);
     assert!(rel_after.0.collections > rel_before.0.collections);
     assert!(rel_after.1.weak_values_cleared > rel_before.1.weak_values_cleared);
-    assert!(!table_alive(&mut vm, cap.table), "captured table survived after get = nil");
-    assert!(!token_open(&mut vm, cap.token), "captured table token stayed open");
+    assert!(
+        !table_alive(&mut vm, cap.table),
+        "captured table survived after get = nil"
+    );
+    assert!(
+        !token_open(&mut vm, cap.token),
+        "captured table token stayed open"
+    );
 
     vm.set_fuel(u64::MAX);
     assert_eq!(vm.run().expect("finish"), VmStatus::Halted);
@@ -994,17 +1083,32 @@ fn weak_protected_error_table_hold_then_release_clears_error_and_orphan() {
     let err = found[0].expect("err table visible");
     let orphan = found[1].expect("orphan table visible");
     // Hold phase: got holds err; orphan has no strong owner
-    assert_eq!(super::table_runtime::table_lease_count(&mut vm, orphan.table), 0);
+    assert_eq!(
+        super::table_runtime::table_lease_count(&mut vm, orphan.table),
+        0
+    );
     let hold_before = super::snapshot(&mut vm);
     step_call(&mut vm);
     let hold_after = super::snapshot(&mut vm);
     assert!(hold_after.0.collections > hold_before.0.collections);
     assert!(hold_after.1.weak_mode_bytes > hold_before.1.weak_mode_bytes);
     assert!(hold_after.1.weak_values_cleared > hold_before.1.weak_values_cleared);
-    assert!(!table_alive(&mut vm, orphan.table), "orphan survived hold collect");
-    assert!(!token_open(&mut vm, orphan.token), "orphan token stayed open");
-    assert!(table_alive(&mut vm, err.table), "error table lost while held by got");
-    assert!(token_open(&mut vm, err.token), "error table token closed while held");
+    assert!(
+        !table_alive(&mut vm, orphan.table),
+        "orphan survived hold collect"
+    );
+    assert!(
+        !token_open(&mut vm, orphan.token),
+        "orphan token stayed open"
+    );
+    assert!(
+        table_alive(&mut vm, err.table),
+        "error table lost while held by got"
+    );
+    assert!(
+        token_open(&mut vm, err.token),
+        "error table token closed while held"
+    );
     assert_eq!(err.table.generation(), err.generation);
 
     // Release phase: after got = nil, err and child must clear in same VM before reset
@@ -1021,8 +1125,14 @@ fn weak_protected_error_table_hold_then_release_clears_error_and_orphan() {
     let rel_after = super::snapshot(&mut vm);
     assert!(rel_after.0.collections > rel_before.0.collections);
     assert!(rel_after.1.weak_values_cleared > rel_before.1.weak_values_cleared);
-    assert!(!table_alive(&mut vm, err.table), "error table survived after got = nil");
-    assert!(!token_open(&mut vm, err.token), "error table token stayed open");
+    assert!(
+        !table_alive(&mut vm, err.table),
+        "error table survived after got = nil"
+    );
+    assert!(
+        !token_open(&mut vm, err.token),
+        "error table token stayed open"
+    );
 
     vm.set_fuel(u64::MAX);
     assert_eq!(vm.run().expect("finish"), VmStatus::Halted);
@@ -1097,16 +1207,34 @@ fn binary_mode_byte_matrix_and_mode_transitions_collect_with_real_heap_state() {
         let tv = found[0].expect("tv visible");
         let tk = found[1].expect("tk visible");
         let held = found[2].expect("held visible");
-        assert!(table_alive(&mut vm, tv.table), "{label}: tv dead before collect");
-        assert!(table_alive(&mut vm, tk.table), "{label}: tk dead before collect");
-        assert!(table_alive(&mut vm, held.table), "{label}: held dead before collect");
-        assert_eq!(super::table_runtime::table_lease_count(&mut vm, tv.table), 0);
-        assert_eq!(super::table_runtime::table_lease_count(&mut vm, tk.table), 0);
+        assert!(
+            table_alive(&mut vm, tv.table),
+            "{label}: tv dead before collect"
+        );
+        assert!(
+            table_alive(&mut vm, tk.table),
+            "{label}: tk dead before collect"
+        );
+        assert!(
+            table_alive(&mut vm, held.table),
+            "{label}: held dead before collect"
+        );
+        assert_eq!(
+            super::table_runtime::table_lease_count(&mut vm, tv.table),
+            0
+        );
+        assert_eq!(
+            super::table_runtime::table_lease_count(&mut vm, tk.table),
+            0
+        );
 
         let before = super::snapshot(&mut vm);
         step_call(&mut vm);
         let after = super::snapshot(&mut vm);
-        assert!(after.0.collections > before.0.collections, "{label}: no real collection");
+        assert!(
+            after.0.collections > before.0.collections,
+            "{label}: no real collection"
+        );
         if mode_len > 0 {
             assert!(
                 after.1.weak_mode_bytes > before.1.weak_mode_bytes,
@@ -1114,27 +1242,57 @@ fn binary_mode_byte_matrix_and_mode_transitions_collect_with_real_heap_state() {
             );
         }
         if expect_v_cleared {
-            assert!(!table_alive(&mut vm, tv.table), "{label}: tv survived weak-value collect");
-            assert!(!token_open(&mut vm, tv.token), "{label}: tv token stayed open");
+            assert!(
+                !table_alive(&mut vm, tv.table),
+                "{label}: tv survived weak-value collect"
+            );
+            assert!(
+                !token_open(&mut vm, tv.token),
+                "{label}: tv token stayed open"
+            );
             assert!(
                 after.1.weak_values_cleared > before.1.weak_values_cleared,
                 "{label}: weak_values_cleared did not advance"
             );
         } else {
-            assert!(table_alive(&mut vm, tv.table), "{label}: strong tv was cleared");
-            assert!(token_open(&mut vm, tv.token), "{label}: strong tv token closed");
+            assert!(
+                table_alive(&mut vm, tv.table),
+                "{label}: strong tv was cleared"
+            );
+            assert!(
+                token_open(&mut vm, tv.token),
+                "{label}: strong tv token closed"
+            );
             assert_eq!(tv.table.generation(), tv.generation);
         }
         if expect_k_cleared {
-            assert!(!table_alive(&mut vm, tk.table), "{label}: tk survived weak-key collect");
-            assert!(!token_open(&mut vm, tk.token), "{label}: tk token stayed open");
+            assert!(
+                !table_alive(&mut vm, tk.table),
+                "{label}: tk survived weak-key collect"
+            );
+            assert!(
+                !token_open(&mut vm, tk.token),
+                "{label}: tk token stayed open"
+            );
         } else {
-            assert!(table_alive(&mut vm, tk.table), "{label}: strong tk was cleared");
-            assert!(token_open(&mut vm, tk.token), "{label}: strong tk token closed");
+            assert!(
+                table_alive(&mut vm, tk.table),
+                "{label}: strong tk was cleared"
+            );
+            assert!(
+                token_open(&mut vm, tk.token),
+                "{label}: strong tk token closed"
+            );
             assert_eq!(tk.table.generation(), tk.generation);
         }
-        assert!(table_alive(&mut vm, held.table), "{label}: held control died");
-        assert!(token_open(&mut vm, held.token), "{label}: held control token closed");
+        assert!(
+            table_alive(&mut vm, held.table),
+            "{label}: held control died"
+        );
+        assert!(
+            token_open(&mut vm, held.token),
+            "{label}: held control token closed"
+        );
         assert_eq!(held.table.generation(), held.generation);
 
         vm.set_fuel(u64::MAX);
