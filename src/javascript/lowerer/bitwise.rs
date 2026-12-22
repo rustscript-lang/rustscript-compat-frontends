@@ -99,6 +99,33 @@ impl Lowerer<'_> {
     /// ES5 `ToInt32` followed by the timer clamp: every negative result
     /// becomes zero.
     ///
+    /// Used by `setTimeout`, where a negative delay means "past due", which is
+    /// the same thing as due now.
+    pub(in crate::javascript) fn es5_to_int32_nonnegative(
+        &mut self,
+        value: u16,
+        kind: Kind,
+        span: swc_common::Span,
+    ) -> Result<(u16, Vec<Stmt>), ParseError> {
+        self.es5_to_int32_clamped(value, kind, span, true)
+    }
+
+    /// ES5 `ToInt32` with the exact signed 32-bit result, no clamp.
+    ///
+    /// Used by `clearTimeout`: the pinned reference only cancels a handle in
+    /// `0..16`, so a negative conversion stays negative and is a silent no-op
+    /// instead of aliasing slot 0.
+    pub(in crate::javascript) fn es5_to_int32_signed(
+        &mut self,
+        value: u16,
+        kind: Kind,
+        span: swc_common::Span,
+    ) -> Result<(u16, Vec<Stmt>), ParseError> {
+        self.es5_to_int32_clamped(value, kind, span, false)
+    }
+
+    /// Shared ES5 `ToInt32` implementation.
+    ///
     /// An ordinary object argument runs the shared primitive-number
     /// conversion, so `valueOf` is observable exactly as the ES5 contract
     /// requires. Scalar arguments use the bounded ES5 `ToNumber` this frontend
@@ -108,11 +135,12 @@ impl Lowerer<'_> {
     /// `bitwise_uint32` + `signed` pair the bitwise operators use, and the
     /// result is an `Int` slot, which is what the `compat_timer` imports
     /// declare: the host never observes a Number.
-    pub(in crate::javascript) fn es5_to_int32_nonnegative(
+    fn es5_to_int32_clamped(
         &mut self,
         value: u16,
         kind: Kind,
         span: swc_common::Span,
+        clamp_to_zero: bool,
     ) -> Result<(u16, Vec<Stmt>), ParseError> {
         let line = self.line(span);
         let mut stmts = Vec::new();
@@ -161,13 +189,22 @@ impl Lowerer<'_> {
         let (signed_value, signed_init) =
             self.bind_typed(signed(var(uint32)), TypeSchema::Float, span)?;
         stmts.push(signed_init);
-        let clamped = choose(lt(var(signed_value), f(0.0)), f(0.0), var(signed_value));
-        let (clamped_value, clamped_init) = self.bind_typed(clamped, TypeSchema::Float, span)?;
-        stmts.push(clamped_init);
+        // A `setTimeout` delay that converted negative is past due, which is
+        // the same as due now, so it clamps to zero. A `clearTimeout` handle
+        // must keep its sign: the pinned reference silently ignores anything
+        // outside `0..16`, and clamping would alias it onto slot 0.
+        let projected = if clamp_to_zero {
+            choose(lt(var(signed_value), f(0.0)), f(0.0), var(signed_value))
+        } else {
+            var(signed_value)
+        };
+        let (projected_value, projected_init) =
+            self.bind_typed(projected, TypeSchema::Float, span)?;
+        stmts.push(projected_init);
         let (int, int_init) = self.bind_typed(
             Self::builtin_call(
                 BuiltinFunction::CheckedIntFromNumber.call_index(),
-                vec![var(clamped_value)],
+                vec![var(projected_value)],
             ),
             TypeSchema::Int,
             span,

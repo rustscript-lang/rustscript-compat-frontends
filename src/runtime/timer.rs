@@ -16,12 +16,13 @@
 //!
 //! Guest protocol:
 //!
-//! - `compat_timer::set_timeout(delay_ms: Int, callback: Callable{Bool->Unknown}
-//!   TakeOwned) -> Int` reserves the lowest free slot, hands the transferred
+//! - `compat_timer::set_timeout(callback: Callable{Bool->Unknown} TakeOwned,
+//!   delay_ms: Int) -> Int` reserves the lowest free slot, hands the transferred
 //!   callback to [`vm::register_owned_timer`] (which owns the isolated callback
 //!   VM and its rollback contract), and returns the slot number. On any failure
 //!   the reservation is released, so a rejected registration never consumes a
-//!   slot.
+//!   slot. The argument order is the pinned MicroQuickJS one:
+//!   `setTimeout(callback, delay)`, callback first.
 //! - `compat_timer::clear_timeout(slot: Int) -> Unit` cancels a live slot. An
 //!   unknown, already-cancelled, or out-of-range slot is a silent success, as
 //!   the pinned reference behaves.
@@ -39,6 +40,20 @@
 //! drives each callback through `OwnedTimerCallback::start(false)`, discards
 //! the result, and drops the slot. No wall-clock sleep is performed: every
 //! registered timer runs exactly once, in due order.
+//!
+//! A callback that fails is reported on stderr and also kept in a bounded
+//! diagnostic log with the slot it came from
+//! ([`Es5TimerBackend::callback_failures`]), so in-process callers can
+//! observe a failure without capturing the process-wide stderr stream.
+//!
+//! Boundary inherited from Core's owned-callback VM: this frontend's realm
+//! heap is a VM-owned host resource (the B1 owned-array carrier). A transferred
+//! ES5 callback captures that carrier, and `spawn_owned_callable_vm` creates a
+//! fresh resource table, so the callback VM rejects the handle with
+//! `resource_handle_wrong_table` before the body runs. The backend, slot table,
+//! admission, cancellation and drain are complete and correct; executing ES5
+//! callback bodies needs the realm to cross into the callback VM (a Core or
+//! frontend-representation change, not a timer-backend one).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,7 +76,11 @@ use vm::{
 pub const ES5_TIMER_SLOTS: usize = 16;
 
 /// The call argument carrying the transferred callback in both adapters.
-const TIMER_CALLBACK_ARG: usize = 1;
+/// Pinned MicroQuickJS `mqjs` (`setTimeout(callback, delay)`) puts the
+/// callback first and the delay second; `clearTimeout` takes the handle first.
+const TIMER_CALLBACK_ARG: usize = 0;
+/// The call argument carrying the millisecond delay.
+const TIMER_DELAY_ARG: usize = 1;
 
 /// Milliseconds from `CLOCK_MONOTONIC`, the registration ordering clock.
 ///
@@ -86,6 +105,20 @@ fn monotonic_millis() -> i64 {
         .saturating_mul(1_000)
         .saturating_add(spec.nsec / 1_000_000)
 }
+
+/// One callback failure recorded by the backend, in drain order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerCallbackFailure {
+    /// The slot the failing callback was drained from. `-1` marks a failure
+    /// reported outside a Compat drain round (the generic Core reporting path).
+    pub slot: i32,
+    pub message: String,
+}
+
+/// Capacity of the bounded callback-failure log. The ES5 slot ceiling; a
+/// longer log would only record failures the source can no longer correlate
+/// with a live handle.
+const FAILURE_LOG_CAPACITY: usize = ES5_TIMER_SLOTS;
 
 /// One backend-owned live slot.
 struct Slot {
@@ -114,6 +147,13 @@ struct TimerState {
 pub struct Es5TimerBackend {
     state: Mutex<TimerState>,
     running: AtomicUsize,
+    /// Bounded log of callback failures, in drain order.
+    ///
+    /// stderr stays the reporting channel (`report_callback_error` always
+    /// writes it). This bounded copy exists so diagnostics and in-process
+    /// tests can observe a callback failure — and which slot produced it —
+    /// without capturing a process-wide stderr stream.
+    callback_failures: Mutex<Vec<TimerCallbackFailure>>,
 }
 
 impl Default for Es5TimerBackend {
@@ -134,6 +174,7 @@ impl Es5TimerBackend {
         Self {
             state: Mutex::new(TimerState::default()),
             running: AtomicUsize::new(0),
+            callback_failures: Mutex::new(Vec::new()),
         }
     }
 
@@ -195,15 +236,47 @@ impl Es5TimerBackend {
         Ok(true)
     }
 
+    /// Snapshot of the bounded callback-failure log, in drain order.
+    ///
+    /// stderr reporting is unchanged; this is the diagnostic copy.
+    pub fn callback_failures(&self) -> Vec<TimerCallbackFailure> {
+        self.callback_failures
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default()
+    }
+
+    /// Drops the diagnostic copy. stderr reporting is unaffected.
+    pub fn clear_callback_failures(&self) {
+        if let Ok(mut log) = self.callback_failures.lock() {
+            log.clear();
+        }
+    }
+
+    /// Records one failure on stderr and in the bounded diagnostic log.
+    fn record_callback_failure(&self, slot: i32, message: String) {
+        if let Ok(mut log) = self.callback_failures.lock()
+            && log.len() < FAILURE_LOG_CAPACITY
+        {
+            log.push(TimerCallbackFailure {
+                slot,
+                message: message.clone(),
+            });
+        }
+        eprintln!("compat timer callback error: {message}");
+    }
+
     /// Runs every live callback once, in `(due_ms, id)` order, then drops the
-    /// slots. The callback's `premature` flag is not observable through the
-    /// ES5 adapter, so `false` is passed unconditionally.
+    /// slots.
+    ///
+    /// The callback's `premature` flag is not observable through the ES5
+    /// adapter, so `false` is passed unconditionally. Every registered timer
+    /// runs exactly once; a callback failure is recorded against its slot id
+    /// and does not stop the rest of the drain.
     pub fn drain(&self) {
         let mut slots = {
             let mut state = self.lock();
-            let mut slots = Vec::new();
-            slots.append(&mut state.live);
-            slots
+            std::mem::take(&mut state.live)
         };
         if slots.is_empty() {
             return;
@@ -217,7 +290,7 @@ impl Es5TimerBackend {
             let outcome = slot.callback.start(false);
             self.running.fetch_sub(1, Ordering::Relaxed);
             if let Err(error) = outcome {
-                self.report_callback_error(TimerCallbackError { error });
+                self.record_callback_failure(slot.id, error.to_string());
             }
             drop(slot);
         }
@@ -256,7 +329,7 @@ impl TimerBackend for Es5TimerBackend {
     }
 
     fn report_callback_error(&self, error: TimerCallbackError) {
-        eprintln!("compat timer callback error: {}", error.error);
+        self.record_callback_failure(-1, error.error.to_string());
     }
 
     fn shutdown(&self) -> VmResult<()> {
@@ -318,7 +391,6 @@ fn set_timeout_schema() -> HostFunctionSchema {
     HostFunctionSchema::with_return(
         "compat_timer::set_timeout",
         vec![
-            HostParamSchema::value("delay_ms", HostTypeSchema::Int),
             HostParamSchema::with_passing(
                 "callback",
                 HostTypeSchema::Callable {
@@ -327,6 +399,7 @@ fn set_timeout_schema() -> HostFunctionSchema {
                 },
                 HostParamPassing::TakeOwned,
             ),
+            HostParamSchema::value("delay_ms", HostTypeSchema::Int),
         ],
         HostTypeSchema::Int,
     )
@@ -348,15 +421,14 @@ struct SetTimeout {
 
 impl HostOwnedFunction for SetTimeout {
     fn call(&mut self, call: &mut OwnedHostCall<'_>) -> VmResult<CallOutcome> {
-        let delay_ms = match call.arg(0) {
+        let delay_ms = match call.arg(TIMER_DELAY_ARG) {
             Some(Value::Int(value)) => *value,
             _ => return Err(VmError::TypeMismatch("ES5 timer delay")),
         };
-        if delay_ms < 0 {
-            return Err(VmError::HostError(format!(
-                "setTimeout expects a non-negative millisecond delay, got {delay_ms}"
-            )));
-        }
+        // The guest already applies ToInt32 and clamps negative results to
+        // zero; a direct embedding call keeps the pinned reference's
+        // past-due-means-due-now behavior instead of failing.
+        let delay_ms = delay_ms.max(0);
         let backend = timer_backend(call)?;
         let slot = backend.reserve()?;
         let registration = register_owned_timer(

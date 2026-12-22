@@ -174,7 +174,7 @@ impl SourcePlugin for Fixture {
                 expr: E::Call(
                     set_timeout,
                     vec![],
-                    vec![E::Int(registration.delay_ms), E::Var(adapter)],
+                    vec![E::Var(adapter), E::Int(registration.delay_ms)],
                     None,
                     None,
                 ),
@@ -376,15 +376,15 @@ fn catalog_publishes_the_two_exact_signatures() {
         vec!["compat_timer::set_timeout", "compat_timer::clear_timeout"]
     );
     let set_timeout = &catalog.functions()[0];
-    assert_eq!(set_timeout.params[0].ty, HostTypeSchema::Int);
-    assert_eq!(set_timeout.params[1].passing, HostParamPassing::TakeOwned);
+    assert_eq!(set_timeout.params[0].passing, HostParamPassing::TakeOwned);
     assert_eq!(
-        set_timeout.params[1].ty,
+        set_timeout.params[0].ty,
         HostTypeSchema::Callable {
             params: vec![HostTypeSchema::Bool],
             result: Box::new(HostTypeSchema::Unknown),
         }
     );
+    assert_eq!(set_timeout.params[1].ty, HostTypeSchema::Int);
     assert_eq!(set_timeout.return_type, HostTypeSchema::Int);
     let clear = &catalog.functions()[1];
     assert_eq!(clear.params[0].ty, HostTypeSchema::Int);

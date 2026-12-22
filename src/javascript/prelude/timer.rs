@@ -1,11 +1,13 @@
 //! Demand-gated ES5 `setTimeout` / `clearTimeout` call lowering.
 //!
-//! Pinned MicroQuickJS exposes exactly two timer globals. Both take a Number
-//! argument that ES5 converts with `ToInt32` (observable through `valueOf` for
-//! object arguments, and clamped to zero when negative), so the coercion runs
-//! in guest IR and the host only ever sees an `Int`.
+//! Pinned MicroQuickJS exposes exactly two timer globals. Both coerce their
+//! first Number argument with `ToInt32` (observable through `valueOf` for
+//! object arguments), so the coercion runs in guest IR and the host only ever
+//! sees an `Int`. `setTimeout` clamps a negative delay to zero (past due is
+//! due now); `clearTimeout` keeps the sign, because the pinned reference
+//! silently ignores handles outside `0..16` instead of aliasing slot 0.
 //!
-//! `setTimeout(delay, callback)` also has to bridge two worlds: the guest
+//! `setTimeout(callback, delay)` also has to bridge two worlds: the guest
 //! callback is a JS function record, while the Core owned-timer descriptor
 //! transfers a core `Callable{Bool -> Unknown}`. A plain JS record cannot be
 //! handed across that boundary, so every admitted call site emits one
@@ -30,7 +32,7 @@ use vm::{BuiltinFunction as B, Expr as E, ParseError, Stmt as S, TypeSchema as T
 
 use super::super::lowerer::{Kind, Lowered, Lowerer};
 use super::super::representation as value;
-use super::object::{call as host_call, var};
+use super::object::{call as host_call, int, var};
 
 /// Reserved dispatch code for the published `setTimeout` function value.
 /// 375 is the first free private code above `performance.now` (374) and below
@@ -64,10 +66,19 @@ fn empty_args() -> E {
     )
 }
 
-/// Lower one admitted `setTimeout(delay, callback)` call.
+/// Lower one admitted `setTimeout(callback, delay, ...)` call.
 ///
-/// Emits, in guest order: the delay evaluation, its `ToInt32`-then-clamp
-/// conversion, the callback evaluation, the adapter closure, the owned import
+/// Pinned MicroQuickJS takes the callback first and the delay second
+/// (`js_setTimeout` reads `argv[0]` as the function and `argv[1]` as the
+/// delay). A missing delay is legal there (`ToInt32(undefined)` is zero), and
+/// every further actual is evaluated and ignored. This lowering keeps that
+/// shape: actuals evaluate left to right, the delay conversion is
+/// `ToInt32`-then-clamp only when a delay actual exists, extra actuals are
+/// evaluated for their side effects and discarded, and only the callback and
+/// delay are passed to the owned import.
+///
+/// Emits, in guest order: the callback evaluation, the delay evaluation and
+/// its conversion, any extra actuals, the adapter closure, the owned import
 /// call, and the `Int`-handle → guest `NUMBER` wrap.
 pub(crate) fn lower_set_timeout(
     lower: &mut Lowerer<'_>,
@@ -75,10 +86,10 @@ pub(crate) fn lower_set_timeout(
 ) -> Result<Lowered, ParseError> {
     let span = call.span;
     let line = lower.line(span);
-    if call.args.len() != 2 {
+    if call.args.is_empty() {
         return Err(lower.error(
             span,
-            "setTimeout expects exactly (delay, callback)",
+            "setTimeout expects a callback (the pinned reference raises TypeError at run time)",
         ));
     }
     let host = lower
@@ -88,24 +99,57 @@ pub(crate) fn lower_set_timeout(
     let dispatch = lower
         .helper_dispatch
         .ok_or_else(|| lower.error(span, "setTimeout requires the ordinary realm dispatch"))?;
-    // ES5 evaluates both actuals left to right; the delay conversion runs
-    // only once both are evaluated, exactly like a host call's ToNumber.
-    let delay_value = lower.expr(&call.args[0].expr)?;
-    let delay_kind = delay_value.kind;
-    let (delay_slot, mut stmts) = lower.bind_evaluation(delay_value.expr, delay_kind, span)?;
-    let mut owned = delay_value.owned_roots;
-    if lower.has_root(delay_slot) {
-        owned.push(delay_slot);
-    }
-    let callback_value = lower.expr(&call.args[1].expr)?;
-    owned.extend(callback_value.owned_roots);
-    let (callback_slot, mut callback_init) = lower.bind_temp(callback_value.expr, span)?;
-    stmts.append(&mut callback_init);
+    // ES5 evaluates every actual left to right: callback, delay, then extras.
+    let callback_value = lower.expr(&call.args[0].expr)?;
+    let mut owned = callback_value.owned_roots;
+    let (callback_slot, mut stmts) = lower.bind_temp(callback_value.expr, span)?;
     if lower.has_root(callback_slot) {
         owned.push(callback_slot);
     }
-    let (delay_int, mut convert) = lower.es5_to_int32_nonnegative(delay_slot, delay_kind, span)?;
-    stmts.append(&mut convert);
+    let delay_value = match call.args.get(1) {
+        Some(argument) => {
+            let value = lower.expr(&argument.expr)?;
+            let kind = value.kind;
+            owned.extend(value.owned_roots);
+            let (slot, mut init) = lower.bind_evaluation(value.expr, kind, span)?;
+            stmts.append(&mut init);
+            if lower.has_root(slot) {
+                owned.push(slot);
+            }
+            Some((slot, kind))
+        }
+        None => None,
+    };
+    // The pinned reference evaluates every extra actual and ignores it. Bind
+    // and clear each one immediately: the value is discarded, so no root may
+    // outlive this expression's own frame.
+    for extra in call.args.iter().skip(2) {
+        let extra_value = lower.expr(&extra.expr)?;
+        let extra_owned = extra_value.owned_roots;
+        let extra_kind = extra_value.kind;
+        let (extra_slot, mut extra_init) =
+            lower.bind_evaluation(extra_value.expr, extra_kind, span)?;
+        stmts.append(&mut extra_init);
+        super::super::reference::release_consumed_roots(
+            lower,
+            &extra_owned,
+            extra_slot,
+            span,
+            &mut stmts,
+        )?;
+    }
+    // ToInt32 runs inside the callee, after every actual has evaluated, so
+    // the conversion statements follow the extra-argument evaluation.
+    let delay_argument = match delay_value {
+        Some((slot, kind)) => {
+            let (delay_int, mut convert) = lower.es5_to_int32_nonnegative(slot, kind, span)?;
+            stmts.append(&mut convert);
+            var(delay_int)
+        }
+        // Pinned `setTimeout(callback)` reads `argv[1]` as undefined, whose
+        // ToInt32 is zero.
+        None => int(0),
+    };
     let parameter = lower.slot(span)?;
     let captured_callback = lower.slot(span)?;
     let captured_carrier = lower.slot(span)?;
@@ -141,7 +185,7 @@ pub(crate) fn lower_set_timeout(
         expr: E::Call(
             host,
             Vec::new(),
-            vec![var(delay_int), var(adapter)],
+            vec![var(adapter), delay_argument],
             None,
             None,
         ),
@@ -161,31 +205,61 @@ pub(crate) fn lower_set_timeout(
     })
 }
 
-/// Lower one admitted `clearTimeout(handle)` call.
+/// Lower one admitted `clearTimeout(handle, ...)` call.
 ///
-/// The handle coercion is the same observable `ToInt32` the registration path
-/// uses; the import returns the logical Unit, so the call produces the guest
-/// `undefined` record.
+/// Pinned MicroQuickJS coerces the first actual with `ToInt32` and returns
+/// undefined; extra actuals are evaluated and ignored. A missing handle reads
+/// as `undefined`, whose `ToInt32` is zero, so `clearTimeout()` cancels slot 0
+/// exactly as the pinned reference does. The handle coercion here is the same
+/// observable `ToInt32` the registration path uses — but kept signed, because
+/// the pinned reference ignores handles outside `0..16` instead of aliasing
+/// them onto slot 0. The import returns the logical Unit and the call
+/// produces the guest `undefined` record.
 pub(crate) fn lower_clear_timeout(
     lower: &mut Lowerer<'_>,
     call: &ast::CallExpr,
 ) -> Result<Lowered, ParseError> {
     let span = call.span;
     let line = lower.line(span);
-    if call.args.len() != 1 {
-        return Err(lower.error(span, "clearTimeout expects exactly (handle)"));
-    }
     let host = lower
         .clear_timeout_host
         .ok_or_else(|| lower.error(span, "clearTimeout requires the approved catalog"))?;
-    let argument = lower.expr(&call.args[0].expr)?;
-    let owned = argument.owned_roots;
-    let kind = argument.kind;
-    let (slot, mut stmts) = lower.bind_evaluation(argument.expr, kind, span)?;
-    let (handle_int, mut convert) = lower.es5_to_int32_nonnegative(slot, kind, span)?;
-    stmts.append(&mut convert);
+    let mut owned = Vec::new();
+    let mut stmts = Vec::new();
+    let handle_argument = match call.args.first() {
+        Some(argument) => {
+            let argument = lower.expr(&argument.expr)?;
+            owned = argument.owned_roots;
+            let kind = argument.kind;
+            let (slot, mut init) = lower.bind_evaluation(argument.expr, kind, span)?;
+            stmts.append(&mut init);
+            // Pinned `js_clearTimeout` coerces the first actual with `ToInt32`
+            // after every actual has evaluated, and ignores the rest.
+            for extra in call.args.iter().skip(1) {
+                let extra_value = lower.expr(&extra.expr)?;
+                let extra_owned = extra_value.owned_roots;
+                let extra_kind = extra_value.kind;
+                let (extra_slot, mut extra_init) =
+                    lower.bind_evaluation(extra_value.expr, extra_kind, span)?;
+                stmts.append(&mut extra_init);
+                super::super::reference::release_consumed_roots(
+                    lower,
+                    &extra_owned,
+                    extra_slot,
+                    span,
+                    &mut stmts,
+                )?;
+            }
+            let (handle_int, mut convert) = lower.es5_to_int32_signed(slot, kind, span)?;
+            stmts.append(&mut convert);
+            var(handle_int)
+        }
+        // Pinned `clearTimeout()` reads `argv[0]` as undefined; `ToInt32`
+        // of undefined is zero, so the call cancels slot 0.
+        None => int(0),
+    };
     stmts.push(S::Expr {
-        expr: host_call(host, vec![var(handle_int)]),
+        expr: host_call(host, vec![handle_argument]),
         line,
     });
     Ok(Lowered {
@@ -233,7 +307,7 @@ mod tests {
 
     #[test]
     fn set_timeout_call_lowers_to_the_owned_import() {
-        let program = compile("var t = setTimeout(10, function () { return 1; });");
+        let program = compile("var t = setTimeout(function () { return 1; }, 10);");
         assert!(has_timer_import(&program, "compat_timer::set_timeout"));
         assert!(!has_timer_import(&program, "compat_timer::clear_timeout"));
     }
@@ -264,12 +338,42 @@ mod tests {
         // Both the negative clamp and the object coercion are guest work: the
         // host import only ever receives an Int.
         let program = compile(
-            "var d = { valueOf: function () { return -3.7; } };
-             setTimeout(d, function () { return 1; });
-             clearTimeout(-1);",
+            "var d = { valueOf: function () { return -3.7; } }; setTimeout(function () { return 1; }, d); clearTimeout(-1);",
+        );
+        assert!(has_timer_import(&program, "compat_timer::set_timeout"));
+        assert!(has_timer_import(&program, "compat_timer::clear_timeout"));
+    }
+
+    #[test]
+    fn pinned_timer_arity_is_tolerated() {
+        // Pinned `js_setTimeout` reads argv[0]/argv[1] and ignores the rest;
+        // a missing delay reads as undefined (ToInt32 = 0). Pinned
+        // `js_clearTimeout` reads argv[0], so a missing handle is undefined
+        // and its ToInt32 (zero) cancels slot 0.
+        let program = compile(
+            "setTimeout(function () { return 1; }); setTimeout(function () { return 1; }, 0, 'ignored', 1); clearTimeout(0, 'ignored'); clearTimeout();",
+        );
+        assert!(has_timer_import(&program, "compat_timer::set_timeout"));
+        assert!(has_timer_import(&program, "compat_timer::clear_timeout"));
+    }
+
+    #[test]
+    fn clear_timeout_keeps_the_handle_sign() {
+        // A negative handle must stay negative: the pinned reference ignores
+        // anything outside `0..16` and never aliases it onto slot 0.
+        let program = compile("clearTimeout(-1); clearTimeout(4294967295);");
+        assert!(has_timer_import(&program, "compat_timer::clear_timeout"));
+    }
+
+    #[test]
+    fn timer_calls_inside_function_bodies_install_the_import() {
+        // The owned import is installed once, before any function body lowers,
+        // so a timer call admitted only inside a function body must be noticed
+        // by the body walk as well as the script walk.
+        let program = compile(
+            "function arm(h) { clearTimeout(h); } var again = function () { setTimeout(again, 0); }; arm(1); again();",
         );
         assert!(has_timer_import(&program, "compat_timer::set_timeout"));
         assert!(has_timer_import(&program, "compat_timer::clear_timeout"));
     }
 }
-

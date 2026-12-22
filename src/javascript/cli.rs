@@ -5,7 +5,7 @@
 //! JavaScript-focused embedding and corpus callers and install the same exact
 //! catalog and per-VM runtime services. They do not select a second product
 //! mode.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use vm::{HostFunctionRegistry, cli::CliHostServices};
 
@@ -233,4 +233,109 @@ fn assemble(machine: &mut vm::Vm) -> vm::VmResult<()> {
     let catalog = crate::runtime::cli::reference_array_cli_effective_catalog();
     registry(&catalog)?.bind_vm_cached(machine)?;
     initialize(machine)
+}
+
+// ---- ES5 timers -----------------------------------------------------------
+//
+// The timer imports are a different catalog fingerprint, so they are not part
+// of [`default_source_catalog`]. The helpers below are the in-process mirror
+// of the file route: they compile against the clock catalog plus
+// `compat_timer`, bind the matching registry, install the state-only Core
+// timer runtime and the Compat backend handle, run to Halt, and drain the
+// same backend. The CLI binary cannot use a `CliHostServices` hook for the
+// drain (`with_vm_init` runs before guest code and the VM is dropped inside
+// `run_with_args`), so it drains the `Arc` it built after the run returns.
+
+/// Fuel for one in-process timer run, matching the print gate's budget.
+pub const TIMER_RUN_FUEL: u64 = 100_000_000;
+
+fn timer_source_catalog() -> Arc<vm::HostApiCatalog> {
+    crate::runtime::timer::extend_catalog(&default_source_catalog())
+}
+
+fn timer_source_registry(catalog: &vm::HostApiCatalog) -> vm::VmResult<HostFunctionRegistry> {
+    let mut registry = default_source_registry(catalog)?;
+    crate::runtime::timer::timer_host_module().install_from_catalog(&mut registry, catalog)?;
+    Ok(registry)
+}
+
+/// Compile an in-memory Script against the ES5 timer catalog and install the
+/// per-VM timer runtime for `backend`.
+///
+/// The caller owns the returned VM and must run it to [`vm::VmStatus::Halted`]
+/// before calling [`crate::runtime::timer::Es5TimerBackend::drain`]; the
+/// convenience [`run_javascript_es5_with_timers`] does both.
+pub fn compile_javascript_es5_timer_source(
+    source: &str,
+    backend: &Arc<crate::runtime::timer::Es5TimerBackend>,
+) -> Result<vm::Vm, Box<dyn std::error::Error>> {
+    let catalog = timer_source_catalog();
+    let options =
+        super::javascript_es5_compile_options().with_host_api_catalog(Arc::clone(&catalog));
+    let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
+        source,
+        super::javascript_es5_flavor(),
+        options,
+    )?;
+    let mut machine = issued.into_vm()?;
+    timer_source_registry(&catalog)?.bind_vm_cached(&mut machine)?;
+    initialize(&mut machine)?;
+    crate::runtime::timer::install_es5_timer_runtime(&mut machine, Arc::clone(backend));
+    Ok(machine)
+}
+
+/// One in-process timer run: the halted VM, the backend that drained, and
+/// every line the script and its callbacks printed.
+pub struct TimerRun {
+    machine: vm::Vm,
+    backend: Arc<crate::runtime::timer::Es5TimerBackend>,
+    output: String,
+}
+
+impl TimerRun {
+    /// The halted source VM. `machine().stack()` retains the script result;
+    /// callbacks run in isolated callback VMs and never touch this stack.
+    pub fn machine(&self) -> &vm::Vm {
+        &self.machine
+    }
+
+    pub fn backend(&self) -> &Arc<crate::runtime::timer::Es5TimerBackend> {
+        &self.backend
+    }
+
+    /// Captured `print` / `console.log` output of the script and of every
+    /// callback the drain ran, in emission order.
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+}
+
+/// Compile, run to Halt, and drain one ES5 timer Script in-process.
+///
+/// This is the in-process end-to-end mirror of the CLI file route: the same
+/// catalog, registry, per-VM runtime installation, and the same post-Halt
+/// [`crate::runtime::timer::Es5TimerBackend::drain`]. Callback output is
+/// captured through the VM print sink rather than written to stdout.
+pub fn run_javascript_es5_with_timers(
+    source: &str,
+) -> Result<TimerRun, Box<dyn std::error::Error>> {
+    let backend = Arc::new(crate::runtime::timer::Es5TimerBackend::new());
+    let mut machine = compile_javascript_es5_timer_source(source, &backend)?;
+    let captured = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&captured);
+    machine.set_runtime_print_sink(move |rendered| {
+        sink.lock().expect("timer print sink").push_str(&rendered);
+    });
+    machine.set_fuel(TIMER_RUN_FUEL);
+    let status = machine.run()?;
+    if status != vm::VmStatus::Halted {
+        return Err(format!("timer script did not halt: {status:?}").into());
+    }
+    backend.drain();
+    let output = captured.lock().expect("timer print sink").clone();
+    Ok(TimerRun {
+        machine,
+        backend,
+        output,
+    })
 }

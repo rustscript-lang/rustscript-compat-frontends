@@ -8751,20 +8751,20 @@ helper_construct: None,
         if !matches!(
             candidates.as_slice(),
             [c] if c.params.len() == 2
-                && c.params[0].ty == vm::HostTypeSchema::Int
-                && c.params[0].passing == vm::HostParamPassing::Value
-                && c.params[1].passing == vm::HostParamPassing::TakeOwned
+                && c.params[0].passing == vm::HostParamPassing::TakeOwned
                 && matches!(
-                    &c.params[1].ty,
+                    &c.params[0].ty,
                     vm::HostTypeSchema::Callable { params, result }
                         if params.as_slice() == [vm::HostTypeSchema::Bool]
                             && **result == vm::HostTypeSchema::Unknown
                 )
+                && c.params[1].ty == vm::HostTypeSchema::Int
+                && c.params[1].passing == vm::HostParamPassing::Value
                 && c.return_type == vm::HostTypeSchema::Int
         ) {
             return Err(lower.error(
                 probe_span,
-                "setTimeout requires exact compat_timer::set_timeout(Int, Callable{Bool->Unknown} TakeOwned) -> Int",
+                "setTimeout requires exact compat_timer::set_timeout(Callable{Bool->Unknown} TakeOwned, Int) -> Int",
             ));
         }
         lower.set_timeout_host = Some(context.install_host_function(

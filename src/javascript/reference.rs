@@ -6014,6 +6014,20 @@ fn note_function_expr(
             if direct_range_error_one(lower, call, Some(scope)) {
                 note_range_error_one(lower);
             }
+            // The owned timer import is installed once, before any function
+            // body is lowered, so a call admitted only inside a function must
+            // be noted here too. The script-level walk cannot see it: it skips
+            // bodies. Resolution uses the body's own scope, so a shadowing
+            // local never selects the import.
+            if let ast::Callee::Expr(callee) = &call.callee
+                && let ast::Expr::Ident(ident) = unwrap_parens(callee)
+            {
+                match resolve_from(lower, ident.sym.as_str(), scope) {
+                    NameHit::BuiltinSetTimeout => lower.set_timeout_called.set(true),
+                    NameHit::BuiltinClearTimeout => lower.clear_timeout_called.set(true),
+                    _ => {}
+                }
+            }
             if let ast::Callee::Expr(callee) = &call.callee
                 && !is_bare_date_ident(callee)
             {

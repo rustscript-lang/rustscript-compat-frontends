@@ -75,7 +75,7 @@ impl SourcePlugin for Spike {
             expr: E::Call(
                 set_timeout,
                 vec![],
-                vec![E::Int(0), E::Var(1)],
+                vec![E::Var(1), E::Int(0)],
                 None,
                 None,
             ),
