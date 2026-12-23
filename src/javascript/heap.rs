@@ -184,13 +184,27 @@ pub(super) const ROOT_OBJECT: i64 = 5;
 pub(super) const ROOT_INTERNAL: i64 = 6;
 
 /// Persistent root entries reserved in the permanent intrinsic frame for
-/// live ES5 timer callbacks. One entry per live timer slot: a transferred
-/// callback is a realm reference (`ref_slot` + `generation`), and the timer
-/// host keeps it in a Core value the realm collector cannot see, so the
-/// registration pins it here until the slot is cancelled or the realm is
-/// torn down. Exactly `ES5_TIMER_SLOTS`; `prelude/timer.rs` asserts the two
-/// values agree.
-pub(super) const TIMER_PIN_ENTRIES: i64 = 16;
+/// live ES5 timer callbacks, plus one entry for the callback the drain is
+/// executing.
+///
+/// One entry per live timer slot: a transferred callback is a realm reference
+/// (`ref_slot` + `generation`), and the timer host keeps it in a Core value the
+/// realm collector cannot see, so the registration pins it here until the
+/// slot is cancelled or the realm is torn down. The remaining entry
+/// ([`TIMER_RUNNING_PIN`]) holds the callback whose adapter body is running.
+/// Exactly `ES5_TIMER_SLOTS` slot entries plus the running pin;
+/// `prelude/timer.rs` asserts the three values agree.
+pub(super) const TIMER_PIN_ENTRIES: i64 = 17;
+
+/// Offset of the running-callback entry inside the timer pin reserve, past
+/// the `ES5_TIMER_SLOTS` slot entries.
+///
+/// The drain releases a slot id before it starts that callback, so a nested
+/// registration from inside the body legitimately reuses the id and rewrites
+/// the slot entry that held the running record. The running record needs an
+/// entry of its own, outside the `0..ES5_TIMER_SLOTS` handle domain, so no
+/// registration and no `clearTimeout` can reach it.
+pub(super) const TIMER_RUNNING_PIN: i64 = 16;
 
 /// Committed allocations between automatic collections.
 pub(super) const GC_INTERVAL_ALLOCATIONS: i64 = 32;

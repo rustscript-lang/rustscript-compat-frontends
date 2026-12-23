@@ -37,9 +37,19 @@
 //! frame is never popped before owner teardown, so the slot/generation stays
 //! current through collections and through the post-Halt drain, including
 //! callbacks registered by a callback whose activation frame has already
-//! left. `clearTimeout` for a slot inside `0..16` drops the pin; out-of-range
-//! handles clear nothing (the pinned silent no-op). A forced `gc()` between
-//! registration and drain therefore cannot invalidate a pending callback.
+//! left. `clearTimeout` drops a pin only when the host reports that it really
+//! released that live slot; an ignored handle (already cancelled, out of
+//! range, or the running callback's own slot) leaves the pin in place.
+//!
+//! The drain releases a slot id before it starts that callback, so a
+//! `setTimeout` from inside the body takes the id over and rewrites that slot
+//! pin. The running callback therefore also pins *itself* at a separate entry
+//! past the slot range (`prelude::timer::running_pin`,
+//! `timer_pin_base + TIMER_RUNNING_PIN`) for the whole of its body, which no
+//! registration and no `clearTimeout` can address. A forced `gc()` between
+//! registration and drain therefore cannot invalidate a pending callback, and
+//! a forced `gc()` inside a draining callback cannot invalidate the running
+//! callback's own record.
 //!
 //! Remaining pinned-behavior boundaries:
 //! - `setTimeout()` with no callback is a runtime `TypeError` in the pinned
@@ -622,4 +632,69 @@ fn nested_registration_survives_collection_after_the_registering_frame() {
         run.output
     );
     assert!(run.failures.is_empty(), "{:?}", run.failures);
+}
+
+/// The **running** callback's own record must stay generation-valid for the
+/// whole body, not just until the drain hands the slot to it.
+///
+/// A callback that registers a foreign nested callback hands its just-released
+/// slot id back to the nested registration, so that registration's pin lands
+/// on the entry the *running* record was pinned at. A forced collection
+/// immediately afterwards must not invalidate the running callback's captured
+/// environment, and the nested callback must still run generation-valid from
+/// its own pin.
+#[test]
+fn running_callback_survives_gc_after_a_nested_foreign_registration() {
+    let run = run(
+        "\
+         function make(n) {\
+           var box = { v: n };\
+           function label() { return 'v=' + box.v; }\
+           return function () {\
+             setTimeout(function () { print('nested'); }, 0);\
+             gc();\
+             print(label());\
+           };\
+         }\
+         setTimeout(make(7), 0);\
+         print('s');\
+         'ok';"
+            .to_string(),
+    );
+    assert_eq!(run.output, "s\nv=7\nnested\n", "{:?}", run.output);
+    assert!(run.failures.is_empty(), "{:?}", run.failures);
+    assert_eq!(run.pending_after_drain, 0);
+}
+
+/// The running callback must survive both clear shapes that reach its own
+/// entry: clearing its own (already-released) handle, whose host cancel is a
+/// silent no-op, and clearing a nested slot that reused the running id, whose
+/// host cancel really does release a live slot.
+///
+/// Neither clear may drop the running record: the no-op cannot clear a pin the
+/// host did not release, and the real release must not clear anything the
+/// running callback still needs. A forced collection then runs, and the
+/// callback still reads its captured environment.
+#[test]
+fn running_callback_survives_gc_after_clearing_its_own_handle() {
+    let run = run(
+        "\
+         function make(n) {\
+           var box = { v: n };\
+           return function () {\
+             clearTimeout(h);\
+             var inner = setTimeout(function () { print('inner'); }, 0);\
+             clearTimeout(inner);\
+             gc();\
+             print('own=' + box.v);\
+           };\
+         }\
+         var h = setTimeout(make(5), 0);\
+         print('s');\
+         'ok';"
+            .to_string(),
+    );
+    assert_eq!(run.output, "s\nown=5\n", "{:?}", run.output);
+    assert!(run.failures.is_empty(), "{:?}", run.failures);
+    assert_eq!(run.pending_after_drain, 0);
 }

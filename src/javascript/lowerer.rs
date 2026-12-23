@@ -8791,11 +8791,11 @@ helper_construct: None,
             [c] if c.params.len() == 1
                 && c.params[0].ty == vm::HostTypeSchema::Int
                 && c.params[0].passing == vm::HostParamPassing::Value
-                && c.return_type == vm::HostTypeSchema::Unit
+                && c.return_type == vm::HostTypeSchema::Bool
         ) {
             return Err(lower.error(
                 probe_span,
-                "clearTimeout requires exact compat_timer::clear_timeout(Int) -> Unit",
+                "clearTimeout requires exact compat_timer::clear_timeout(Int) -> Bool",
             ));
         }
         lower.clear_timeout_host = Some(context.install_host_function(

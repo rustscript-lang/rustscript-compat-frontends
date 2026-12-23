@@ -1499,8 +1499,9 @@ fn public_root_capacity(lower: &Lowerer<'_>) -> i64 {
 
 /// Whether the permanent frame reserves the ES5 timer pin entries. Either
 /// timer name being admitted as a call selects the reserve: `setTimeout`
-/// pins a callback per live slot, and `clearTimeout` must be able to clear a
-/// pin (an unpin of an empty entry is the pinned silent-cancel behavior).
+/// pins a callback per live slot plus the callback whose body is running,
+/// and `clearTimeout` must be able to clear a slot pin (an unpin of an
+/// empty entry is the pinned silent-cancel behavior).
 pub(crate) fn timer_pin_reserve(lower: &Lowerer<'_>) -> i64 {
     if lower.set_timeout_called.get() || lower.clear_timeout_called.get() {
         layout::TIMER_PIN_ENTRIES
@@ -1512,9 +1513,10 @@ pub(crate) fn timer_pin_reserve(lower: &Lowerer<'_>) -> i64 {
 /// First permanent-frame entry owned by the ES5 timer pin table.
 ///
 /// One pin entry per timer slot starts here, so slot `n` is pinned at
-/// `timer_pin_base + n`. The value is captured after the intrinsic
-/// bootstrap so every later lowering site reads the same base the frame was
-/// created with.
+/// `timer_pin_base + n`; the running-callback entry follows the last slot at
+/// `timer_pin_base + TIMER_RUNNING_PIN`. The value is captured after the
+/// intrinsic bootstrap so every later lowering site reads the same base the
+/// frame was created with.
 pub(crate) fn timer_pin_base(lower: &Lowerer<'_>) -> i64 {
     public_root_capacity(lower)
 }

@@ -23,9 +23,12 @@
 //!   rejected registration never consumes a slot. The argument order is the
 //!   pinned MicroQuickJS one: `setTimeout(callback, delay)`, callback first,
 //!   which is also the order the guest lowerer emits.
-//! - `compat_timer::clear_timeout(slot: Int) -> Unit` cancels a live slot. An
-//!   unknown, already-cancelled, or out-of-range slot is a silent success, as
-//!   the pinned reference behaves.
+//! - `compat_timer::clear_timeout(slot: Int) -> Bool` cancels a live slot and
+//!   reports whether it really released one. An unknown, already-cancelled, or
+//!   out-of-range slot is a silent success (`false`), as the pinned reference
+//!   behaves; the guest uses that answer only to decide whether a permanent
+//!   pin may be dropped, and the guest-visible `clearTimeout` result stays
+//!   `undefined`.
 //!
 //! [`Es5TimerBackend`] owns every accepted registration **as the transferred
 //! callable value itself**, not as an isolated callback VM. This frontend's
@@ -69,8 +72,18 @@
 //! only by owner teardown, so the references stay generation-valid across
 //! collections and across the post-Halt drain, including records registered
 //! by a callback whose own activation frame has already left. `clearTimeout`
-//! drops the pin for a released slot. Nothing in this backend depends on the
-//! realm's allocator state.
+//! drops the pin for a slot only when this backend reports that it really
+//! released one (`Ok(true)`).
+//!
+//! The drain hands a slot id back to the lowest-free producer *before* it
+//! starts that callback, exactly as the pinned reference's queue does, so a
+//! `setTimeout` inside the body legitimately reuses the running id and rewrites
+//! that slot's pin. The running callback therefore cannot rely on the slot pin
+//! for the duration of its body: the emitted adapter pins *itself* at a
+//! separate running entry (`prelude::timer::running_pin`,
+//! `timer_pin_base + TIMER_RUNNING_PIN`), which lies outside the `0..16` handle
+//! domain, so no registration can overwrite it and no `clearTimeout` can clear
+//! it. Nothing in this backend depends on the realm's allocator state.
 //! A callback's *own* `throw` is reported correctly whenever its body does
 //! run: the emitted adapter raises the realm's fatal
 //! `uncaught JavaScript throw` host error, and the drain records it against
@@ -260,8 +273,11 @@ impl Es5TimerBackend {
         Ok(())
     }
 
-    /// Cancels one slot. Unknown, out-of-range, and already-cancelled handles
-    /// are silent successes (`Ok(false)`).
+    /// Cancels one slot and reports whether it really released a live one.
+    /// Unknown, out-of-range, and already-cancelled handles are silent
+    /// successes (`Ok(false)`), and so is the slot of the callback whose body
+    /// is currently running: the drain already took that slot out of the table,
+    /// so a callback clearing itself released nothing.
     ///
     /// A slot that a running callback cancels is removed here, and the drain
     /// re-selects from the remaining live slots, so the cancelled callback
@@ -441,9 +457,11 @@ fn clear_timeout_schema() -> HostFunctionSchema {
     HostFunctionSchema::with_return(
         "compat_timer::clear_timeout",
         vec![HostParamSchema::value("slot", HostTypeSchema::Int)],
-        HostTypeSchema::Unit,
+        HostTypeSchema::Bool,
     )
-    .with_description("Cancels one ES5 timer slot; unknown handles are silent")
+    .with_description(
+        "Cancels one ES5 timer slot; unknown handles are silent, reports whether one was released",
+    )
 }
 
 struct SetTimeout;
@@ -499,10 +517,14 @@ impl HostOwnedFunction for ClearTimeout {
             _ => -1,
         };
         let backend = timer_backend(call)?;
-        backend.cancel(slot)?;
-        // Unit is the logical "nothing to return"; the frontend maps it to the
-        // guest `undefined` record exactly as the `print` slice does.
-        Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
+        let released = backend.cancel(slot)?;
+        // The Bool is the host's release report: the guest keeps the callback's
+        // permanent pin unless this says the slot really left the table. The
+        // guest-visible `clearTimeout` result stays `undefined`; the frontend
+        // maps it in its own IR.
+        Ok(CallOutcome::Return(CallReturn::one(Value::Bool(
+            released,
+        ))))
     }
 }
 

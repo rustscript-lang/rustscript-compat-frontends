@@ -397,8 +397,8 @@ fn cancelled_slot_does_not_fire_and_unknown_handles_are_silent() {
         nested: None,
     };
     // After registration 0 (slot 0), cancel the live slot and two handles
-    // that do not exist. Every `clearTimeout` returns Unit and none of them
-    // raises.
+    // that do not exist. Every `clearTimeout` reports its release on the
+    // import result and none of them raises.
     fixture.cancels = vec![E::Var(0), E::Int(99), E::Int(-1)];
     let (backend, notes, status) = run_fixture(fixture);
     assert_eq!(status.expect("fixture halts"), VmStatus::Halted);
@@ -572,5 +572,5 @@ fn catalog_publishes_the_two_exact_signatures() {
     assert_eq!(set_timeout.return_type, HostTypeSchema::Int);
     let clear = &catalog.functions()[1];
     assert_eq!(clear.params[0].ty, HostTypeSchema::Int);
-    assert_eq!(clear.return_type, HostTypeSchema::Unit);
+    assert_eq!(clear.return_type, HostTypeSchema::Bool);
 }
