@@ -1035,6 +1035,23 @@ impl<'source> Checker<'source> {
                 self.admit_expr(&branch.alt)
             }
             ast::Expr::Call(call) => {
+                // Pinned Micro refuses direct eval at parse time: a bare
+                // `eval(...)`, possibly parenthesized, is not the indirect
+                // `(1,eval)(...)` form. Keep the reference message verbatim.
+                if let ast::Callee::Expr(callee) = &call.callee {
+                    let mut target = callee.as_ref();
+                    while let ast::Expr::Paren(parenthesized) = target {
+                        target = parenthesized.expr.as_ref();
+                    }
+                    if let ast::Expr::Ident(ident) = target
+                        && ident.sym.as_str() == "eval"
+                    {
+                        return Err(self.syntax(
+                            ident.span,
+                            "direct eval is not supported. Use (1,eval) instead for indirect",
+                        ));
+                    }
+                }
                 match &call.callee {
                     ast::Callee::Super(_) => {
                         return Err(self.unsupported(call.span, "'super' calls are post-ES5"));

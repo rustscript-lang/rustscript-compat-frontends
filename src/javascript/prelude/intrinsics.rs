@@ -131,6 +131,25 @@ pub(crate) const REGEXP_EXEC_CODE: i64 = REGEXP_LASTINDEX_SET_CODE + 1;
 /// reservations and remains in the private 256..511 call range.
 pub(crate) const GC_CODE: i64 = 368;
 pub(crate) const GC_NAME: &str = "gc";
+/// Demand-gated global `Function`. Code 378 is the first free private code
+/// above `Function.prototype.length` (377). Only the function value's own
+/// metadata is published here; constructor compilation stays a Core seam.
+pub(crate) const FUNCTION_GLOBAL_CODE: i64 = 378;
+pub(crate) const FUNCTION_GLOBAL_NAME: &str = "Function";
+/// Demand-gated global `eval`. Code 379 follows `Function` and stays below
+/// the 512 private ceiling. String evaluation stays a Core seam; the node's
+/// pinned metadata and non-String passthrough are Compat-only.
+pub(crate) const EVAL_CODE: i64 = 379;
+pub(crate) const EVAL_NAME: &str = "eval";
+/// Demand-gated global `load`. Code 380 follows `eval`; file reading and
+/// execution stay Core seams.
+pub(crate) const LOAD_CODE: i64 = 380;
+pub(crate) const LOAD_NAME: &str = "load";
+const _: () = assert!(FUNCTION_GLOBAL_CODE == 378);
+const _: () = assert!(EVAL_CODE == 379);
+const _: () = assert!(LOAD_CODE == 380);
+const _: () = assert!(LOAD_CODE < 512);
+const _: () = assert!(FUNCTION_GLOBAL_CODE > FUNCTION_LENGTH_GET_CODE);
 /// `Error.prototype.stack` getter. Code 370 is the free private code above
 /// the 366/367/368 reservations (toExponential, toPrecision, gc) and above
 /// 369, which the print slice owns. It stays below the 512 ceiling and is
@@ -763,6 +782,11 @@ pub(crate) struct Intrinsics {
     /// `console.log` (code 372). Absent unless the source reads `print` or
     /// `console`.
     pub print_api: Option<u16>,
+    /// Private pinned-metadata `eval` adapter behind code 379. Returns the
+    /// first actual unchanged when it is not a String, and `undefined` with no
+    /// actuals. A String first actual is refused: runtime compilation is the
+    /// Core seam, so this slice never fake-evaluates source text.
+    pub eval_api: Option<u16>,
     /// Private `Function.prototype.length` getter behind code 377, installed
     /// only when `Date` is demanded.
     pub function_length_get: Option<u16>,
@@ -985,8 +1009,26 @@ pub(crate) fn trusted_data(
     attributes: (bool, bool, bool),
     body: &mut Vec<S>,
 ) -> Result<(), ParseError> {
+    trusted_data_impl(e, object, position, key, payload, attributes, body)
+}
+
+fn next_count_after(_e: &Emit<'_, '_>, _base: u16, position: i64) -> E {
+    int(position + 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trusted_data_impl(
+    e: &mut Emit<'_, '_>,
+    object: E,
+    position: i64,
+    key: E,
+    payload: E,
+    attributes: (bool, bool, bool),
+    body: &mut Vec<S>,
+) -> Result<(), ParseError> {
     let (w, en, c) = attributes;
     let l = e.line;
+
     let base = e.integer()?;
     let row = e.integer()?;
     body.push(assign(base, e.base(object), l));
@@ -1037,7 +1079,10 @@ pub(crate) fn trusted_data(
                 var(e.carrier),
                 var(row),
                 var(base),
-                int(layout::OBJECT_COUNT_FACTOR * (position + 1)),
+                mul(
+                    int(layout::OBJECT_COUNT_FACTOR),
+                    next_count_after(e, base, position),
+                ),
                 num(pack_bootstrap_static_data(
                     field(payload.clone(), "tag"),
                     w,
@@ -1102,7 +1147,13 @@ pub(crate) fn trusted_data(
     ));
     body.push(e.write(
         add(var(base), int(2)),
-        add(int(layout::OBJECT_COUNT_FACTOR * (position + 1)), var(flags)),
+        add(
+            mul(
+                int(layout::OBJECT_COUNT_FACTOR),
+                next_count_after(e, base, position),
+            ),
+            var(flags),
+        ),
     )?);
     Ok(())
 }
@@ -1112,6 +1163,19 @@ pub(crate) fn trusted_data(
 /// count handling but stores the validated callable pair in cells 3/4 and
 /// the accessor metadata `8 | enumerable*2 | configurable*4` in cell 2.
 pub(crate) fn trusted_accessor(
+    e: &mut Emit<'_, '_>,
+    object: E,
+    position: i64,
+    key: E,
+    get: E,
+    attributes: (bool, bool),
+    body: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    trusted_accessor_impl(e, object, position, key, get, attributes, body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trusted_accessor_impl(
     e: &mut Emit<'_, '_>,
     object: E,
     position: i64,
@@ -1166,7 +1230,13 @@ pub(crate) fn trusted_accessor(
     ));
     body.push(e.write(
         add(var(base), int(2)),
-        add(int(layout::OBJECT_COUNT_FACTOR * (position + 1)), var(flags)),
+        add(
+            mul(
+                int(layout::OBJECT_COUNT_FACTOR),
+                next_count_after(e, base, position),
+            ),
+            var(flags),
+        ),
     )?);
     Ok(())
 }
@@ -1176,6 +1246,20 @@ pub(crate) fn trusted_accessor(
 /// [`trusted_accessor`]'s header and count handling; the accessor metadata
 /// stays `8 | enumerable*2 | configurable*4` in cell 2.
 pub(crate) fn trusted_accessor_pair(
+    e: &mut Emit<'_, '_>,
+    object: E,
+    position: i64,
+    key: E,
+    get: E,
+    set: E,
+    attributes: (bool, bool),
+    body: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    trusted_accessor_pair_impl(e, object, position, key, get, set, attributes, body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trusted_accessor_pair_impl(
     e: &mut Emit<'_, '_>,
     object: E,
     position: i64,
@@ -1231,9 +1315,55 @@ pub(crate) fn trusted_accessor_pair(
     ));
     body.push(e.write(
         add(var(base), int(2)),
-        add(int(layout::OBJECT_COUNT_FACTOR * (position + 1)), var(flags)),
+        add(
+            mul(
+                int(layout::OBJECT_COUNT_FACTOR),
+                next_count_after(e, base, position),
+            ),
+            var(flags),
+        ),
     )?);
     Ok(())
+}
+
+fn fp_data(
+    e: &mut Emit<'_, '_>,
+    _function_global: bool,
+    object: E,
+    position: i64,
+    key: E,
+    payload: E,
+    attributes: (bool, bool, bool),
+    body: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    trusted_data(e, object, position, key, payload, attributes, body)
+}
+
+fn fp_accessor(
+    e: &mut Emit<'_, '_>,
+    _function_global: bool,
+    object: E,
+    position: i64,
+    key: E,
+    get: E,
+    attributes: (bool, bool),
+    body: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    trusted_accessor(e, object, position, key, get, attributes, body)
+}
+
+fn fp_accessor_pair(
+    e: &mut Emit<'_, '_>,
+    _function_global: bool,
+    object: E,
+    position: i64,
+    key: E,
+    get: E,
+    set: E,
+    attributes: (bool, bool),
+    body: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    trusted_accessor_pair(e, object, position, key, get, set, attributes, body)
 }
 
 pub(crate) fn string(
@@ -1485,6 +1615,13 @@ pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
 /// reserve. Every intrinsic root index is below this value, so a source that
 /// never calls a timer keeps the exact previous permanent frame.
 fn public_root_capacity(lower: &Lowerer<'_>) -> i64 {
+    metadata_root_end(lower)
+}
+
+/// End of the pre-existing public roots (globalThis plus the split fallback
+/// template/prototype/constructor). New metadata roots start here so nothing
+/// before them moves, and an unmentioned source keeps the old capacity.
+fn split_public_root_end(lower: &Lowerer<'_>) -> i64 {
     let base = global_this_root(lower) + i64::from(lower.global_this_used.get());
     if !lower.string_split_used.get() {
         base
@@ -1495,6 +1632,29 @@ fn public_root_capacity(lower: &Lowerer<'_>) -> i64 {
             0
         }
     }
+}
+
+/// Permanent root for the demand-gated global `Function`.
+pub(crate) fn function_global_root(lower: &Lowerer<'_>) -> i64 {
+    if lower.function_global_used.get() {
+        split_public_root_end(lower)
+    } else {
+        -1
+    }
+}
+
+/// Permanent root for the demand-gated global `eval`.
+pub(crate) fn eval_root(lower: &Lowerer<'_>) -> i64 {
+    split_public_root_end(lower) + i64::from(lower.function_global_used.get())
+}
+
+/// Permanent root for the demand-gated global `load`.
+pub(crate) fn load_root(lower: &Lowerer<'_>) -> i64 {
+    eval_root(lower) + i64::from(lower.eval_used.get())
+}
+
+fn metadata_root_end(lower: &Lowerer<'_>) -> i64 {
+    load_root(lower) + i64::from(lower.load_used.get())
 }
 
 /// Whether the permanent frame reserves the ES5 timer pin entries. Either
@@ -1738,6 +1898,53 @@ pub(crate) fn print_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
     1 + u64::from(lower.function_name_used.get() || lower.function_to_string_used.get())
 }
 
+fn metadata_function_cells(name: &str, rows: u64, names: bool) -> u64 {
+    3 + layout::FUNCTION_CELLS as u64
+        + layout::ROW_CELLS as u64 * rows
+        + if names {
+            6 + name.encode_utf16().count() as u64
+        } else {
+            0
+        }
+}
+
+/// Cells for the demand-gated `eval`, `Function` and `load` metadata nodes.
+pub(crate) fn metadata_bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
+    let names = lower.function_name_used.get() || lower.function_to_string_used.get();
+    let mut cells = 0;
+    if lower.eval_used.get() {
+        cells += metadata_function_cells(EVAL_NAME, 1 + u64::from(names), names) + 128;
+    }
+    if lower.load_used.get() {
+        cells += metadata_function_cells(LOAD_NAME, 1 + u64::from(names), names) + 128;
+    }
+    if lower.function_global_used.get() {
+        // Own length, name and prototype rows, plus the `prototype` key and
+        // the appended Function.prototype `constructor` back-link row.
+        cells += metadata_function_cells(FUNCTION_GLOBAL_NAME, 3, true);
+        cells += 6 + "prototype".encode_utf16().count() as u64;
+        cells += layout::ROW_CELLS as u64;
+        cells += 256;
+    }
+    cells
+}
+
+pub(crate) fn metadata_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
+    let names = lower.function_name_used.get() || lower.function_to_string_used.get();
+    let mut nodes = 0;
+    if lower.eval_used.get() {
+        nodes += 2 + u64::from(names);
+    }
+    if lower.load_used.get() {
+        nodes += 2 + u64::from(names);
+    }
+    if lower.function_global_used.get() {
+        nodes += 8;
+    }
+    nodes
+}
+
+
 pub(crate) fn console_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
     if !super::super::global_binding::console_requested(&lower.globals) {
         return 0;
@@ -1755,6 +1962,7 @@ pub(crate) fn bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
     ) + gc_bootstrap_request_cells(lower)
         + print_bootstrap_request_cells(lower)
         + console_bootstrap_request_cells(lower)
+        + metadata_bootstrap_request_cells(lower)
         + split_fallback_request_cells(lower)
 }
 
@@ -2378,6 +2586,25 @@ pub(crate) fn append(
         } else {
             function_roots
         };
+        // The metadata globals are function nodes in the permanent tail.
+        let function_roots = if e.lower.function_global_used.get() {
+            or(
+                function_roots,
+                eq(var(entry), int(function_global_root(e.lower))),
+            )
+        } else {
+            function_roots
+        };
+        let function_roots = if e.lower.eval_used.get() {
+            or(function_roots, eq(var(entry), int(eval_root(e.lower))))
+        } else {
+            function_roots
+        };
+        let function_roots = if e.lower.load_used.get() {
+            or(function_roots, eq(var(entry), int(load_root(e.lower))))
+        } else {
+            function_roots
+        };
         let mut function_roots = function_roots;
         for error in OptionalError::selected(e.lower) {
             function_roots = or(function_roots, eq(var(entry), int(error.constructor_root(e.lower))));
@@ -2784,10 +3011,30 @@ pub(crate) fn append(
         // `call`, `apply`, `bind`) and pays one more row per selected
         // Function-prototype feature: the `name` accessor, `toString`, and
         // the `prototype` get/set accessor.
-        let function_proto_rows = 4
-            + i64::from(function_names)
-            + i64::from(function_to_string)
-            + i64::from(function_prototype);
+        let function_global = e.lower.function_global_used.get();
+        // Fallback positions for sources that never mention `Function`; the
+        // pinned-demand positions are (prototype, call, apply, bind, toString,
+        // length, name, constructor) exactly as the reference enumerates them.
+        let (fp_prototype, fp_call, fp_apply, fp_bind, fp_to_string, fp_length, fp_name, fp_constructor) =
+            if function_global {
+                // Rows are first written in the legacy monotonic order, then
+                // rotated in place to the pinned order below. Keeping the
+                // write order monotonic avoids hiding rows from the collector
+                // mid-bootstrap.
+                (6, 1, 2, 3, 5, 0, 4, 7)
+            } else {
+                (4 + i64::from(function_names) + i64::from(function_to_string), 1, 2, 3,
+                 4 + i64::from(function_names), 0, 4, -1)
+            };
+        let function_proto_rows = if function_global {
+            // prototype, call, apply, bind, toString, length, name, constructor
+            8
+        } else {
+            // The four fixed rows plus one per selected gate.
+            4 + i64::from(function_names)
+                + i64::from(function_to_string)
+                + i64::from(function_prototype)
+        };
         // The only branded objects this bootstrap exposes are Error
         // *instances*; every prototype shell (Object, Function, Error,
         // TypeError) is a plain object, matching upstream
@@ -2830,7 +3077,7 @@ pub(crate) fn append(
             ));
         }
         let length_key = string(&mut e, "length", stage, 0, &mut body)?;
-        if e.lower.date_now_used.get() {
+        if e.lower.date_now_used.get() || e.lower.function_global_used.get() {
             let length_getter = e.boxed()?;
             body.push(assign(
                 length_getter,
@@ -2860,20 +3107,21 @@ pub(crate) fn append(
                 (false, false, false),
                 &mut body,
             )?;
-            trusted_accessor(
+            fp_accessor(
                 &mut e,
+                function_global,
                 var(objects[1]),
-                0,
+                fp_length,
                 var(length_key),
                 var(length_getter),
-                (false, false),
+                (function_global, false),
                 &mut body,
             )?;
         } else {
             trusted_data(
                 &mut e,
                 var(objects[1]),
-                0,
+                fp_length,
                 var(length_key),
                 value::number(E::Float(0.0)),
                 (false, false, false),
@@ -3284,13 +3532,14 @@ pub(crate) fn append(
                 (false, false, false),
                 &mut body,
             )?;
-            trusted_data(
+            fp_data(
                 &mut e,
+                function_global,
                 var(objects[1]),
-                1,
+                fp_call,
                 var(call_key),
                 var(function),
-                (true, false, true),
+                (true, function_global, true),
                 &mut body,
             )?;
         }
@@ -3329,13 +3578,14 @@ pub(crate) fn append(
                 (false, false, false),
                 &mut body,
             )?;
-            trusted_data(
+            fp_data(
                 &mut e,
+                function_global,
                 var(objects[1]),
-                2,
+                fp_apply,
                 var(apply_key),
                 var(function),
-                (true, false, true),
+                (true, function_global, true),
                 &mut body,
             )?;
         }
@@ -3374,13 +3624,14 @@ pub(crate) fn append(
                 (false, false, false),
                 &mut body,
             )?;
-            trusted_data(
+            fp_data(
                 &mut e,
+                function_global,
                 var(objects[1]),
-                3,
+                fp_bind,
                 var(bind_key),
                 var(function),
-                (true, false, true),
+                (true, function_global, true),
                 &mut body,
             )?;
         }
@@ -3418,13 +3669,14 @@ pub(crate) fn append(
                 (false, false, false),
                 &mut body,
             )?;
-            trusted_accessor(
+            fp_accessor(
                 &mut e,
+                function_global,
                 var(objects[1]),
-                4,
+                fp_name,
                 var(name),
                 var(getter),
-                (false, false),
+                (function_global, false),
                 &mut body,
             )?;
         }
@@ -3462,13 +3714,14 @@ pub(crate) fn append(
                 (false, false, false),
                 &mut body,
             )?;
-            trusted_data(
+            fp_data(
                 &mut e,
+                function_global,
                 var(objects[1]),
-                4 + i64::from(function_names),
+                fp_to_string,
                 var(object_to_string_key.expect("Object.prototype.toString key")),
                 var(to_string),
-                (true, false, true),
+                (true, function_global, true),
                 &mut body,
             )?;
         }
@@ -3538,10 +3791,11 @@ pub(crate) fn append(
                 (false, false, false),
                 &mut body,
             )?;
-            trusted_accessor_pair(
+            fp_accessor_pair(
                 &mut e,
+                function_global,
                 var(objects[1]),
-                4 + i64::from(function_names) + i64::from(function_to_string),
+                fp_prototype,
                 var(prototype),
                 var(getter),
                 var(setter),
@@ -3553,6 +3807,10 @@ pub(crate) fn append(
                 &mut body,
             )?;
         }
+        // The Function.prototype `constructor` back-link needs the Function
+        // global node to be published first, so it is written after that node
+        // is allocated (the row position still fixes its enumeration order).
+
         // The private empty packed Array prototype. Its prototype is the
         // existing Object.prototype, so an Array inherits the ordinary
         // prototype methods through one real, separately mutable chain.
@@ -5566,6 +5824,161 @@ pub(crate) fn append(
                 &mut body,
             )?;
         }
+        if e.lower.eval_used.get() {
+            let names = function_name_root_live(e.lower);
+            let eval_function = e.boxed()?;
+            body.push(assign(
+                eval_function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_FUNCTION),
+                        // Pinned eval is a C function, not a Function object:
+                        // `typeof` is "function" while `instanceof Function`
+                        // is false and no Function.prototype link exists.
+                        value::null(),
+                        int(1 + i64::from(names)),
+                        int(EVAL_CODE),
+                        int(1),
+                        int(0),
+                        var(permanent),
+                        int(eval_root(e.lower)),
+                        E::Float(1.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(eval_function),
+                0,
+                var(length_key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            if names {
+                let eval_name = string(&mut e, EVAL_NAME, stage, 1, &mut body)?;
+                trusted_data(
+                    &mut e,
+                    var(eval_function),
+                    1,
+                    var(name),
+                    var(eval_name),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+        }
+        if e.lower.load_used.get() {
+            let names = function_name_root_live(e.lower);
+            let load_function = e.boxed()?;
+            body.push(assign(
+                load_function,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_FUNCTION),
+                        // Same pinned C-function shape as eval.
+                        value::null(),
+                        int(1 + i64::from(names)),
+                        int(LOAD_CODE),
+                        int(1),
+                        int(0),
+                        var(permanent),
+                        int(load_root(e.lower)),
+                        E::Float(1.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(load_function),
+                0,
+                var(length_key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            if names {
+                let load_name = string(&mut e, LOAD_NAME, stage, 1, &mut body)?;
+                trusted_data(
+                    &mut e,
+                    var(load_function),
+                    1,
+                    var(name),
+                    var(load_name),
+                    (false, false, false),
+                    &mut body,
+                )?;
+            }
+        }
+        if e.lower.function_global_used.get() {
+            let function_global = e.boxed()?;
+            let function_name = string(&mut e, FUNCTION_GLOBAL_NAME, stage, 1, &mut body)?;
+            let function_prototype_key = string(&mut e, "prototype", stage, 2, &mut body)?;
+            body.push(assign(
+                function_global,
+                call(
+                    allocate,
+                    vec![
+                        var(carrier),
+                        int(layout::KIND_FUNCTION),
+                        var(objects[1]),
+                        int(3),
+                        int(FUNCTION_GLOBAL_CODE),
+                        int(1),
+                        int(0),
+                        var(permanent),
+                        int(function_global_root(e.lower)),
+                        E::Float(1.0),
+                    ],
+                ),
+                line,
+            ));
+            trusted_data(
+                &mut e,
+                var(function_global),
+                0,
+                var(length_key),
+                value::number(E::Float(1.0)),
+                (false, false, false),
+                &mut body,
+            )?;
+            trusted_data(
+                &mut e,
+                var(function_global),
+                1,
+                var(name),
+                var(function_name),
+                (false, false, false),
+                &mut body,
+            )?;
+            trusted_data(
+                &mut e,
+                var(function_global),
+                2,
+                var(function_prototype_key),
+                var(objects[1]),
+                (true, true, true),
+                &mut body,
+            )?;
+            // `Function.prototype.constructor === Function`, appended as the
+            // last enumerable property; the Function node is now published in
+            // its permanent root entry, so the identity resolves.
+            trusted_data(
+                &mut e,
+                var(objects[1]),
+                fp_constructor,
+                var(constructor),
+                var(function_global),
+                (true, true, true),
+                &mut body,
+            )?;
+        }
         if e.lower.performance_used.get() {
             // Demand-gated `performance` object and its one own `now` method.
             // The method's dispatch code is the literal 374. A source that
@@ -5872,17 +6285,28 @@ pub(crate) fn append(
             assign(base, e.base(var(prototype)), line),
             assign(row, add(var(base), int(10)), line),
         ];
+        let fp_length_position = if e.lower.function_global_used.get() { 5 } else { 0 };
+        body.push(assign(
+            row,
+            add(var(row), int(fp_length_position * 7)),
+            line,
+        ));
         let header = decode_header(&mut e, base, &mut body)?;
         body.push(assert_stmt(not(lt(var(header.count), int(1))), line));
         let (desc, _) = decode_row(&mut e, row, &mut body)?;
-        if e.lower.date_now_used.get() {
-            // Demand-gated `Date` installs `Function.prototype.length` as a
-            // non-enumerable, non-configurable getter-only accessor (encoding 60)
-            // rather than an ordinary data row (encoding 51).
+        if e.lower.date_now_used.get() || e.lower.function_global_used.get() {
+            // Demand-gated `Date` and global `Function` install
+            // `Function.prototype.length` as a getter-only accessor (encoding
+            // 60) rather than an ordinary data row (encoding 51); Function
+            // demand makes the row enumerable to match the pinned key order.
             for test in [
                 eq(field(var(desc), "present"), int(60)),
                 not(field(var(desc), "writable")),
-                not(field(var(desc), "enumerable")),
+                if e.lower.function_global_used.get() {
+                    field(var(desc), "enumerable")
+                } else {
+                    not(field(var(desc), "enumerable"))
+                },
                 not(field(var(desc), "configurable")),
                 tag_is(field(var(desc), "get"), value::OBJECT),
                 tag_is(field(var(desc), "set"), value::UNDEFINED),
@@ -6642,7 +7066,74 @@ pub(crate) fn append(
     } else {
         None
     };
-    let function_length_get = if lower.date_now_used.get() {
+    let eval_api = if lower.eval_used.get() {
+        let index = super::heap::fresh_index(lower, ir, span)?;
+        let carrier = lower.slot(span)?;
+        let args = lower.slot(span)?;
+        let mut e = Emit::new(lower, span, carrier)?;
+        let sp = e.lower.ir_span(span);
+        let argc = e.integer()?;
+        let value = e.boxed()?;
+        let out = e.temp(
+            value::logical_result_schema(),
+            value::result_ok(value::completion_normal(), sp),
+        )?;
+        let ok = vec![assign(
+            out,
+            value::result_ok(value::completion_return(var(value)), sp),
+            line,
+        )];
+        let fail = vec![assign(
+            out,
+            value::result_err(call(type_error, vec![var(carrier)]), sp),
+            line,
+        )];
+        let mut body = vec![assign(
+            argc,
+            call(vm::BuiltinFunction::Len.call_index(), vec![E::Borrow(Box::new(var(args)))]),
+            line,
+        )];
+        body.push(branch(
+            lt(int(0), var(argc)),
+            vec![
+                assign(
+                    value,
+                    call(
+                        vm::BuiltinFunction::Get.call_index(),
+                        vec![E::Borrow(Box::new(var(args))), int(0)],
+                    ),
+                    line,
+                ),
+                branch(tag_is(var(value), value::STRING), fail, ok, line),
+            ],
+            vec![assign(
+                out,
+                value::result_ok(
+                    value::completion_return(value::undefined()),
+                    sp,
+                ),
+                line,
+            )],
+            line,
+        ));
+        let body = e.finish(body);
+        declare(
+            ir,
+            stmts,
+            "__compat_es5_eval",
+            index,
+            vec![carrier, args],
+            vec![carrier_schema.clone(), T::Array(Box::new(value::schema()))],
+            value::logical_result_schema(),
+            body,
+            var(out),
+            line,
+        );
+        Some(index)
+    } else {
+        None
+    };
+    let function_length_get = if lower.date_now_used.get() || lower.function_global_used.get() {
         let index = super::heap::fresh_index(lower, ir, span)?;
         let carrier = lower.slot(span)?;
         let receiver = lower.slot(span)?;
@@ -6716,6 +7207,7 @@ pub(crate) fn append(
         function_name_api,
         gc_api,
         print_api,
+        eval_api,
         function_length_get,
         uri_error,
         array_proto,

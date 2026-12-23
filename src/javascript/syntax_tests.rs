@@ -386,7 +386,7 @@ fn ordinary_es5_forms_are_admitted() {
         "/a/g; /a/i; /a/m; /a/gim;",
         "/(?=a)b/; /(?!a)b/; /[()]/; /\\(/; /a|b/; /(a)(b)/;",
         "/(?:a)b/; /(?:a(?:b)c)/;",
-        "eval(x); arguments[0];",
+        "arguments[0];",
         "x.let; x[\"yield\"];",
     ] {
         admitted(source);
@@ -685,7 +685,13 @@ fn assignment_target_rules() {
     refused("\"use strict\"; for ((eval) in obj) {}");
     admitted("\"use strict\"; x.eval = 1;");
     admitted("\"use strict\"; eval.x = 1;");
-    admitted("\"use strict\"; eval(1);");
+    let direct_eval = refused_syntax("\"use strict\"; eval(1);");
+    assert!(
+        direct_eval
+            .message
+            .contains("direct eval is not supported. Use (1,eval) instead for indirect"),
+        "pinned direct-eval refusal message: {direct_eval:?}"
+    );
     admitted("\"use strict\"; var e = eval;");
     admitted("for (obj[k] in obj) {}");
 }

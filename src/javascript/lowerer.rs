@@ -242,6 +242,20 @@ pub(super) struct Lowerer<'a> {
     /// `Number.prototype.toPrecision` row and significant-digit formatter.
     /// A source that names it also selects its RangeError realm.
     pub(super) number_to_precision_used: std::cell::Cell<bool>,
+    /// Unshadowed global `Function`. A source that never spells it keeps the
+    /// previous realm layout, Function.prototype row order, and byte output.
+    /// Naming it also selects the Function constructors' metadata shape: the
+    /// `prototype` row on Function, the `constructor` back-link on
+    /// Function.prototype, and the pinned enumerable row order.
+    pub(super) function_global_used: std::cell::Cell<bool>,
+    /// Unshadowed global `eval`. Metadata-only slice: the name publishes a
+    /// first-class function value with pinned `length`/`name`; String source
+    /// evaluation stays a Core seam.
+    pub(super) eval_used: std::cell::Cell<bool>,
+    /// Unshadowed global `load`. Metadata-only slice: the name publishes a
+    /// first-class function value with pinned `length`/`name`; file reading
+    /// and execution stay Core seams.
+    pub(super) load_used: std::cell::Cell<bool>,
     /// `Function.prototype.name` static member name in the source. Only a
     /// source that can spell the property pays the name accessor row, its
     /// getter and the per-source-function `name` row.
@@ -7901,6 +7915,9 @@ fn lower_primitive(
         function_name_used: std::cell::Cell::new(false),
         function_to_string_used: std::cell::Cell::new(false),
 function_prototype_used: std::cell::Cell::new(false),
+        function_global_used: std::cell::Cell::new(false),
+        eval_used: std::cell::Cell::new(false),
+        load_used: std::cell::Cell::new(false),
             primitive_constructor_read: std::cell::Cell::new(false),
 construct_used: std::cell::Cell::new(false),
 helper_construct: None,
@@ -8457,6 +8474,9 @@ fn lower_with_realm(
         function_name_used: std::cell::Cell::new(false),
         function_to_string_used: std::cell::Cell::new(false),
 function_prototype_used: std::cell::Cell::new(false),
+        function_global_used: std::cell::Cell::new(false),
+        eval_used: std::cell::Cell::new(false),
+        load_used: std::cell::Cell::new(false),
             primitive_constructor_read: std::cell::Cell::new(false),
 construct_used: std::cell::Cell::new(false),
 helper_construct: None,
@@ -8932,6 +8952,7 @@ helper_construct: None,
                     }
                     + super::prelude::intrinsics::print_bootstrap_nodes(&lower)
                     + super::prelude::intrinsics::console_bootstrap_nodes(&lower)
+                    + super::prelude::intrinsics::metadata_bootstrap_nodes(&lower)
                     + super::prelude::intrinsics::split_fallback_request_nodes(&lower),
             )
             .ok_or_else(|| lower.error(probe_span, "intrinsic node budget overflow"))?;

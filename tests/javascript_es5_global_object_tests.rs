@@ -105,11 +105,12 @@ fn global_object_write_routes_to_writable_global() {
 
 #[test]
 fn global_object_for_in_order_prefix() {
-    // Prefix is the pinned order filtered to names this frontend installs.
+    // Prefix is the pinned order filtered to names this frontend inserts.
     // Function, Date, RegExp, Error, eval, console, performance, print, gc,
-    // load, setTimeout and clearTimeout are not installed here. The four URI
-    // functions are installed but absent from the pinned prefix, so they are
-    // not inserted. Script vars `names` and `k` follow the prefix.
+    // load, setTimeout and clearTimeout have first-class demand-gated values
+    // but are not inserted into the for-in prefix. The four URI functions are
+    // installed but absent from the pinned prefix, so they are not inserted.
+    // Script vars `names` and `k` follow the prefix.
     let prefix = "Object,Number,Boolean,String,Array,Math,JSON,EvalError,RangeError,ReferenceError,SyntaxError,TypeError,URIError,InternalError,ArrayBuffer,Uint8ClampedArray,Int8Array,Uint8Array,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array,parseInt,parseFloat,isNaN,isFinite,Infinity,NaN,undefined,globalThis,names,k,";
     assert_guest_bool(
         &format!(

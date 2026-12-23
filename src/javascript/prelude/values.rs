@@ -1026,6 +1026,20 @@ pub(crate) fn append_dispatch(
             line,
         )];
     }
+    if let Some(eval_api) = intrinsic.eval_api {
+        // Pinned `eval` C function: non-String actual returned unchanged;
+        // no actual returns undefined. A String actual stays the Core seam.
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::EVAL_CODE)),
+            vec![assign(
+                out,
+                call(eval_api, vec![var(carrier), var(args)]),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
     if let Some(gc_api) = intrinsic.gc_api {
         tail = vec![branch(
             eq(var(code), int(super::intrinsics::GC_CODE)),

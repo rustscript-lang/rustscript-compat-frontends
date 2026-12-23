@@ -44,6 +44,9 @@ pub(super) enum NameHit {
     BuiltinGc,
     BuiltinPrint,
     BuiltinConsole,
+    BuiltinEval,
+    BuiltinFunction,
+    BuiltinLoad,
     BuiltinSetTimeout,
     BuiltinClearTimeout,
     BuiltinNumeric(u8),
@@ -179,6 +182,29 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
         NameHit::BuiltinPrint
     } else if name == "console" {
         NameHit::BuiltinConsole
+    } else if name == "eval" {
+        // A local binding of the same name is found by the scope walk above,
+        // so a shadow never selects the metadata node. Naming it publishes the
+        // first-class function value; only a call does work, and String source
+        // evaluation stays a Core seam.
+        lower.eval_used.set(true);
+        NameHit::BuiltinEval
+    } else if name == "Function" {
+        // Pinned Function is a first-class function whose `prototype` row is
+        // the realm's existing Function.prototype. Selecting it also forces
+        // that prototype's complete pinned row set (prototype, call, apply,
+        // bind, toString, length, name, constructor), because a source can
+        // observe the row order without spelling any of those members.
+        lower.function_global_used.set(true);
+        lower.function_name_used.set(true);
+        lower.function_to_string_used.set(true);
+        lower.function_prototype_used.set(true);
+        NameHit::BuiltinFunction
+    } else if name == "load" {
+        // Same shadow rule as eval. File reading and execution stay Core
+        // seams; the bare value is a pinned-metadata function node.
+        lower.load_used.set(true);
+        NameHit::BuiltinLoad
     } else if name == "setTimeout" {
         // A local binding of the same name is found by the scope walk above,
         // so a shadow never selects the timer host. Naming it demands no
@@ -323,6 +349,42 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
                 owned_roots: Vec::new(),
             })
         }
+        NameHit::BuiltinEval => Ok(Lowered {
+            expr: Lowerer::guest_call(
+                lower.intrinsics.expect("eval realm").root,
+                vec![
+                    Expr::Var(lower.active_carrier(ident.span)?),
+                    Expr::Int(super::prelude::intrinsics::eval_root(lower)),
+                ],
+            ),
+            kind: Kind::Function,
+            array_length: None,
+            owned_roots: Vec::new(),
+        }),
+        NameHit::BuiltinFunction => Ok(Lowered {
+            expr: Lowerer::guest_call(
+                lower.intrinsics.expect("Function realm").root,
+                vec![
+                    Expr::Var(lower.active_carrier(ident.span)?),
+                    Expr::Int(super::prelude::intrinsics::function_global_root(lower)),
+                ],
+            ),
+            kind: Kind::Function,
+            array_length: None,
+            owned_roots: Vec::new(),
+        }),
+        NameHit::BuiltinLoad => Ok(Lowered {
+            expr: Lowerer::guest_call(
+                lower.intrinsics.expect("load realm").root,
+                vec![
+                    Expr::Var(lower.active_carrier(ident.span)?),
+                    Expr::Int(super::prelude::intrinsics::load_root(lower)),
+                ],
+            ),
+            kind: Kind::Function,
+            array_length: None,
+            owned_roots: Vec::new(),
+        }),
         NameHit::BuiltinConsole => Ok(Lowered {
             expr: Lowerer::guest_call(
                 lower.intrinsics.expect("console realm").root,
@@ -1354,6 +1416,9 @@ fn note_global_property_read(lower: &Lowerer<'_>, member: &ast::MemberExpr) {
             lower.needs_ordinary_realm.set(true);
         }
         NameHit::BuiltinConsole if super::global_binding::console_requested(&lower.globals) => {
+            lower.needs_ordinary_realm.set(true);
+        }
+        NameHit::BuiltinEval | NameHit::BuiltinFunction | NameHit::BuiltinLoad => {
             lower.needs_ordinary_realm.set(true);
         }
         NameHit::BuiltinObject | NameHit::BuiltinTypeError => {
@@ -4439,6 +4504,9 @@ pub(super) fn store_local(
         | NameHit::BuiltinGc
         | NameHit::BuiltinPrint
         | NameHit::BuiltinConsole
+        | NameHit::BuiltinEval
+        | NameHit::BuiltinFunction
+        | NameHit::BuiltinLoad
         | NameHit::BuiltinSetTimeout
         | NameHit::BuiltinClearTimeout
         | NameHit::BuiltinNumeric(_)
@@ -7516,6 +7584,18 @@ fn ident_fact(
             Ok(ProfileFact::scalar(Kind::Function))
         }
         NameHit::BuiltinGc => {
+            lower.needs_ordinary_realm.set(true);
+            Ok(ProfileFact::scalar(Kind::Function))
+        }
+        NameHit::BuiltinEval => {
+            lower.needs_ordinary_realm.set(true);
+            Ok(ProfileFact::scalar(Kind::Function))
+        }
+        NameHit::BuiltinFunction => {
+            lower.needs_ordinary_realm.set(true);
+            Ok(ProfileFact::scalar(Kind::Function))
+        }
+        NameHit::BuiltinLoad => {
             lower.needs_ordinary_realm.set(true);
             Ok(ProfileFact::scalar(Kind::Function))
         }
