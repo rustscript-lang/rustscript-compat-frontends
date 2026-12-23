@@ -247,7 +247,6 @@ fn sloppy107_refusals_own_activation() {
         "return arguments[0];",
         "return typeof arguments;",
         "return eval;",
-        "eval('1');",
         "var x; x=eval;return 7;",
         "eval=7;return 7;",
         "arguments=7;return 7;",
@@ -258,6 +257,15 @@ fn sloppy107_refusals_own_activation() {
             let source = format!("{prefix}function f(){{{body}}}f();");
             refuse(&source, "P0 non-strict functions reject");
         }
+    }
+    // Direct eval is admitted and refused by its own pinned admission rule,
+    // not by the sloppy-function exact: `eval('1')` inside a non-strict
+    // function now reports the reference message.
+    for prefix in ["", "var k=1.5;var p={'1.5':9};p[k];"] {
+        refuse(
+            &format!("{prefix}function f(){{eval('1');}}f();"),
+            "direct eval is not supported. Use (1,eval) instead for indirect",
+        );
     }
 }
 

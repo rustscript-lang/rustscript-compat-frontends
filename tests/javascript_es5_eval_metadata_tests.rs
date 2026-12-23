@@ -48,14 +48,22 @@ fn assert_guest_bool(source: &str, expected: bool) {
 }
 
 /// Pinned: eval is a C function with length 1 and name "eval", but it is not
-/// a Function object (`eval instanceof Function === false`, and the frontend
-/// has no `instanceof`; its prototype link is null rather than
-/// Function.prototype).
+/// an object. `Object.getPrototypeOf(eval)` and `Object.keys(eval)` throw
+/// TypeError "not an object"; it owns no `length`/`name` rows, so
+/// `hasOwnProperty` is false for both.
 #[test]
 fn eval_first_class_metadata() {
     assert_guest_bool(
-        "typeof eval==='function' && eval.length===1 && eval.name==='eval' \
-         && typeof (1,eval)==='function' && Object.getPrototypeOf(eval)===null",
+        concat!(
+            "var g=false,k=false;",
+            "try{Object.getPrototypeOf(eval);}catch(e){g=e.name==='TypeError'&&e.message==='not an object';}",
+            "try{Object.keys(eval);}catch(e){k=e.name==='TypeError'&&e.message==='not an object';}",
+            "typeof eval==='function' && eval.length===1 && eval.name==='eval'",
+            " && typeof (1,eval)==='function'",
+            " && eval.hasOwnProperty('length')===false",
+            " && eval.hasOwnProperty('name')===false",
+            " && g && k",
+        ),
         true,
     );
 }
@@ -100,23 +108,32 @@ fn function_basic_metadata() {
     );
 }
 
-/// Pinned Function has one own enumerable `prototype` row.
+/// Pinned Function has one own enumerable `prototype` row. `length` and `name`
+/// are inherited from Function.prototype, so neither is an own key; the
+/// inherited getters still report 1 and "Function".
 #[test]
 fn function_own_keys() {
-    assert_guest_bool("Object.keys(Function).join(',')==='prototype'", true);
+    assert_guest_bool(
+        concat!(
+            "Object.keys(Function).join(',')==='prototype'",
+            " && Function.hasOwnProperty('length')===false",
+            " && Function.hasOwnProperty('name')===false",
+            " && Function.hasOwnProperty('prototype')===true",
+            " && Function.length===1 && Function.name==='Function'",
+        ),
+        true,
+    );
 }
 
 /// Pinned Function.prototype is the prototype of every source function and
-/// carries the constructor back-link to Function.
-/// KNOWN GAP: this combined source trips a guest bootstrap assertion even
-/// after removing Object.getPrototypeOf(Function); the constructor back-link
-/// itself is verified by function_prototype_metadata_members.
+/// carries the constructor back-link to Function. Both witnesses share one
+/// source because the prototype row set is demanded by either observation.
 #[test]
-#[ignore = "known gap: Function.prototype link source trips a guest bootstrap assertion"]
 fn function_prototype_link() {
     assert_guest_bool(
         "Function.prototype===Object.getPrototypeOf(function(){}) \
-         && Function.prototype.constructor===Function",
+         && Function.prototype.constructor===Function \
+         && Object.getPrototypeOf(Function)===Function.prototype",
         true,
     );
 }
@@ -151,13 +168,21 @@ fn function_prototype_row_order_matches_pinned() {
     );
 }
 
-/// Pinned load metadata: typeof function, length 1, name "load", and not a
-/// Function object (null prototype link, like eval).
+/// Pinned load metadata: typeof function, length 1, name "load", and not an
+/// object (`getPrototypeOf`/`keys` throw TypeError "not an object", no own
+/// `length`/`name` rows).
 #[test]
 fn load_first_class_metadata() {
     assert_guest_bool(
-        "typeof load==='function' && load.length===1 && load.name==='load' \
-         && Object.getPrototypeOf(load)===null",
+        concat!(
+            "var g=false,k=false;",
+            "try{Object.getPrototypeOf(load);}catch(e){g=e.name==='TypeError'&&e.message==='not an object';}",
+            "try{Object.keys(load);}catch(e){k=e.name==='TypeError'&&e.message==='not an object';}",
+            "typeof load==='function' && load.length===1 && load.name==='load'",
+            " && load.hasOwnProperty('length')===false",
+            " && load.hasOwnProperty('name')===false",
+            " && g && k",
+        ),
         true,
     );
 }
@@ -220,6 +245,11 @@ fn metadata_facts_match_pinned_mqjs() {
         "out.push(Function.prototype.constructor===Function);\n",
         "out.push(Function.prototype===Object.getPrototypeOf(function(){}));\n",
         "out.push((1,eval)(3)===3);out.push((1,eval)()===undefined);\n",
+        "out.push(eval.hasOwnProperty('length'));out.push(eval.hasOwnProperty('name'));\n",
+        "out.push(load.hasOwnProperty('length'));out.push(load.hasOwnProperty('name'));\n",
+        "out.push(Function.hasOwnProperty('length'));out.push(Function.hasOwnProperty('name'));\n",
+        "function status(v){try{Object.getPrototypeOf(v);return 'ok';}catch(e){return e.name+':'+e.message;}}\n",
+        "out.push(status(eval));out.push(status(load));\n",
         "print(out.join('|'));\n",
     );
     let dir = std::env::temp_dir();
@@ -237,7 +267,7 @@ fn metadata_facts_match_pinned_mqjs() {
     eprintln!("pinned mqjs: {}", oracle.trim());
     assert_eq!(
         oracle.trim(),
-        "function|1|eval|function|1|Function|function|1|load|prototype|prototype,call,apply,bind,toString,length,name,constructor|true|true|true|true",
+        "function|1|eval|function|1|Function|function|1|load|prototype|prototype,call,apply,bind,toString,length,name,constructor|true|true|true|true|false|false|false|false|false|false|TypeError:not an object|TypeError:not an object",
         "pinned metadata facts changed"
     );
 }

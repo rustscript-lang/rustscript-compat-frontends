@@ -16,6 +16,36 @@ use vm::{
 pub(crate) fn call(i: u16, args: Vec<E>) -> E {
     E::Call(i, Vec::new(), args, None, None)
 }
+
+/// True when `base` is one of the pinned metadata C functions (`eval` or
+/// `load`). They are function-kind nodes (so calls, `typeof`, and reads that
+/// resolve through the hidden Function.prototype chain work), but they are not
+/// objects, so every object-introspection path must refuse them.
+fn c_function_test(e: &Emit<'_, '_>, base: u16) -> E {
+    let mut code_test = E::Bool(false);
+    if e.lower.eval_used.get() {
+        code_test = or(
+            code_test,
+            eq(
+                e.decoded(add(var(base), int(5))),
+                int(super::intrinsics::EVAL_CODE),
+            ),
+        );
+    }
+    if e.lower.load_used.get() {
+        code_test = or(
+            code_test,
+            eq(
+                e.decoded(add(var(base), int(5))),
+                int(super::intrinsics::LOAD_CODE),
+            ),
+        );
+    }
+    and(
+        eq(e.decoded(var(base)), int(layout::KIND_FUNCTION)),
+        code_test,
+    )
+}
 pub(crate) fn int(n: i64) -> E {
     E::Int(n)
 }
@@ -1597,6 +1627,30 @@ fn append_has(
         own(E::Bool(false), empty_descriptor(), int(0)),
     )?;
     let mut body = vec![assign(current, var(object), l)];
+    // A pinned `eval`/`load` C function is callable and readable but not an
+    // object: `"length" in eval` is false even though a read resolves through
+    // the hidden Function.prototype chain. Mark such a receiver so the walk
+    // below answers false without consulting its rows or prototype.
+    let c_function = if e.lower.eval_used.get() || e.lower.load_used.get() {
+        let c_function = e.boolean()?;
+        let object_base = e.integer()?;
+        body.push(branch(
+            tag_is(var(object), value::OBJECT),
+            vec![
+                assign(object_base, e.base(var(object)), l),
+                assign(
+                    c_function,
+                    c_function_test(&e, object_base),
+                    l,
+                ),
+            ],
+            Vec::new(),
+            l,
+        ));
+        Some(c_function)
+    } else {
+        None
+    };
     let key_base = e.integer()?;
     let index = e.integer()?;
     let array_proto = e.boxed()?;
@@ -1749,8 +1803,15 @@ fn append_has(
             l,
         ),
     ]);
+    let loop_condition = match c_function {
+        Some(c_function) => and(
+            and(not(var(found)), tag_is(var(current), value::OBJECT)),
+            not(var(c_function)),
+        ),
+        None => and(not(var(found)), tag_is(var(current), value::OBJECT)),
+    };
     body.push(S::While {
-        condition: and(not(var(found)), tag_is(var(current), value::OBJECT)),
+        condition: loop_condition,
         body: step,
         line: l,
     });
@@ -12714,6 +12775,25 @@ fn append_api(
     for (i, payload) in [var(target), var(key), var(attrs)].into_iter().enumerate() {
         body.push(e.root(var(frame), int(i as i64), payload)?);
     }
+    // Mark the pinned `eval`/`load` C-function receivers: they are callable
+    // and readable, but not objects, so no object-introspection static may
+    // inspect, extend, or relink them.
+    let c_function = if e.lower.eval_used.get() || e.lower.load_used.get() {
+        let c_function = e.boolean()?;
+        body.push(assign(c_function, E::Bool(false), l));
+        body.push(branch(
+            tag_is(var(target), value::OBJECT),
+            vec![
+                assign(base, e.base(var(target)), l),
+                assign(c_function, c_function_test(&e, base), l),
+            ],
+            Vec::new(),
+            l,
+        ));
+        Some(c_function)
+    } else {
+        None
+    };
     let fail = |e: &mut Emit<'_, '_>| -> Result<Vec<S>, ParseError> {
         Ok(vec![
             e.root(var(frame), int(7), var(error))?,
@@ -12728,6 +12808,16 @@ fn append_api(
         )];
         b.extend(fail(e)?);
         Ok(b)
+    };
+    // The pinned TypeError for an object static applied to a C function.
+    // Pinned mqjs reports `not an object`; a primitive target keeps the
+    // existing zero-message TypeError so quiet sources stay byte-identical.
+    let c_function_error = if c_function.is_some() {
+        let mut b = super::typed_array::error(&mut e, "not an object", false, error)?;
+        b.extend(fail(&mut e)?);
+        Some(b)
+    } else {
+        None
     };
     let mut key_conversion = Vec::new();
     let undefined_key =
@@ -12825,17 +12915,31 @@ fn append_api(
         l,
     ));
     let invalid = type_error(&mut e)?;
-    branches.push((
-        258,
-        vec![branch(
+    let create_condition = match c_function {
+        Some(c_function) => and(
             or(
                 tag_is(var(target), value::OBJECT),
                 tag_is(var(target), value::NULL),
             ),
-            create,
+            not(var(c_function)),
+        ),
+        None => or(
+            tag_is(var(target), value::OBJECT),
+            tag_is(var(target), value::NULL),
+        ),
+    };
+    let create_else = match (&c_function, &c_function_error) {
+        (Some(c_function), Some(c_function_error)) => vec![branch(
+            var(*c_function),
+            c_function_error.clone(),
             invalid,
             l,
         )],
+        _ => invalid,
+    };
+    branches.push((
+        258,
+        vec![branch(create_condition, create, create_else, l)],
     ));
     // Publish the fixed-scalar name in the existing key root before to_desc.
     let fixed_string = e.lower.fixed_scalar_string();
@@ -13074,12 +13178,23 @@ fn append_api(
     for (code_id, action) in branches.into_iter().rev() {
         let action = if code_id >= 259 {
             let invalid = type_error(&mut e)?;
-            vec![branch(
-                tag_is(var(target), value::OBJECT),
-                action,
-                invalid,
-                l,
-            )]
+            let accepts = match c_function {
+                Some(c_function) => and(
+                    tag_is(var(target), value::OBJECT),
+                    not(var(c_function)),
+                ),
+                None => tag_is(var(target), value::OBJECT),
+            };
+            let reject = match (&c_function, &c_function_error) {
+                (Some(c_function), Some(c_function_error)) => vec![branch(
+                    var(*c_function),
+                    c_function_error.clone(),
+                    invalid,
+                    l,
+                )],
+                _ => invalid,
+            };
+            vec![branch(accepts, action, reject, l)]
         } else {
             action
         };

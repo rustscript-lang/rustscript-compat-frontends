@@ -1908,20 +1908,34 @@ fn metadata_function_cells(name: &str, rows: u64, names: bool) -> u64 {
         }
 }
 
+/// `Function.prototype.length` is the accessor that reports a callable's
+/// private arity cell. `Date` needs it, and so do the metadata globals:
+/// `Function` inherits its pinned `length` through it, while `eval` and `load`
+/// are C functions whose only visible `length` is that same inherited getter.
+fn function_length_accessor_selected(lower: &Lowerer<'_>) -> bool {
+    lower.date_now_used.get()
+        || lower.function_global_used.get()
+        || lower.eval_used.get()
+        || lower.load_used.get()
+}
+
 /// Cells for the demand-gated `eval`, `Function` and `load` metadata nodes.
 pub(crate) fn metadata_bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
-    let names = lower.function_name_used.get() || lower.function_to_string_used.get();
     let mut cells = 0;
+    // Pinned `eval`/`load` are C functions: no own rows at all. Their length
+    // and name reads resolve through the hidden Function.prototype chain, and
+    // the name String is allocated by the name API only when it is read.
     if lower.eval_used.get() {
-        cells += metadata_function_cells(EVAL_NAME, 1 + u64::from(names), names) + 128;
+        cells += metadata_function_cells(EVAL_NAME, 0, false) + 128;
     }
     if lower.load_used.get() {
-        cells += metadata_function_cells(LOAD_NAME, 1 + u64::from(names), names) + 128;
+        cells += metadata_function_cells(LOAD_NAME, 0, false) + 128;
     }
     if lower.function_global_used.get() {
-        // Own length, name and prototype rows, plus the `prototype` key and
-        // the appended Function.prototype `constructor` back-link row.
-        cells += metadata_function_cells(FUNCTION_GLOBAL_NAME, 3, true);
+        // One own `prototype` row plus the appended Function.prototype
+        // `constructor` back-link row. `length` and `name` are inherited from
+        // Function.prototype, so the Function node allocates neither String.
+        cells += metadata_function_cells(FUNCTION_GLOBAL_NAME, 1, false);
         cells += 6 + "prototype".encode_utf16().count() as u64;
         cells += layout::ROW_CELLS as u64;
         cells += 256;
@@ -1930,16 +1944,16 @@ pub(crate) fn metadata_bootstrap_request_cells(lower: &Lowerer<'_>) -> u64 {
 }
 
 pub(crate) fn metadata_bootstrap_nodes(lower: &Lowerer<'_>) -> u64 {
-    let names = lower.function_name_used.get() || lower.function_to_string_used.get();
     let mut nodes = 0;
     if lower.eval_used.get() {
-        nodes += 2 + u64::from(names);
+        nodes += 1;
     }
     if lower.load_used.get() {
-        nodes += 2 + u64::from(names);
+        nodes += 1;
     }
     if lower.function_global_used.get() {
-        nodes += 8;
+        // The Function node plus its `prototype` key String.
+        nodes += 2;
     }
     nodes
 }
@@ -3012,15 +3026,13 @@ pub(crate) fn append(
         // Function-prototype feature: the `name` accessor, `toString`, and
         // the `prototype` get/set accessor.
         let function_global = e.lower.function_global_used.get();
-        // Fallback positions for sources that never mention `Function`; the
-        // pinned-demand positions are (prototype, call, apply, bind, toString,
-        // length, name, constructor) exactly as the reference enumerates them.
+        // Positions of the Function.prototype rows in the realm's monotonic
+        // legacy order. The pinned demand row set is the same set in this
+        // order (pinned key order remains a recorded gap): length, call,
+        // apply, bind, name, toString, prototype, and the appended
+        // `constructor` back-link that only the Function global installs.
         let (fp_prototype, fp_call, fp_apply, fp_bind, fp_to_string, fp_length, fp_name, fp_constructor) =
             if function_global {
-                // Rows are first written in the legacy monotonic order, then
-                // rotated in place to the pinned order below. Keeping the
-                // write order monotonic avoids hiding rows from the collector
-                // mid-bootstrap.
                 (6, 1, 2, 3, 5, 0, 4, 7)
             } else {
                 (4 + i64::from(function_names) + i64::from(function_to_string), 1, 2, 3,
@@ -3077,7 +3089,7 @@ pub(crate) fn append(
             ));
         }
         let length_key = string(&mut e, "length", stage, 0, &mut body)?;
-        if e.lower.date_now_used.get() || e.lower.function_global_used.get() {
+        if function_length_accessor_selected(e.lower) {
             let length_getter = e.boxed()?;
             body.push(assign(
                 length_getter,
@@ -5825,7 +5837,6 @@ pub(crate) fn append(
             )?;
         }
         if e.lower.eval_used.get() {
-            let names = function_name_root_live(e.lower);
             let eval_function = e.boxed()?;
             body.push(assign(
                 eval_function,
@@ -5835,10 +5846,12 @@ pub(crate) fn append(
                         var(carrier),
                         int(layout::KIND_FUNCTION),
                         // Pinned eval is a C function, not a Function object:
-                        // `typeof` is "function" while `instanceof Function`
-                        // is false and no Function.prototype link exists.
-                        value::null(),
-                        int(1 + i64::from(names)),
+                        // `typeof` is "function" and its reads resolve through
+                        // the hidden Function.prototype chain, but it is not
+                        // itself an object: `Object.getPrototypeOf` and
+                        // `Object.keys` throw TypeError and it owns no rows.
+                        var(objects[1]),
+                        int(0),
                         int(EVAL_CODE),
                         int(1),
                         int(0),
@@ -5849,30 +5862,8 @@ pub(crate) fn append(
                 ),
                 line,
             ));
-            trusted_data(
-                &mut e,
-                var(eval_function),
-                0,
-                var(length_key),
-                value::number(E::Float(1.0)),
-                (false, false, false),
-                &mut body,
-            )?;
-            if names {
-                let eval_name = string(&mut e, EVAL_NAME, stage, 1, &mut body)?;
-                trusted_data(
-                    &mut e,
-                    var(eval_function),
-                    1,
-                    var(name),
-                    var(eval_name),
-                    (false, false, false),
-                    &mut body,
-                )?;
-            }
         }
         if e.lower.load_used.get() {
-            let names = function_name_root_live(e.lower);
             let load_function = e.boxed()?;
             body.push(assign(
                 load_function,
@@ -5882,8 +5873,8 @@ pub(crate) fn append(
                         var(carrier),
                         int(layout::KIND_FUNCTION),
                         // Same pinned C-function shape as eval.
-                        value::null(),
-                        int(1 + i64::from(names)),
+                        var(objects[1]),
+                        int(0),
                         int(LOAD_CODE),
                         int(1),
                         int(0),
@@ -5894,32 +5885,10 @@ pub(crate) fn append(
                 ),
                 line,
             ));
-            trusted_data(
-                &mut e,
-                var(load_function),
-                0,
-                var(length_key),
-                value::number(E::Float(1.0)),
-                (false, false, false),
-                &mut body,
-            )?;
-            if names {
-                let load_name = string(&mut e, LOAD_NAME, stage, 1, &mut body)?;
-                trusted_data(
-                    &mut e,
-                    var(load_function),
-                    1,
-                    var(name),
-                    var(load_name),
-                    (false, false, false),
-                    &mut body,
-                )?;
-            }
         }
         if e.lower.function_global_used.get() {
             let function_global = e.boxed()?;
-            let function_name = string(&mut e, FUNCTION_GLOBAL_NAME, stage, 1, &mut body)?;
-            let function_prototype_key = string(&mut e, "prototype", stage, 2, &mut body)?;
+            let function_prototype_key = string(&mut e, "prototype", stage, 1, &mut body)?;
             body.push(assign(
                 function_global,
                 call(
@@ -5928,7 +5897,7 @@ pub(crate) fn append(
                         var(carrier),
                         int(layout::KIND_FUNCTION),
                         var(objects[1]),
-                        int(3),
+                        int(1),
                         int(FUNCTION_GLOBAL_CODE),
                         int(1),
                         int(0),
@@ -5943,24 +5912,6 @@ pub(crate) fn append(
                 &mut e,
                 var(function_global),
                 0,
-                var(length_key),
-                value::number(E::Float(1.0)),
-                (false, false, false),
-                &mut body,
-            )?;
-            trusted_data(
-                &mut e,
-                var(function_global),
-                1,
-                var(name),
-                var(function_name),
-                (false, false, false),
-                &mut body,
-            )?;
-            trusted_data(
-                &mut e,
-                var(function_global),
-                2,
                 var(function_prototype_key),
                 var(objects[1]),
                 (true, true, true),
@@ -6285,20 +6236,18 @@ pub(crate) fn append(
             assign(base, e.base(var(prototype)), line),
             assign(row, add(var(base), int(10)), line),
         ];
-        let fp_length_position = if e.lower.function_global_used.get() { 5 } else { 0 };
-        body.push(assign(
-            row,
-            add(var(row), int(fp_length_position * 7)),
-            line,
-        ));
+        // Row 0 of Function.prototype is always the `length` row: the
+        // bootstrap writes the pinned metadata in the realm's existing
+        // monotonic order, so no position rotation is applied here.
         let header = decode_header(&mut e, base, &mut body)?;
         body.push(assert_stmt(not(lt(var(header.count), int(1))), line));
         let (desc, _) = decode_row(&mut e, row, &mut body)?;
-        if e.lower.date_now_used.get() || e.lower.function_global_used.get() {
-            // Demand-gated `Date` and global `Function` install
+        if function_length_accessor_selected(e.lower) {
+            // Demand-gated `Date`, `Function`, `eval` and `load` install
             // `Function.prototype.length` as a getter-only accessor (encoding
-            // 60) rather than an ordinary data row (encoding 51); Function
-            // demand makes the row enumerable to match the pinned key order.
+            // 60) rather than an ordinary data row (encoding 51); only the
+            // Function global makes that row enumerable to match its pinned
+            // own-key surface.
             for test in [
                 eq(field(var(desc), "present"), int(60)),
                 not(field(var(desc), "writable")),
@@ -6852,6 +6801,37 @@ pub(crate) fn append(
             assign(cursor, int(0), line),
             assign(found, E::Bool(false), line),
         ]);
+        // The metadata builtins report their pinned names without owning a
+        // `name` row: Function inherits the row set, eval/load are C functions
+        // with no own rows at all. Match the private code cell and answer the
+        // builtin name directly, skipping the own-row scan only on a match.
+        for (selected, builtin_code, builtin_name) in [
+            (
+                e.lower.function_global_used.get(),
+                FUNCTION_GLOBAL_CODE,
+                FUNCTION_GLOBAL_NAME,
+            ),
+            (e.lower.eval_used.get(), EVAL_CODE, EVAL_NAME),
+            (e.lower.load_used.get(), LOAD_CODE, LOAD_NAME),
+        ] {
+            if !selected {
+                continue;
+            }
+            let mut named = Vec::new();
+            let builtin_name_string =
+                string(&mut e, builtin_name, frame, 1, &mut named)?;
+            named.extend([
+                assign(name, var(builtin_name_string), line),
+                e.root(var(frame), int(1), var(name))?,
+                assign(found, E::Bool(true), line),
+            ]);
+            ordinary.push(branch(
+                eq(e.decoded(add(var(base), int(5))), int(builtin_code)),
+                named,
+                Vec::new(),
+                line,
+            ));
+        }
         let mut scan = vec![assign(
             row,
             add(
@@ -7133,7 +7113,7 @@ pub(crate) fn append(
     } else {
         None
     };
-    let function_length_get = if lower.date_now_used.get() || lower.function_global_used.get() {
+    let function_length_get = if function_length_accessor_selected(lower) {
         let index = super::heap::fresh_index(lower, ir, span)?;
         let carrier = lower.slot(span)?;
         let receiver = lower.slot(span)?;

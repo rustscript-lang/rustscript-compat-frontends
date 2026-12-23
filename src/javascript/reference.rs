@@ -186,24 +186,28 @@ fn resolve_from(lower: &Lowerer<'_>, name: &str, mut scope: ScopeId) -> NameHit 
         // A local binding of the same name is found by the scope walk above,
         // so a shadow never selects the metadata node. Naming it publishes the
         // first-class function value; only a call does work, and String source
-        // evaluation stays a Core seam.
+        // evaluation stays a Core seam. Pinned eval reads `name` through the
+        // Function.prototype accessor, so demanding the value also demands that
+        // one accessor without publishing any own row.
         lower.eval_used.set(true);
+        lower.function_name_used.set(true);
         NameHit::BuiltinEval
     } else if name == "Function" {
         // Pinned Function is a first-class function whose `prototype` row is
         // the realm's existing Function.prototype. Selecting it also forces
         // that prototype's complete pinned row set (prototype, call, apply,
         // bind, toString, length, name, constructor), because a source can
-        // observe the row order without spelling any of those members.
+        // observe the row order without spelling any of those members. Its own
+        // `length` and `name` are inherited, never own rows.
         lower.function_global_used.set(true);
         lower.function_name_used.set(true);
         lower.function_to_string_used.set(true);
         lower.function_prototype_used.set(true);
         NameHit::BuiltinFunction
     } else if name == "load" {
-        // Same shadow rule as eval. File reading and execution stay Core
-        // seams; the bare value is a pinned-metadata function node.
+        // Same shadow rule and hidden Function.prototype metadata as eval.
         lower.load_used.set(true);
+        lower.function_name_used.set(true);
         NameHit::BuiltinLoad
     } else if name == "setTimeout" {
         // A local binding of the same name is found by the scope walk above,
