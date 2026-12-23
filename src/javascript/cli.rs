@@ -240,11 +240,16 @@ fn assemble(machine: &mut vm::Vm) -> vm::VmResult<()> {
 // The timer imports are a different catalog fingerprint, so they are not part
 // of [`default_source_catalog`]. The helpers below are the in-process mirror
 // of the file route: they compile against the clock catalog plus
-// `compat_timer`, bind the matching registry, install the state-only Core
-// timer runtime and the Compat backend handle, run to Halt, and drain the
-// same backend. The CLI binary cannot use a `CliHostServices` hook for the
-// drain (`with_vm_init` runs before guest code and the VM is dropped inside
-// `run_with_args`), so it drains the `Arc` it built after the run returns.
+// `compat_timer`, bind the matching registry, install the Compat backend
+// handle, run to Halt, and drain the same backend **on the same halted VM**.
+// A callback is an adapter closure that captured this VM's realm carrier, and
+// the carrier is a VM-owned host resource, so the drain cannot use Core's
+// isolated callback VM: it drives the stored adapter through `Vm::start_callable`
+// on the source VM (see `runtime::timer`).
+//
+// `run_javascript_es5_timer_file` is the process entrypoint's timer route. It
+// owns the compile/run/drain sequence because `vm::cli::run_with_args` drops
+// the halted VM before any post-run statement could reach it.
 
 /// Fuel for one in-process timer run, matching the print gate's budget.
 pub const TIMER_RUN_FUEL: u64 = 100_000_000;
@@ -260,11 +265,11 @@ fn timer_source_registry(catalog: &vm::HostApiCatalog) -> vm::VmResult<HostFunct
 }
 
 /// Compile an in-memory Script against the ES5 timer catalog and install the
-/// per-VM timer runtime for `backend`.
+/// per-VM timer backend for `backend`.
 ///
 /// The caller owns the returned VM and must run it to [`vm::VmStatus::Halted`]
-/// before calling [`crate::runtime::timer::Es5TimerBackend::drain`]; the
-/// convenience [`run_javascript_es5_with_timers`] does both.
+/// before calling [`crate::runtime::timer::Es5TimerBackend::drain`] **with that
+/// same VM**; the convenience [`run_javascript_es5_with_timers`] does both.
 pub fn compile_javascript_es5_timer_source(
     source: &str,
     backend: &Arc<crate::runtime::timer::Es5TimerBackend>,
@@ -280,7 +285,7 @@ pub fn compile_javascript_es5_timer_source(
     let mut machine = issued.into_vm()?;
     timer_source_registry(&catalog)?.bind_vm_cached(&mut machine)?;
     initialize(&mut machine)?;
-    crate::runtime::timer::install_es5_timer_runtime(&mut machine, Arc::clone(backend));
+    crate::runtime::timer::install_es5_timer_backend(&mut machine, Arc::clone(backend));
     Ok(machine)
 }
 
@@ -294,7 +299,8 @@ pub struct TimerRun {
 
 impl TimerRun {
     /// The halted source VM. `machine().stack()` retains the script result;
-    /// callbacks run in isolated callback VMs and never touch this stack.
+    /// drained callbacks ran on this same VM (never on an isolated callback
+    /// VM) and left the stack untouched.
     pub fn machine(&self) -> &vm::Vm {
         &self.machine
     }
@@ -313,9 +319,10 @@ impl TimerRun {
 /// Compile, run to Halt, and drain one ES5 timer Script in-process.
 ///
 /// This is the in-process end-to-end mirror of the CLI file route: the same
-/// catalog, registry, per-VM runtime installation, and the same post-Halt
-/// [`crate::runtime::timer::Es5TimerBackend::drain`]. Callback output is
-/// captured through the VM print sink rather than written to stdout.
+/// catalog, registry, per-VM backend installation, and the same post-Halt
+/// [`crate::runtime::timer::Es5TimerBackend::drain`] on the halted source VM.
+/// Callback output is captured through the VM print sink rather than written
+/// to stdout.
 pub fn run_javascript_es5_with_timers(
     source: &str,
 ) -> Result<TimerRun, Box<dyn std::error::Error>> {
@@ -331,11 +338,103 @@ pub fn run_javascript_es5_with_timers(
     if status != vm::VmStatus::Halted {
         return Err(format!("timer script did not halt: {status:?}").into());
     }
-    backend.drain();
+    backend.drain(&mut machine);
     let output = captured.lock().expect("timer print sink").clone();
     Ok(TimerRun {
         machine,
         backend,
         output,
     })
+}
+
+/// Run one ES5 timer source file to Halt and drain its timers, printing the
+/// same halt lines Core's CLI loop prints.
+///
+/// This is the timer file route. It cannot delegate to
+/// `vm::cli::run_with_args`: that entry point builds and drops the VM inside,
+/// so the halted source VM — the only VM that can execute a transferred
+/// adapter whose captured realm carrier lives in its resource table — would be
+/// gone before the drain. Compat owns the process entrypoint (design §3.3), so
+/// the timer route performs the same phases itself: certified file compile
+/// against the timer catalog, registry bind, per-VM initialization, one run
+/// loop (fuel recharge / epoch / waiting, as Core's loop does), and the drain.
+///
+/// The route is deliberately narrow: its only CLI arguments are the source path
+/// and `--fuel N` (the binary decides both, because
+/// `CliRuntime::compile_options` is a bare `fn()` and Core's `CliConfig` is
+/// private). The binary refuses any other token for a timer source instead of
+/// silently dropping a flag, so a run that asked for something this route does
+/// not apply is never pretended to have happened.
+pub fn run_javascript_es5_timer_file(
+    path: &std::path::Path,
+    fuel: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = timer_source_catalog();
+    let options =
+        super::javascript_es5_compile_options().with_host_api_catalog(Arc::clone(&catalog));
+    let issued = vm::compile_source_file_with_capture_certification_and_options(path, options)?;
+    let mut machine = issued.into_vm()?;
+    timer_source_registry(&catalog)?.bind_vm_cached(&mut machine)?;
+    initialize(&mut machine)?;
+    let backend = Arc::new(crate::runtime::timer::Es5TimerBackend::new());
+    crate::runtime::timer::install_es5_timer_backend(&mut machine, Arc::clone(&backend));
+    if let Some(fuel) = fuel {
+        machine.set_fuel(fuel);
+    }
+    run_timer_source_to_halt(&mut machine, fuel)?;
+    backend.drain(&mut machine);
+    Ok(())
+}
+
+/// The run loop of [`run_javascript_es5_timer_file`], mirroring Core's CLI
+/// `run_vm_loop` for the three status kinds that loop handles.
+fn run_timer_source_to_halt(
+    machine: &mut vm::Vm,
+    fuel_recharge: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        let status = match machine.run() {
+            Ok(status) => status,
+            Err(error) => return Err(vm::render_vm_error(machine, &error).into()),
+        };
+        match status {
+            vm::VmStatus::Halted => {
+                println!("vm halted");
+                println!("stack: {:?}", machine.stack());
+                return Ok(());
+            }
+            vm::VmStatus::Yielded => match machine.last_yield_reason() {
+                Some(vm::VmYieldReason::Fuel)
+                    if fuel_recharge.is_some() && machine.get_fuel() == Some(0) =>
+                {
+                    let recharge = fuel_recharge.unwrap_or(0);
+                    if recharge > 0 {
+                        if let Err(error) = machine.recharge_fuel(recharge) {
+                            return Err(vm::render_vm_error(machine, &error).into());
+                        }
+                        println!("vm yielded, recharged {recharge} fuel, resuming...");
+                    } else {
+                        println!("vm yielded, resuming...");
+                    }
+                }
+                Some(vm::VmYieldReason::Epoch) => {
+                    let deadline = machine
+                        .epoch_deadline()
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "disabled".to_string());
+                    println!(
+                        "vm yielded at epoch deadline (current={}, deadline={deadline})",
+                        machine.current_epoch()
+                    );
+                    return Ok(());
+                }
+                _ => println!("vm yielded, resuming..."),
+            },
+            vm::VmStatus::Waiting(_op_id) => {
+                if let Err(error) = machine.wait_for_host_op_blocking() {
+                    return Err(vm::render_vm_error(machine, &error).into());
+                }
+            }
+        }
+    }
 }

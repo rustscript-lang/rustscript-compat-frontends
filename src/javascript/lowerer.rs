@@ -1055,7 +1055,7 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    fn bind_typed(
+    pub(super) fn bind_typed(
         &mut self,
         expr: Expr,
         schema: TypeSchema,

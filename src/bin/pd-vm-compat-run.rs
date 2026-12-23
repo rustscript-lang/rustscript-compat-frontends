@@ -77,6 +77,68 @@ fn source_mentions_timers(path: &str) -> bool {
         .is_ok_and(|source| TIMER_NAMES.iter().any(|name| source.contains(name)))
 }
 
+/// Arguments accepted by the ES5 timer file route: one source path, optionally
+/// with a `--fuel` budget.
+///
+/// The route owns its VM (see `main`), so it can only honour the flags it
+/// applies itself. Rather than silently dropping a Core flag that would have
+/// changed the run, any other token is refused with a message naming the
+/// route's two accepted arguments. `--fuel` keeps Core's meaning: the initial
+/// per-run budget, recharged by the run loop when it is exhausted.
+fn timer_route_args(args: &[String]) -> Result<(String, Option<u64>), String> {
+    let mut source: Option<String> = None;
+    let mut fuel: Option<u64> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        let fuel_value = if let Some(value) = argument.strip_prefix("--fuel=") {
+            Some(value.to_string())
+        } else if argument == "--fuel" {
+            index += 1;
+            Some(
+                args.get(index)
+                    .ok_or_else(|| {
+                        format!(
+                            "ES5 timer file route: `--fuel` requires a value ({usage})",
+                            usage = TIMER_ROUTE_USAGE
+                        )
+                    })?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        if let Some(value) = fuel_value {
+            fuel = Some(value.parse::<u64>().map_err(|error| {
+                format!(
+                    "ES5 timer file route: invalid `--fuel` value {value:?}: {error}"
+                )
+            })?);
+            index += 1;
+            continue;
+        }
+        if argument.starts_with('-') {
+            return Err(format!(
+                "ES5 timer file route: unsupported argument {argument:?}; accepted arguments are {TIMER_ROUTE_USAGE}"
+            ));
+        }
+        if source.is_some() {
+            return Err(format!(
+                "ES5 timer file route: more than one source path; accepted arguments are {TIMER_ROUTE_USAGE}"
+            ));
+        }
+        source = Some(argument.to_string());
+        index += 1;
+    }
+    let source = source.ok_or_else(|| {
+        format!("ES5 timer file route: missing source path ({TIMER_ROUTE_USAGE})")
+    })?;
+    Ok((source, fuel))
+}
+
+/// Accepted argument shape of the ES5 timer file route.
+const TIMER_ROUTE_USAGE: &str = "`<source.js>` and `--fuel N`";
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args
@@ -104,32 +166,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     // Demand-gated ES5 timers. A source that names `setTimeout`/`clearTimeout`
-    // gets the timer-extended catalog and the matching services; every other
-    // source keeps the untouched default route below, including the exact
-    // catalog fingerprint and the Core-owned `main_with_services` error path.
+    // gets the timer-extended catalog and the Compat timer file route; every
+    // other source keeps the untouched default route below, including the
+    // exact catalog fingerprint and the Core-owned `main_with_services` error
+    // path.
+    //
+    // The timer route cannot use `vm::cli::run_with_args`: that entry point
+    // builds the VM and drops it before returning, so the halted source VM —
+    // the only VM whose resource table can execute a transferred ES5 callback
+    // adapter — would be gone before the drain. The route therefore owns
+    // compile/run/drain itself (`javascript::cli::run_javascript_es5_timer_file`).
     let timer_requested = source_argument(&args).is_some_and(source_mentions_timers);
     if timer_requested {
-        // One backend owns the live slots. The services install it per VM
-        // before guest code; the drain below runs on this same (CLI) thread
-        // after `run_with_args` returns, which is where the VM has already
-        // halted and been dropped.
-        let backend =
-            std::sync::Arc::new(pd_vm_compat_frontends::runtime::timer::Es5TimerBackend::new());
-        let runtime = vm::cli::CliRuntime {
-            binary_name: "pd-vm-compat-run",
-            default_source: "examples/example.ts",
-            compile_options: pd_vm_compat_frontends::runtime::cli::es5_timer_compile_options,
+        let (source_path, fuel) = match timer_route_args(&args) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
         };
-        let services = pd_vm_compat_frontends::runtime::cli::es5_timer_cli_host_services(
-            std::sync::Arc::clone(&backend),
-        );
-        if let Err(error) = vm::cli::run_with_args(&runtime, &args, &services) {
+        if let Err(error) = pd_vm_compat_frontends::javascript::cli::run_javascript_es5_timer_file(
+            std::path::Path::new(&source_path),
+            fuel,
+        ) {
             // Error paths keep today's print + exit(1): a failing script
             // runs no timers, exactly as the preserved contract states.
             eprintln!("{error}");
             std::process::exit(1);
         }
-        backend.drain();
         return Ok(());
     }
     // Default route: one ordinary Core file path for every registered
@@ -147,7 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{source_argument, source_mentions_timers};
+    use super::{source_argument, source_mentions_timers, timer_route_args};
 
     #[test]
     fn source_argument_mirrors_core_positional_grammar() {
@@ -186,5 +250,34 @@ mod tests {
         assert!(!source_mentions_timers(
             dir.join("missing.js").to_str().unwrap()
         ));
+    }
+
+    #[test]
+    fn timer_route_accepts_a_source_and_a_fuel_budget_only() {
+        let owned = |args: &[&str]| args.iter().map(|argument| argument.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            timer_route_args(&owned(&["timer.js"])),
+            Ok(("timer.js".to_string(), None))
+        );
+        assert_eq!(
+            timer_route_args(&owned(&["--fuel", "20", "timer.js"])),
+            Ok(("timer.js".to_string(), Some(20)))
+        );
+        assert_eq!(
+            timer_route_args(&owned(&["--fuel=20", "timer.js"])),
+            Ok(("timer.js".to_string(), Some(20)))
+        );
+        // A Core flag the route does not apply itself must never be silently
+        // dropped: the run would differ from what the caller asked for.
+        let unsupported = timer_route_args(&owned(&["--aot-save", "x.aot", "timer.js"]))
+            .expect_err("unsupported flags are refused");
+        assert!(unsupported.contains("--aot-save"), "{unsupported}");
+        assert!(unsupported.contains("--fuel N"), "{unsupported}");
+        let missing = timer_route_args(&owned(&["--fuel", "20"]))
+            .expect_err("a fuel budget alone is not a source");
+        assert!(missing.contains("missing source path"), "{missing}");
+        let duplicate = timer_route_args(&owned(&["a.js", "b.js"]))
+            .expect_err("two sources are refused");
+        assert!(duplicate.contains("more than one source path"), "{duplicate}");
     }
 }

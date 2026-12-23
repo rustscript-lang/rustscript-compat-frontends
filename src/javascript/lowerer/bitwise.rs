@@ -44,6 +44,17 @@ fn math(b: BuiltinFunction, x: Expr) -> Expr {
 fn needs_to_primitive(kind: Kind) -> bool {
     matches!(kind, Kind::Array | Kind::Object)
 }
+
+/// The timer argument conversion also has to supply an observable `valueOf`
+/// for a value whose source kind is not proven: `ToInt32` of a Dynamic value
+/// that turns out to be an object must reach its `valueOf`, and treating the
+/// whole Dynamic domain as NaN would silently convert such a handle to `0`
+/// (which `clearTimeout` would then apply to slot 0). The shared numeric
+/// DefaultValue helper already passes non-object tags through unchanged, so
+/// admitting it for Dynamic is exactly the ES5 ToNumber step.
+fn timer_needs_to_primitive(kind: Kind) -> bool {
+    needs_to_primitive(kind) || matches!(kind, Kind::Dynamic)
+}
 fn positive_zero(x: Expr) -> Expr {
     choose(eq(x.clone(), f(0.0)), f(0.0), x)
 }
@@ -144,7 +155,7 @@ impl Lowerer<'_> {
     ) -> Result<(u16, Vec<Stmt>), ParseError> {
         let line = self.line(span);
         let mut stmts = Vec::new();
-        let number = if needs_to_primitive(kind) && !self.in_dead_capability() {
+        let number = if timer_needs_to_primitive(kind) && !self.in_dead_capability() {
             let helper = self
                 .objects
                 .as_ref()

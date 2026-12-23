@@ -16,6 +16,30 @@
 //! receives, and re-enters the ordinary realm dispatch with a `null` receiver
 //! (`this === null`) and an empty argument vector.
 //!
+//! The captured carrier is what fixes the execution model: it is a VM-owned
+//! host resource (the B1 owned-array carrier), so the adapter can only run on
+//! the VM that created it. Compat therefore keeps the source VM alive and
+//! drives the stored adapter with `Vm::start_callable` after the script halts
+//! (`runtime::timer::Es5TimerBackend::drain`); Core's isolated
+//! `spawn_owned_callable_vm` builds a fresh resource table and would reject the
+//! captured handle before the callback body runs.
+//!
+//! The adapter also owns the callback's failure contract. The realm dispatch
+//! returns `Result<Completion, JsValue>`; a `throw` arrives as an `Ok` completion
+//! of kind `throw`, and a failed dispatch as `Err`. A callback root has no
+//! enclosing statement to carry that completion, so the adapter raises the
+//! realm's own fatal `uncaught JavaScript throw` host error for both cases —
+//! exactly what a throw at the script top level produces. The drain records
+//! that error against the slot and keeps running the remaining timers.
+//!
+//! Open boundary: the captured *values* are realm references, and the realm
+//! releases the script frame's records when the script halts. A drained
+//! callback whose record has since been re-generated fails the realm's
+//! `__compat_ref_read` generation assertion before its body runs; keeping a
+//! captured guest value valid across the script invocation needs a realm-side
+//! persistent root or adopt/retain operation that this frontend does not have
+//! yet (see `runtime::timer` and `tests/javascript_es5_timer_tests.rs`).
+//!
 //! The timer imports themselves are not part of the shared catalog. A source
 //! that never names a timer pays nothing; callers that admit these calls must
 //! compose [`crate::runtime::timer::extend_catalog`] into the catalog they
@@ -32,7 +56,7 @@ use vm::{BuiltinFunction as B, Expr as E, ParseError, Stmt as S, TypeSchema as T
 
 use super::super::lowerer::{Kind, Lowered, Lowerer};
 use super::super::representation as value;
-use super::object::{call as host_call, int, var};
+use super::object::{call as host_call, choose, eq, int, var};
 
 /// Reserved dispatch code for the published `setTimeout` function value.
 /// 375 is the first free private code above `performance.now` (374) and below
@@ -154,16 +178,19 @@ pub(crate) fn lower_set_timeout(
     let captured_callback = lower.slot(span)?;
     let captured_carrier = lower.slot(span)?;
     let adapter = lower.slot(span)?;
-    stmts.push(S::Let {
-        index: adapter,
-        declared_schema: Some(callable_schema()),
-        expr: E::Closure(ClosureExpr {
-            param_slots: vec![parameter],
-            capture_copies: vec![
-                (callback_slot, captured_callback),
-                (carrier, captured_carrier),
-            ],
-            body: Box::new(E::Call(
+    // The dispatch result is `Result<Completion, JsValue>`: an ordinary call
+    // whose completion record the call site ignores. A `throw` inside the
+    // callback must not vanish, because the callback is a *drain* root exactly
+    // like a script top level: the pinned reference reports an uncaught
+    // exception and keeps the timer table running. Both a failed dispatch
+    // (`Err`) and an `Ok` completion of kind `throw` therefore raise the
+    // realm's own fatal uncaught-throw host error, which the drain records
+    // against the slot and survives.
+    let uncaught = lower.uncaught_host;
+    let body = match uncaught {
+        Some(uncaught) => {
+            let identity = lower.helper_int_identity;
+            let call = E::Call(
                 dispatch,
                 Vec::new(),
                 vec![
@@ -174,7 +201,77 @@ pub(crate) fn lower_set_timeout(
                 ],
                 None,
                 None,
-            )),
+            );
+            let (raw, init) = lower.bind_typed(call, value::logical_result_schema(), span)?;
+            let ok_slot = lower.slot(span)?;
+            let err_slot = lower.slot(span)?;
+            let raise = || {
+                Lowerer::guest_call(uncaught, vec![E::String("uncaught JavaScript throw".into())])
+            };
+            let ok_arm = match identity {
+                Some(identity) => choose(
+                    eq(
+                        Lowerer::guest_call(identity, vec![value::field(ok_slot, "kind")]),
+                        int(value::COMPLETION_THROW),
+                    ),
+                    raise(),
+                    value::undefined(),
+                ),
+                None => raise(),
+            };
+            let err_arm = raise();
+            // The match is evaluated for its raise side effect and the
+            // scrutinee's own declared schema stays the closure body's result
+            // (a closure whose body is a bare `ResultMatch`/`IfElse` loses its
+            // schema and the host's `Callable{Bool->Unknown}` check rejects it).
+            E::Block {
+                stmts: vec![
+                    init,
+                    S::Expr {
+                        expr: E::ResultMatch {
+                            value: Box::new(var(raw)),
+                            value_slot: raw,
+                            ok_binding: Some(ok_slot),
+                            ok_expr: Box::new(ok_arm),
+                            err_binding: Some(err_slot),
+                            err_expr: Box::new(err_arm),
+                            scrutinee_schema: value::logical_result_schema(),
+                            span: lower.ir_span(span),
+                            semantic_id: None,
+                        },
+                        line,
+                    },
+                ],
+                expr: Box::new(var(raw)),
+            }
+        }
+        // Without the uncaught-throw adapter the realm cannot report a
+        // callback throw; the pinned `throw_error` entry is part of every ES5
+        // catalog this slice compiles against, so this is only a defensive
+        // fallback.
+        None => E::Call(
+            dispatch,
+            Vec::new(),
+            vec![
+                var(captured_carrier),
+                var(captured_callback),
+                value::null(),
+                empty_args(),
+            ],
+            None,
+            None,
+        ),
+    };
+    stmts.push(S::Let {
+        index: adapter,
+        declared_schema: Some(callable_schema()),
+        expr: E::Closure(ClosureExpr {
+            param_slots: vec![parameter],
+            capture_copies: vec![
+                (callback_slot, captured_callback),
+                (carrier, captured_carrier),
+            ],
+            body: Box::new(body),
         }),
         line,
     });

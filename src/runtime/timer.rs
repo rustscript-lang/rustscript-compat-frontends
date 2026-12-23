@@ -1,12 +1,12 @@
 //! ES5 `setTimeout` / `clearTimeout` owned host module and timer backend.
 //!
-//! Pinned MicroQuickJS exposes two globals: `setTimeout(delay, callback)` returns
-//! a live-timer slot `0..16` and raises `too many timers` once sixteen timers
-//! are live together, and `clearTimeout(handle)` silently accepts unknown or
-//! out-of-range handles. Both sides of that contract are *host* work: the guest
-//! only coerces the argument (`ToInt32`) in its own IR, and everything else —
-//! slot assignment, admission, cancellation, and the post-script drain — lives
-//! here in Compat.
+//! Pinned MicroQuickJS exposes two globals: `setTimeout(callback, delay)`
+//! returns a live-timer slot `0..16` and raises `too many timers` once sixteen
+//! timers are live together, and `clearTimeout(handle)` silently accepts
+//! unknown or out-of-range handles. Both sides of that contract are *host*
+//! work: the guest only coerces the argument (`ToInt32`) in its own IR, and
+//! everything else — slot assignment, admission, cancellation, and the
+//! post-script drain — lives here in Compat.
 //!
 //! The module is explicitly opt-in. It is not part of the shared runtime
 //! catalog: a program that never mentions `setTimeout` does not import it,
@@ -17,43 +17,65 @@
 //! Guest protocol:
 //!
 //! - `compat_timer::set_timeout(callback: Callable{Bool->Unknown} TakeOwned,
-//!   delay_ms: Int) -> Int` reserves the lowest free slot, hands the transferred
-//!   callback to [`vm::register_owned_timer`] (which owns the isolated callback
-//!   VM and its rollback contract), and returns the slot number. On any failure
-//!   the reservation is released, so a rejected registration never consumes a
-//!   slot. The argument order is the pinned MicroQuickJS one:
-//!   `setTimeout(callback, delay)`, callback first.
+//!   delay_ms: Int) -> Int` reserves the lowest free slot, records the
+//!   transferred callback in that slot, and returns the slot number. On any
+//!   failure the reservation is released and the callback is restored, so a
+//!   rejected registration never consumes a slot. The argument order is the
+//!   pinned MicroQuickJS one: `setTimeout(callback, delay)`, callback first,
+//!   which is also the order the guest lowerer emits.
 //! - `compat_timer::clear_timeout(slot: Int) -> Unit` cancels a live slot. An
 //!   unknown, already-cancelled, or out-of-range slot is a silent success, as
 //!   the pinned reference behaves.
 //!
-//! [`Es5TimerBackend`] owns every accepted [`vm::TimerRegistration`]; it is the
-//! sole admission authority (`max_pending == max_running == 16`), so the
+//! [`Es5TimerBackend`] owns every accepted registration **as the transferred
+//! callable value itself**, not as an isolated callback VM. This frontend's
+//! realm heap is a VM-owned host resource (the B1 owned-array carrier), and the
+//! adapter closure every call site emits captures that carrier, so a callback
+//! can only ever execute on the VM that created it: Core's
+//! `spawn_owned_callable_vm` builds a fresh resource table and would reject the
+//! captured handle with `resource_handle_wrong_table` before the body runs.
+//! The backend is the sole admission authority (`ES5_TIMER_SLOTS`), so the
 //! sixteenth-live cap is enforced atomically with the insertion. Slots are
 //! integers, not byte-offsets: `reserve()` picks the lowest free id in `0..16`,
-//! and `register()` binds the oldest outstanding reservation to the incoming
-//! registration.
+//! and the set_timeout handler binds the oldest outstanding reservation to the
+//! incoming callable.
 //!
-//! The drain is *not* part of [`vm::TimerBackend`]. Compat owns the process
-//! entrypoint, so after `vm::cli::run_with_args` returns it calls
-//! [`Es5TimerBackend::drain`], which pops slots ordered by `(due_ms, id)`,
-//! drives each callback through `OwnedTimerCallback::start(false)`, discards
-//! the result, and drops the slot. No wall-clock sleep is performed: every
-//! registered timer runs exactly once, in due order.
+//! The drain is *not* a `TimerBackend` implementation: it needs the halted
+//! source VM, so it is [`Es5TimerBackend::drain`], which takes `&mut Vm` and
+//! drives the stored adapter through the public `Vm::start_callable` entry
+//! point. Because the adapter is invoked on the VM that created it, the
+//! captured carrier handle and the callback's own realm bindings stay valid.
 //!
-//! A callback that fails is reported on stderr and also kept in a bounded
-//! diagnostic log with the slot it came from
-//! ([`Es5TimerBackend::callback_failures`]), so in-process callers can
-//! observe a failure without capturing the process-wide stderr stream.
+//! Drain semantics (the pinned reference's one round, without wall-clock
+//! sleeps):
 //!
-//! Boundary inherited from Core's owned-callback VM: this frontend's realm
-//! heap is a VM-owned host resource (the B1 owned-array carrier). A transferred
-//! ES5 callback captures that carrier, and `spawn_owned_callable_vm` creates a
-//! fresh resource table, so the callback VM rejects the handle with
-//! `resource_handle_wrong_table` before the body runs. The backend, slot table,
-//! admission, cancellation and drain are complete and correct; executing ES5
-//! callback bodies needs the realm to cross into the callback VM (a Core or
-//! frontend-representation change, not a timer-backend one).
+//! - Each step re-selects the *lowest* `(due_ms, id)` slot that is still live,
+//!   so a callback cannot drain twice and a slot cancelled from inside a
+//!   callback is skipped instead of firing.
+//! - A callback that registers another timer (`setTimeout` inside a callback)
+//!   is observed by the next step and runs in the *same* drain, in due order,
+//!   which is how the pinned reference's queue behaves.
+//! - Fuel is recharged before every callback, because the source run consumed
+//!   the script's budget; a callback therefore never fails for lack of fuel.
+//! - A callback failure is reported on stderr, recorded in a bounded diagnostic
+//!   log with the slot it came from ([`Es5TimerBackend::callback_failures`]),
+//!   and does not stop the rest of the drain.
+//!
+//! Boundary inherited from the realm representation (open): a stored callback
+//! holds a realm reference (`ref_slot` + `generation`) that the realm releases
+//! when the script frame ends, so a drained callback whose record was not
+//! reused runs and a callback whose record the realm has since re-generated
+//! fails the realm's own `__compat_ref_read` generation assertion
+//! (`host error: assertion failed`) before its body. Which callbacks survive
+//! depends on the realm allocator, not on the timer backend: the slot table,
+//! admission, cancellation, the drain order and the per-slot error reporting
+//! are complete and unit-tested on fixture IR (`timer_tests.rs`). Keeping a
+//! captured guest value valid across a script invocation needs a realm-side
+//! persistent root (or an adopt/retain operation); `Compat` has neither.
+//! A callback's *own* `throw` is reported correctly whenever its body does
+//! run: the emitted adapter raises the realm's fatal
+//! `uncaught JavaScript throw` host error, and the drain records it against
+//! the slot and continues.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,18 +88,25 @@ use vm::host_extension::{
 };
 use vm::{
     CallOutcome, CallReturn, HostFunctionSchema, HostOwnedAdapterFactory, HostOwnedFunction,
-    HostParamPassing, HostParamSchema, HostTypeSchema, OwnedHostCall, OwnedHostContext,
-    TimerBackend, TimerCallbackError, TimerConfig, TimerHostExt, TimerRegistration,
-    Value, Vm, VmError, VmResult, register_owned_timer,
+    HostParamPassing, HostParamSchema, HostTypeSchema, OwnedHostCall, OwnedHostContext, Value, Vm,
+    VmError, VmResult,
 };
 
 /// Live timer capacity of the pinned ES5 surface. Exactly sixteen handles may
 /// be live at once; the seventeenth live registration raises `too many timers`.
 pub const ES5_TIMER_SLOTS: usize = 16;
 
-/// The call argument carrying the transferred callback in both adapters.
+/// Fuel recharged before each drained callback.
+///
+/// The source run already spent the script's budget (and the CLI may have
+/// configured that budget at all), so a callback is given a fresh deterministic
+/// budget of its own instead of inheriting an exhausted one.
+pub const TIMER_CALLBACK_FUEL: u64 = 100_000_000;
+
+/// The call argument carrying the transferred callback in the adapter.
 /// Pinned MicroQuickJS `mqjs` (`setTimeout(callback, delay)`) puts the
-/// callback first and the delay second; `clearTimeout` takes the handle first.
+/// callback first and the delay second, and the guest lowerer emits exactly
+/// that order; `clearTimeout` takes the handle first.
 const TIMER_CALLBACK_ARG: usize = 0;
 /// The call argument carrying the millisecond delay.
 const TIMER_DELAY_ARG: usize = 1;
@@ -109,8 +138,7 @@ fn monotonic_millis() -> i64 {
 /// One callback failure recorded by the backend, in drain order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerCallbackFailure {
-    /// The slot the failing callback was drained from. `-1` marks a failure
-    /// reported outside a Compat drain round (the generic Core reporting path).
+    /// The slot the failing callback was drained from.
     pub slot: i32,
     pub message: String,
 }
@@ -126,7 +154,8 @@ struct Slot {
     /// Deadline on the monotonic registration clock. Draining orders by
     /// `(due_ms, id)`; there is no wall-clock wait.
     due_ms: i64,
-    callback: vm::OwnedTimerCallback,
+    /// The transferred adapter callable, still owned by the source VM.
+    callable: Value,
 }
 
 /// Mutable backend state, kept under one lock so admission, the slot table,
@@ -141,15 +170,15 @@ struct TimerState {
 
 /// Compat-owned timer backend for the ES5 two-function surface.
 ///
-/// Every accepted registration is held here, including its isolated callback
-/// VM, so the embedder can cancel by slot ([`Self::cancel`]) and drain after
-/// the source script returns ([`Self::drain`]).
+/// Every accepted registration is held here as its transferred adapter
+/// callable, so the embedder can cancel by slot ([`Self::cancel`]) and drain
+/// after the source script returns ([`Self::drain`]) on the source VM.
 pub struct Es5TimerBackend {
     state: Mutex<TimerState>,
     running: AtomicUsize,
     /// Bounded log of callback failures, in drain order.
     ///
-    /// stderr stays the reporting channel (`report_callback_error` always
+    /// stderr stays the reporting channel (`record_callback_failure` always
     /// writes it). This bounded copy exists so diagnostics and in-process
     /// tests can observe a callback failure — and which slot produced it —
     /// without capturing a process-wide stderr stream.
@@ -163,13 +192,6 @@ impl Default for Es5TimerBackend {
 }
 
 impl Es5TimerBackend {
-    /// Admission limits carried on every registration: the sixteen-slot ES5
-    /// cap, enforced atomically with insertion.
-    pub const CONFIG: TimerConfig = TimerConfig {
-        max_pending: ES5_TIMER_SLOTS,
-        max_running: ES5_TIMER_SLOTS,
-    };
-
     pub fn new() -> Self {
         Self {
             state: Mutex::new(TimerState::default()),
@@ -215,25 +237,57 @@ impl Es5TimerBackend {
         }
     }
 
+    /// Binds the reservation `id` to a live slot holding `callable`.
+    ///
+    /// The caller reserved `id` first, so a failure here can only come from a
+    /// slot that was already cancelled in between; the reservation is released
+    /// and `too many timers` is reported exactly as `reserve` does.
+    pub fn register(&self, id: i32, delay: Duration, callable: Value) -> VmResult<()> {
+        let mut state = self.lock();
+        let reserved = state
+            .reservations
+            .iter()
+            .position(|slot| *slot == id)
+            .map(|position| state.reservations.remove(position));
+        if reserved.is_none() {
+            return Err(VmError::HostError("too many timers".to_string()));
+        }
+        let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        state.live.push(Slot {
+            id,
+            due_ms: monotonic_millis().saturating_add(delay_ms),
+            callable,
+        });
+        Ok(())
+    }
+
     /// Cancels one slot. Unknown, out-of-range, and already-cancelled handles
     /// are silent successes (`Ok(false)`).
+    ///
+    /// A slot that a running callback cancels is removed here, and the drain
+    /// re-selects from the remaining live slots, so the cancelled callback
+    /// never fires.
     pub fn cancel(&self, id: i32) -> VmResult<bool> {
-        let removed = if (0..ES5_TIMER_SLOTS as i32).contains(&id) {
-            let mut state = self.lock();
-            state
-                .live
-                .iter()
-                .position(|slot| slot.id == id)
-                .map(|position| state.live.remove(position))
-        } else {
-            None
-        };
-        let Some(mut slot) = removed else {
+        if !(0..ES5_TIMER_SLOTS as i32).contains(&id) {
             return Ok(false);
-        };
-        slot.callback.cancel()?;
-        drop(slot);
-        Ok(true)
+        }
+        let mut state = self.lock();
+        let removed = state
+            .live
+            .iter()
+            .position(|slot| slot.id == id)
+            .map(|position| state.live.remove(position));
+        Ok(removed.is_some())
+    }
+
+    /// Number of slots still registered (live or waiting to be drained).
+    pub fn pending_count(&self) -> usize {
+        self.lock().live.len()
+    }
+
+    /// Number of callbacks the drain is currently executing.
+    pub fn running_count(&self) -> usize {
+        self.running.load(Ordering::Relaxed)
     }
 
     /// Snapshot of the bounded callback-failure log, in drain order.
@@ -266,81 +320,62 @@ impl Es5TimerBackend {
         eprintln!("compat timer callback error: {message}");
     }
 
-    /// Runs every live callback once, in `(due_ms, id)` order, then drops the
-    /// slots.
+    /// Removes and returns the live slot with the smallest `(due_ms, id)`.
     ///
-    /// The callback's `premature` flag is not observable through the ES5
-    /// adapter, so `false` is passed unconditionally. Every registered timer
-    /// runs exactly once; a callback failure is recorded against its slot id
-    /// and does not stop the rest of the drain.
-    pub fn drain(&self) {
-        let mut slots = {
-            let mut state = self.lock();
-            std::mem::take(&mut state.live)
-        };
-        if slots.is_empty() {
-            return;
-        }
-        slots.sort_by(|left, right| {
-            (left.due_ms, left.id)
-                .cmp(&(right.due_ms, right.id))
-        });
-        for mut slot in slots {
+    /// Selecting one slot at a time (instead of taking the whole queue up
+    /// front) is what makes cancellation and nested registration work inside
+    /// a drain: a slot the caller cancelled is no longer in `live`, and a timer
+    /// registered by a callback is already there when the next step looks.
+    fn next_due(&self) -> Option<Slot> {
+        let mut state = self.lock();
+        let position = state
+            .live
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, slot)| (slot.due_ms, slot.id))
+            .map(|(position, _)| position)?;
+        Some(state.live.remove(position))
+    }
+
+    /// Runs every live callback once, in `(due_ms, id)` order, with
+    /// [`TIMER_CALLBACK_FUEL`] recharged before each one.
+    ///
+    /// `machine` must be the halted source VM the callables were transferred
+    /// from: the adapter callable and its captured realm carrier belong to that
+    /// VM's resource table, so it is the only VM that can execute them, and
+    /// `Vm::start_callable` refuses a VM whose frames are still live. A script
+    /// that *failed* therefore never reaches this call: both product routes
+    /// report the error and stop before draining, so no callback of a failing
+    /// script runs.
+    pub fn drain(&self, machine: &mut Vm) {
+        self.drain_with_fuel(machine, TIMER_CALLBACK_FUEL);
+    }
+
+    /// [`Self::drain`] with an explicit per-callback fuel recharge.
+    pub fn drain_with_fuel(&self, machine: &mut Vm, fuel: u64) {
+        while let Some(slot) = self.next_due() {
+            machine.set_fuel(fuel);
             self.running.fetch_add(1, Ordering::Relaxed);
-            let outcome = slot.callback.start(false);
+            let outcome = machine.start_callable(slot.callable.clone(), &[Value::Bool(false)]);
             self.running.fetch_sub(1, Ordering::Relaxed);
             if let Err(error) = outcome {
-                self.record_callback_failure(slot.id, error.to_string());
+                // The rendered form carries the callback's source line, which
+                // is the only location a drained callback can be reported at.
+                let message = vm::render_vm_error(machine, &error);
+                self.record_callback_failure(slot.id, message);
             }
             drop(slot);
         }
     }
-}
 
-impl TimerBackend for Es5TimerBackend {
-    fn register(&self, registration: TimerRegistration) -> VmResult<()> {
+    /// Cancels every live slot and clears outstanding reservations.
+    ///
+    /// The stored callables are simply dropped: they belong to a VM, and a
+    /// shutdown VM releases them through the ordinary lifecycle.
+    pub fn shutdown(&self) -> VmResult<()> {
         let mut state = self.lock();
-        if state.live.len() >= ES5_TIMER_SLOTS || state.live.len() >= registration.max_pending {
-            return Err(VmError::HostError("too many timers".to_string()));
-        }
-        let id = state
-            .reservations
-            .pop_front()
-            .or_else(|| {
-                (0..ES5_TIMER_SLOTS as i32)
-                    .find(|id| !state.live.iter().any(|slot| slot.id == *id))
-            })
-            .ok_or_else(|| VmError::HostError("too many timers".to_string()))?;
-        let delay_ms = i64::try_from(registration.delay.as_millis()).unwrap_or(i64::MAX);
-        state.live.push(Slot {
-            id,
-            due_ms: monotonic_millis().saturating_add(delay_ms),
-            callback: registration.callback,
-        });
-        Ok(())
-    }
-
-    fn pending_count(&self) -> usize {
-        self.lock().live.len()
-    }
-
-    fn running_count(&self) -> usize {
-        self.running.load(Ordering::Relaxed)
-    }
-
-    fn report_callback_error(&self, error: TimerCallbackError) {
-        self.record_callback_failure(-1, error.error.to_string());
-    }
-
-    fn shutdown(&self) -> VmResult<()> {
-        let slots = {
-            let mut state = self.lock();
-            state.reservations.clear();
-            std::mem::take(&mut state.live)
-        };
-        for mut slot in slots {
-            slot.callback.cancel()?;
-        }
+        state.reservations.clear();
+        state.live.clear();
         Ok(())
     }
 }
@@ -364,16 +399,13 @@ impl Es5TimerHandle {
     }
 }
 
-/// Installs the Core timer runtime (state-only: the guest never calls
-/// `timer::*`) and the Compat handle for one VM.
+/// Installs the Compat [`Es5TimerHandle`] for one VM.
 ///
-/// `register_owned_timer` requires the installed [`vm::TimerHostState`],
-/// because that is where the admission limits and the backend come from.
-pub fn install_es5_timer_runtime(machine: &mut Vm, backend: Arc<Es5TimerBackend>) {
-    machine.install_timer_runtime(
-        Arc::clone(&backend) as Arc<dyn TimerBackend>,
-        Es5TimerBackend::CONFIG,
-    );
+/// The Core timer runtime is deliberately *not* installed: this backend owns
+/// its callables directly and executes them on the source VM, so no
+/// `TimerHostState`, no `max_pending` registration path, and no isolated
+/// callback VM is involved.
+pub fn install_es5_timer_backend(machine: &mut Vm, backend: Arc<Es5TimerBackend>) {
     machine
         .host_context()
         .set_module_state(Es5TimerHandle::new(backend));
@@ -415,9 +447,7 @@ fn clear_timeout_schema() -> HostFunctionSchema {
     .with_description("Cancels one ES5 timer slot; unknown handles are silent")
 }
 
-struct SetTimeout {
-    registry: vm::HostFunctionRegistry,
-}
+struct SetTimeout;
 
 impl HostOwnedFunction for SetTimeout {
     fn call(&mut self, call: &mut OwnedHostCall<'_>) -> VmResult<CallOutcome> {
@@ -430,20 +460,27 @@ impl HostOwnedFunction for SetTimeout {
         // past-due-means-due-now behavior instead of failing.
         let delay_ms = delay_ms.max(0);
         let backend = timer_backend(call)?;
-        let slot = backend.reserve()?;
-        let registration = register_owned_timer(
-            call,
-            &self.registry,
-            TIMER_CALLBACK_ARG,
-            Duration::from_millis(delay_ms as u64),
-            None,
-        );
-        match registration {
-            Ok(_) => Ok(CallOutcome::Return(CallReturn::one(Value::Int(
+        // The adapter callable is taken (not cloned) so the guest cannot keep
+        // a second reference to a callback the host now owns. Every failure
+        // after this point restores it exactly once.
+        let callback = call.take_arg(TIMER_CALLBACK_ARG)?;
+        if !matches!(callback, Value::Callable(_)) {
+            call.restore_arg(TIMER_CALLBACK_ARG, callback)?;
+            return Err(VmError::TypeMismatch("callable"));
+        }
+        let slot = match backend.reserve() {
+            Ok(slot) => slot,
+            Err(error) => {
+                call.restore_arg(TIMER_CALLBACK_ARG, callback)?;
+                return Err(error);
+            }
+        };
+        match backend.register(slot, Duration::from_millis(delay_ms as u64), callback.clone()) {
+            Ok(()) => Ok(CallOutcome::Return(CallReturn::one(Value::Int(
                 i64::from(slot),
             )))),
             Err(error) => {
-                backend.release(slot);
+                call.restore_arg(TIMER_CALLBACK_ARG, callback)?;
                 Err(error)
             }
         }
@@ -473,10 +510,8 @@ impl HostOwnedFunction for ClearTimeout {
 struct SetTimeoutFactory;
 
 impl HostOwnedAdapterFactory for SetTimeoutFactory {
-    fn create(&self, context: OwnedHostContext<'_>) -> Box<dyn HostOwnedFunction> {
-        Box::new(SetTimeout {
-            registry: context.registry().clone(),
-        })
+    fn create(&self, _context: OwnedHostContext<'_>) -> Box<dyn HostOwnedFunction> {
+        Box::new(SetTimeout)
     }
 }
 

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use vm::{HostFunctionRegistry, cli::CliHostServices};
 
 use super::array::OwnedArrayLimits;
-use super::timer::Es5TimerBackend;
 
 /// The accepted reference-array descriptor set installed into every fresh CLI
 /// registry: the shared array/owned-array/snapshot/scalar-math/Error adapters
@@ -136,63 +135,3 @@ pub fn typescript_reference_array_cli_host_services_with_limits(
 pub fn typescript_reference_array_cli_host_services() -> CliHostServices<'static> {
     typescript_reference_array_cli_host_services_with_limits(OwnedArrayLimits::default())
 }
-
-/// Exact effective catalog for the ES5 timer route: the shared
-/// reference-array catalog plus the two `compat_timer` signatures.
-///
-/// A source that never names a timer keeps the ordinary catalog: this is a
-/// different fingerprint and exists only for the demand-gated file route.
-pub fn es5_timer_cli_effective_catalog() -> Arc<vm::HostApiCatalog> {
-    super::timer::extend_catalog(&reference_array_cli_effective_catalog())
-}
-
-/// Compile options for a source that may mention `setTimeout` or
-/// `clearTimeout`.
-///
-/// The plugin list and catalog rules are the ordinary default ones; the only
-/// difference is the timer-extended catalog. `CliRuntime::compile_options` is
-/// a bare `fn()` with no source visibility, so the binary decides demand by
-/// scanning the file argument and selects between this and the untouched
-/// default (see `pd-vm-compat-run.rs`).
-pub fn es5_timer_compile_options() -> vm::CompileSourceFileOptions {
-    crate::compile_options_with_catalog(es5_timer_cli_effective_catalog())
-}
-
-/// CLI host services for one file-route VM that may use the ES5 timers.
-///
-/// Mirrors [`typescript_reference_array_cli_host_services_with_limits`]: the
-/// shared compiler catalog, a fresh registry per VM installing the accepted
-/// array/owned-array/snapshot/scalar-math/Error descriptors plus the
-/// `compat_timer` owned module, source capture certification, and per-VM
-/// initialization that installs the owned-array backend state, the state-only
-/// Core timer runtime, and the [`Es5TimerBackend`] handle the timer handlers
-/// read.
-///
-/// The passed backend is the one caller-visible post-run drain authority: the
-/// services object cannot express a post-run hook (`with_vm_init` runs before
-/// guest code and the VM is dropped inside `run_with_args`), so the process
-/// entrypoint drains the same `Arc` after the run returns. REPL entries share
-/// one backend for the process; the file route is the supported surface.
-pub fn es5_timer_cli_host_services(backend: Arc<Es5TimerBackend>) -> CliHostServices<'static> {
-    let catalog = es5_timer_cli_effective_catalog();
-    let registry_catalog = Arc::clone(&catalog);
-    let init_backend = Arc::clone(&backend);
-    CliHostServices::new(catalog, move || {
-        let mut registry = reference_array_host_registry(&registry_catalog)?;
-        super::timer::timer_host_module().install_from_catalog(&mut registry, &registry_catalog)?;
-        Ok(registry)
-    })
-    .with_capture_certification()
-    .with_vm_init(move |machine| {
-        crate::runtime::array::initialize_typescript_owned_arrays(
-            machine,
-            OwnedArrayLimits::default(),
-        )?;
-        super::timer::install_es5_timer_runtime(machine, Arc::clone(&init_backend));
-        Ok(())
-    })
-}
-
-#[cfg(test)]
-#[path = "cli_timer_tests.rs"]
-mod timer_tests;

@@ -4,8 +4,14 @@
 //! [`super::timer_host_module`] through a fixture catalog and a compiled
 //! fixture program, so slot assignment, admission, cancellation and the
 //! post-script drain are exercised through the real owned dispatch and the
-//! real `register_owned_timer` handoff. No guest JavaScript is needed: the
-//! fixture emits the exact IR the timer frontend slice emits.
+//! real `take_arg` handoff. No guest JavaScript is needed: the fixture emits
+//! the exact IR the timer frontend slice emits.
+//!
+//! The drain runs on the *source* VM (`drain(&mut machine)`), which is what
+//! lets a callback's captured realm carrier stay valid, and it re-selects the
+//! next due slot after every callback — so the `nested`/`cancel_target`
+//! fixture cases prove that a timer registered inside a callback runs in the
+//! same drain and that a slot cancelled inside a callback never fires.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,11 +19,10 @@ use vm::compiler::ir::ClosureExpr;
 use vm::{
     CallOutcome, CallReturn, Expr as E, FrontendIr, HostApiCatalog, HostFunction,
     HostFunctionRegistry, HostFunctionSchema, HostParamSchema, HostParamPassing, HostTypeSchema,
-    ParseError, SourcePlugin, Stmt as S, TimerBackend, TypeSchema as T, Value, Vm, VmError,
-    VmStatus,
+    ParseError, SourcePlugin, Stmt as S, TypeSchema as T, Value, Vm, VmError, VmStatus,
 };
 
-use super::{ES5_TIMER_SLOTS, Es5TimerBackend, extend_catalog, install_es5_timer_runtime, timer_host_module};
+use super::{ES5_TIMER_SLOTS, Es5TimerBackend, extend_catalog, install_es5_timer_backend, timer_host_module};
 
 const FIXTURE_ID: &str = "es5-timer-backend-fixture";
 
@@ -75,6 +80,14 @@ struct Fixture {
     /// Note the returned handle after each registration so slot assignment is
     /// observable in the fixture's own trace.
     note_handles: bool,
+    /// When set, the *first* registration's callback cancels this slot id
+    /// before running. Slot ids are the registration indices (lowest-free
+    /// assignment), so an `i32` literal is enough.
+    cancel_target: Option<i32>,
+    /// Timer the first registration's callback registers for itself. It is
+    /// emitted inside the callback body, so it proves the drain observes
+    /// registrations made while draining.
+    nested: Option<Registration>,
 }
 
 fn next_slot(ir: &mut FrontendIr) -> u16 {
@@ -121,7 +134,7 @@ impl SourcePlugin for Fixture {
         // An installed-but-unused import carries no resolved schema in the
         // compiled program, so only declare the canceller when the fixture
         // actually calls it.
-        let clear_timeout = if self.cancels.is_empty() {
+        let clear_timeout = if self.cancels.is_empty() && self.cancel_target.is_none() {
             0
         } else {
             context.install_host_function(&mut ir, "compat_timer::clear_timeout", 1)?
@@ -138,23 +151,98 @@ impl SourcePlugin for Fixture {
             .map(|_| next_slot(&mut ir))
             .collect();
         for (index, registration) in self.registrations.iter().enumerate() {
+            // The armed (first) registration can carry a callback body that
+            // cancels an already-live slot and registers a timer of its own.
+            // Both calls are emitted inside that closure, which is what makes
+            // them drain-time behaviour rather than script-time behaviour.
+            let mut extra_stmts: Vec<S> = Vec::new();
+            let mut body_stmts: Vec<S> = Vec::new();
+            let mut capture_copies: Vec<(u16, u16)> = Vec::new();
+            if index == 0 {
+                if let Some(target) = self.cancel_target {
+                    body_stmts.push(S::Expr {
+                        expr: E::Call(
+                            clear_timeout,
+                            vec![],
+                            vec![E::Int(i64::from(target))],
+                            None,
+                            None,
+                        ),
+                        line: 1,
+                    });
+                }
+                if let Some(nested) = &self.nested {
+                    let nested_callback = next_slot(&mut ir);
+                    let nested_captured = next_slot(&mut ir);
+                    let nested_parameter = next_slot(&mut ir);
+                    let nested_adapter = next_slot(&mut ir);
+                    extra_stmts.push(S::Let {
+                        index: nested_callback,
+                        declared_schema: Some(zero_args.clone()),
+                        expr: E::Closure(ClosureExpr {
+                            param_slots: vec![],
+                            capture_copies: vec![],
+                            body: Box::new(E::Call(
+                                note,
+                                vec![],
+                                vec![E::Int(nested.payload)],
+                                None,
+                                None,
+                            )),
+                        }),
+                        line: 1,
+                    });
+                    extra_stmts.push(S::Let {
+                        index: nested_adapter,
+                        declared_schema: Some(bool_arg.clone()),
+                        expr: E::Closure(ClosureExpr {
+                            param_slots: vec![nested_parameter],
+                            capture_copies: vec![(nested_callback, nested_captured)],
+                            body: Box::new(E::LocalCall(nested_captured, vec![], vec![], None)),
+                        }),
+                        line: 1,
+                    });
+                    let captured_adapter = next_slot(&mut ir);
+                    capture_copies.push((nested_adapter, captured_adapter));
+                    body_stmts.push(S::Expr {
+                        expr: E::Call(
+                            set_timeout,
+                            vec![],
+                            vec![E::Var(captured_adapter), E::Int(nested.delay_ms)],
+                            None,
+                            None,
+                        ),
+                        line: 1,
+                    });
+                }
+            }
+            ir.stmts.append(&mut extra_stmts);
             let callback = next_slot(&mut ir);
             let captured = next_slot(&mut ir);
             let parameter = next_slot(&mut ir);
             let adapter = next_slot(&mut ir);
+            let note_call = E::Call(
+                note,
+                vec![],
+                vec![E::Int(registration.payload)],
+                None,
+                None,
+            );
+            let body = if body_stmts.is_empty() {
+                note_call
+            } else {
+                E::Block {
+                    stmts: body_stmts,
+                    expr: Box::new(note_call),
+                }
+            };
             ir.stmts.push(S::Let {
                 index: callback,
                 declared_schema: Some(zero_args.clone()),
                 expr: E::Closure(ClosureExpr {
                     param_slots: vec![],
-                    capture_copies: vec![],
-                    body: Box::new(E::Call(
-                        note,
-                        vec![],
-                        vec![E::Int(registration.payload)],
-                        None,
-                        None,
-                    )),
+                    capture_copies,
+                    body: Box::new(body),
                 }),
                 line: 1,
             });
@@ -252,9 +340,15 @@ fn run_fixture(fixture: Fixture) -> (Arc<Es5TimerBackend>, Vec<i64>, Result<VmSt
     registry
         .bind_vm_cached(&mut machine)
         .expect("fixture adapters should bind");
-    install_es5_timer_runtime(&mut machine, Arc::clone(&backend));
+    install_es5_timer_backend(&mut machine, Arc::clone(&backend));
     let status = machine.run();
-    backend.drain();
+    // The product only drains a halted script (`run_javascript_es5_with_timers`
+    // and the CLI file route both stop before the drain when the run failed),
+    // and `Vm::start_callable` requires a halted VM, so an aborted fixture run
+    // leaves its registrations undrained exactly as the file route does.
+    if matches!(status, Ok(VmStatus::Halted)) {
+        backend.drain(&mut machine);
+    }
     let notes = notes.lock().unwrap().clone();
     (backend, notes, status)
 }
@@ -278,6 +372,8 @@ fn slots_are_lowest_free_and_drain_orders_by_due_time() {
         ],
         cancels: Vec::new(),
         note_handles: true,
+        cancel_target: None,
+        nested: None,
     });
     assert_eq!(status.expect("fixture halts"), VmStatus::Halted);
     // Registration-time notes record the returned handles, which are the
@@ -297,6 +393,8 @@ fn cancelled_slot_does_not_fire_and_unknown_handles_are_silent() {
         }],
         cancels: Vec::new(),
         note_handles: true,
+        cancel_target: None,
+        nested: None,
     };
     // After registration 0 (slot 0), cancel the live slot and two handles
     // that do not exist. Every `clearTimeout` returns Unit and none of them
@@ -321,6 +419,8 @@ fn seventeenth_live_timer_raises_too_many_timers() {
         registrations,
         cancels: Vec::new(),
         note_handles: true,
+        cancel_target: None,
+        nested: None,
     });
     let error = status.expect_err("the seventeenth live timer must fail");
     let message = format!("{error}");
@@ -328,11 +428,11 @@ fn seventeenth_live_timer_raises_too_many_timers() {
         message.contains("too many timers"),
         "unexpected error: {message}"
     );
-    // The first sixteen registrations succeeded and were still live when the
-    // script aborted; the drain then runs them once, in slot order.
-    assert_eq!(notes[..ES5_TIMER_SLOTS], (0..16).collect::<Vec<i64>>()[..]);
-    assert_eq!(notes[ES5_TIMER_SLOTS..], [1; ES5_TIMER_SLOTS][..]);
-    assert_eq!(backend.pending_count(), 0);
+    // The first sixteen registrations succeeded and are still live; the
+    // aborted script never reaches a drain (the product's failing-script path
+    // exits first), so only the handle notes exist.
+    assert_eq!(notes, (0..16).collect::<Vec<i64>>());
+    assert_eq!(backend.pending_count(), ES5_TIMER_SLOTS);
 }
 
 #[test]
@@ -347,9 +447,93 @@ fn drain_runs_same_deadline_timers_in_slot_order() {
         registrations,
         cancels: Vec::new(),
         note_handles: false,
+        cancel_target: None,
+        nested: None,
     });
     assert_eq!(status.expect("fixture halts"), VmStatus::Halted);
     assert_eq!(notes, vec![0, 1, 2, 3]);
+}
+
+/// A timer registered from inside a callback runs in the same drain, and a
+/// slot cancelled from inside a callback never fires.
+#[test]
+fn drain_honours_cancellation_and_nested_registration_from_a_callback() {
+    // Slots: A=0 (0 ms), B=1 (0 ms), C=2 (20 ms). A's callback cancels B and
+    // registers D at 0 ms; D's deadline is later than A's but earlier than
+    // C's 20 ms, so the drain order is A, D, C — B never runs.
+    let (backend, notes, status) = run_fixture(Fixture {
+        registrations: vec![
+            Registration {
+                delay_ms: 0,
+                payload: 10,
+            },
+            Registration {
+                delay_ms: 0,
+                payload: 20,
+            },
+            Registration {
+                delay_ms: 20,
+                payload: 30,
+            },
+        ],
+        cancels: Vec::new(),
+        note_handles: false,
+        cancel_target: Some(1),
+        nested: Some(Registration {
+            delay_ms: 0,
+            payload: 40,
+        }),
+    });
+    assert_eq!(status.expect("fixture halts"), VmStatus::Halted);
+    assert_eq!(notes, vec![10, 40, 30]);
+    assert_eq!(backend.pending_count(), 0);
+}
+
+/// `extend_catalog` adds exactly the two timer signatures and never drops a
+/// base function, so the timer catalog is a distinct fingerprint.
+#[test]
+fn timer_catalog_is_the_shared_catalog_plus_two_exact_signatures() {
+    let base = crate::runtime::cli::reference_array_cli_effective_catalog();
+    let timer = extend_catalog(&base);
+    assert_eq!(
+        timer.functions().len(),
+        base.functions().len() + 2,
+        "the timer catalog must add exactly the two timer signatures"
+    );
+    for function in base.functions() {
+        assert!(
+            timer.functions().contains(function),
+            "base function {} was dropped from the timer catalog",
+            function.name
+        );
+    }
+    for name in ["compat_timer::set_timeout", "compat_timer::clear_timeout"] {
+        assert_eq!(
+            timer.functions_named(name).len(),
+            1,
+            "{name} must be declared exactly once"
+        );
+    }
+    assert_ne!(timer.as_ref(), base.as_ref());
+}
+
+/// The timer module installs only from the extended catalog: the untouched
+/// base catalog has no timer signatures, so the install must be refused.
+#[test]
+fn timer_module_refuses_to_install_from_the_base_catalog() {
+    let timer_catalog = extend_catalog(&crate::runtime::cli::reference_array_cli_effective_catalog());
+    let mut registry = HostFunctionRegistry::new();
+    timer_host_module()
+        .install_from_catalog(&mut registry, &timer_catalog)
+        .expect("timer descriptors install from the timer catalog");
+    let base = crate::runtime::cli::reference_array_cli_effective_catalog();
+    let mut base_registry = HostFunctionRegistry::new();
+    assert!(
+        timer_host_module()
+            .install_from_catalog(&mut base_registry, &base)
+            .is_err(),
+        "the timer module must not install from the untouched base catalog"
+    );
 }
 
 #[test]
