@@ -381,6 +381,12 @@ pub(super) struct Lowerer<'a> {
     /// Saved and restored around nested source functions; absent on the
     /// heap-free scalar path, where no frame exists.
     pub(super) root_scope: Option<RootScope>,
+    /// First permanent-frame entry owned by the ES5 timer pin table, captured
+    /// right after the intrinsic bootstrap created the frame. `Some` whenever
+    /// either timer call is admitted (see `intrinsics::timer_pin_reserve`), so
+    /// a timer registration and cancellation address the same entries the
+    /// permanent frame was sized with. `None` for every timer-free source.
+    pub(super) timer_pin_base: Option<i64>,
     /// Flat indices of the private object/function helpers. Set on the
     /// realm path once appended; used by inline object/call lowering and
     /// by nested function bodies.
@@ -7931,6 +7937,7 @@ helper_construct: None,
         carrier_override: None,
         frame_override: None,
         root_scope: None,
+        timer_pin_base: None,
         helper_decode: None,
         helper_ref_get: None,
         helper_dispatch: None,
@@ -8486,6 +8493,7 @@ helper_construct: None,
         carrier_override: None,
         frame_override: None,
         root_scope: None,
+        timer_pin_base: None,
         helper_decode: None,
         helper_ref_get: None,
         helper_dispatch: None,
@@ -8943,6 +8951,12 @@ helper_construct: None,
             probe_span,
             &mut statements,
         )?);
+        if super::prelude::intrinsics::timer_pin_reserve(&lower) != 0 {
+            // The permanent frame was just created with the timer pin reserve;
+            // capture the first pin entry so registration/cancellation sites
+            // address exactly those entries.
+            lower.timer_pin_base = Some(super::prelude::intrinsics::timer_pin_base(&lower));
+        }
         if lower.globals.shared {
             lower.global_helpers = Some(super::prelude::global_binding::append(
                 &mut lower,

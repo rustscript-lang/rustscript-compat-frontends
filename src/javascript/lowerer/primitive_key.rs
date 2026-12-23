@@ -2017,6 +2017,7 @@ mod tests {
             carrier_override: None,
             frame_override: None,
             root_scope: None,
+            timer_pin_base: None,
             helper_decode: None,
             helper_ref_get: None,
             helper_dispatch: None,

@@ -245,7 +245,9 @@ fn assemble(machine: &mut vm::Vm) -> vm::VmResult<()> {
 // A callback is an adapter closure that captured this VM's realm carrier, and
 // the carrier is a VM-owned host resource, so the drain cannot use Core's
 // isolated callback VM: it drives the stored adapter through `Vm::start_callable`
-// on the source VM (see `runtime::timer`).
+// on the source VM (see `runtime::timer`). Each registration also pins the
+// captured callback record in the realm's permanent frame, so the guest
+// references stay generation-valid across collections and across Halt.
 //
 // `run_javascript_es5_timer_file` is the process entrypoint's timer route. It
 // owns the compile/run/drain sequence because `vm::cli::run_with_args` drops

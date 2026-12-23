@@ -32,13 +32,14 @@
 //! exactly what a throw at the script top level produces. The drain records
 //! that error against the slot and keeps running the remaining timers.
 //!
-//! Open boundary: the captured *values* are realm references, and the realm
-//! releases the script frame's records when the script halts. A drained
-//! callback whose record has since been re-generated fails the realm's
-//! `__compat_ref_read` generation assertion before its body runs; keeping a
-//! captured guest value valid across the script invocation needs a realm-side
-//! persistent root or adopt/retain operation that this frontend does not have
-//! yet (see `runtime::timer` and `tests/javascript_es5_timer_tests.rs`).
+//! Open boundary: none. The captured *values* are realm references, and the
+//! realm collector cannot see a Core adapter's captures, so every admitted
+//! registration pins the transferred callback record in the permanent bottom
+//! intrinsic frame (`pin_callback`), and `clearTimeout` drops that pin for a
+//! released slot. The permanent frame is released only by owner teardown, so
+//! a drained callback's `ref_slot`/`generation` pair is still current after
+//! collections, after the registering activation's frame has left, and after
+//! the script halts.
 //!
 //! The timer imports themselves are not part of the shared catalog. A source
 //! that never names a timer pays nothing; callers that admit these calls must
@@ -54,9 +55,15 @@ use swc_ecma_ast as ast;
 use vm::compiler::ir::ClosureExpr;
 use vm::{BuiltinFunction as B, Expr as E, ParseError, Stmt as S, TypeSchema as T};
 
+use super::super::heap as layout;
 use super::super::lowerer::{Kind, Lowered, Lowerer};
 use super::super::representation as value;
+use super::heap::{decode_int_call, read_cell};
 use super::object::{call as host_call, choose, eq, int, var};
+
+/// The permanent-frame entry count reserved for ES5 timer pins must exactly
+/// match the live timer slot ceiling: one pin per live slot.
+const _: () = assert!(layout::TIMER_PIN_ENTRIES as usize == crate::runtime::timer::ES5_TIMER_SLOTS);
 
 /// Reserved dispatch code for the published `setTimeout` function value.
 /// 375 is the first free private code above `performance.now` (374) and below
@@ -90,6 +97,165 @@ fn empty_args() -> E {
     )
 }
 
+/// Read the permanent bottom root frame created by the intrinsic bootstrap.
+///
+/// The frame address lives in the realm header, so any activation — the
+/// script itself or a source function body running as a drained callback —
+/// can address the same frame without threading a frame slot through the
+/// call chain. Returns the `(frame_num, frame)` slots after emitting the
+/// read and decode.
+fn intrinsic_frame_slots(
+    lower: &mut Lowerer<'_>,
+    carrier: u16,
+    span: swc_common::Span,
+    line: u32,
+    stmts: &mut Vec<S>,
+) -> Result<(u16, u16), ParseError> {
+    let heap = lower.heap_ref(span)?;
+    let helper_read = heap.helper_read;
+    let decode = lower
+        .helper_decode
+        .ok_or_else(|| lower.error(span, "ES5 timer pin requires the realm Int decoder"))?;
+    let frame_num = lower.slot(span)?;
+    let frame = lower.slot(span)?;
+    stmts.push(S::Let {
+        index: frame_num,
+        declared_schema: Some(T::Number),
+        expr: read_cell(
+            helper_read,
+            carrier,
+            E::Int(super::super::heap::HDR_INTRINSIC_FRAME),
+        ),
+        line,
+    });
+    stmts.push(S::Let {
+        index: frame,
+        declared_schema: Some(T::Int),
+        expr: decode_int_call(decode, var(frame_num)),
+        line,
+    });
+    Ok((frame_num, frame))
+}
+
+/// Pin one transferred ES5 callback's realm reference in the permanent
+/// intrinsic frame, at `timer_pin_base + slot`.
+///
+/// A registered callback is a guest function record (`ref_slot` +
+/// `generation`) held by a Core adapter value inside the timer host, and the
+/// realm collector cannot see that Core value. Without this pin the record's
+/// root entry (published for the call expression and released right after
+/// the registration) is the only protection, so any later collection could
+/// free and reuse the row; the drain would then fail the realm's
+/// `__compat_ref_read` generation check before a callback body ran. The
+/// permanent frame is never popped (owner teardown releases it), so the pin
+/// keeps every captured record valid through the drain, including records
+/// registered by a callback whose own activation frame has already left.
+fn pin_callback(
+    lower: &mut Lowerer<'_>,
+    carrier: u16,
+    handle: u16,
+    callback: u16,
+    span: swc_common::Span,
+    line: u32,
+    stmts: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let base = lower
+        .timer_pin_base
+        .ok_or_else(|| lower.error(span, "setTimeout requires the ES5 timer pin reserve"))?;
+    let heap = lower.heap_ref(span)?.helpers;
+    let (_frame_num, frame) = intrinsic_frame_slots(lower, carrier, span, line, stmts)?;
+    let ack = lower.slot(span)?;
+    stmts.push(S::Let {
+        index: ack,
+        declared_schema: Some(T::Int),
+        expr: Lowerer::guest_call(
+            heap.root_write,
+            vec![
+                var(carrier),
+                var(frame),
+                E::Add(Box::new(E::Int(base)), Box::new(var(handle))),
+                var(callback),
+            ],
+        ),
+        line,
+    });
+    Ok(())
+}
+
+/// Drop the pin for one cancelled slot. Slot handles outside `0..16` are the
+/// pinned reference's silent no-op, so the clear runs only inside that exact
+/// domain; an empty entry is cleared harmlessly when the slot was never
+/// pinned. The host call itself already decided the cancellation, so this is
+/// unconditional cleanup of a released slot, not a second cancellation.
+fn unpin_callback(
+    lower: &mut Lowerer<'_>,
+    carrier: u16,
+    handle: u16,
+    span: swc_common::Span,
+    line: u32,
+    stmts: &mut Vec<S>,
+) -> Result<(), ParseError> {
+    let base = lower
+        .timer_pin_base
+        .ok_or_else(|| lower.error(span, "clearTimeout requires the ES5 timer pin reserve"))?;
+    let heap = lower.heap_ref(span)?.helpers;
+    let frame_num = lower.slot(span)?;
+    let frame = lower.slot(span)?;
+    let ack = lower.slot(span)?;
+    let helper_read = lower.heap_ref(span)?.helper_read;
+    let decode = lower
+        .helper_decode
+        .ok_or_else(|| lower.error(span, "clearTimeout requires the realm Int decoder"))?;
+    let slot = var(handle);
+    let in_range = E::And(
+        Box::new(E::Not(Box::new(E::Lt(
+            Box::new(slot.clone()),
+            Box::new(int(0)),
+        )))),
+        Box::new(E::Lt(
+            Box::new(slot.clone()),
+            Box::new(int(layout::TIMER_PIN_ENTRIES)),
+        )),
+    );
+    stmts.push(S::IfElse {
+        condition: in_range,
+        then_branch: vec![
+            S::Let {
+                index: frame_num,
+                declared_schema: Some(T::Number),
+                expr: read_cell(
+                    helper_read,
+                    carrier,
+                    E::Int(super::super::heap::HDR_INTRINSIC_FRAME),
+                ),
+                line,
+            },
+            S::Let {
+                index: frame,
+                declared_schema: Some(T::Int),
+                expr: decode_int_call(decode, var(frame_num)),
+                line,
+            },
+            S::Let {
+                index: ack,
+                declared_schema: Some(T::Int),
+                expr: Lowerer::guest_call(
+                    heap.root_clear,
+                    vec![
+                        var(carrier),
+                        var(frame),
+                        E::Add(Box::new(E::Int(base)), Box::new(slot)),
+                    ],
+                ),
+                line,
+            },
+        ],
+        else_branch: Vec::new(),
+        line,
+    });
+    Ok(())
+}
+
 /// Lower one admitted `setTimeout(callback, delay, ...)` call.
 ///
 /// Pinned MicroQuickJS takes the callback first and the delay second
@@ -103,7 +269,8 @@ fn empty_args() -> E {
 ///
 /// Emits, in guest order: the callback evaluation, the delay evaluation and
 /// its conversion, any extra actuals, the adapter closure, the owned import
-/// call, and the `Int`-handle → guest `NUMBER` wrap.
+/// call, the callback pin in the permanent frame, and the `Int`-handle -> guest
+/// `NUMBER` wrap.
 pub(crate) fn lower_set_timeout(
     lower: &mut Lowerer<'_>,
     call: &ast::CallExpr,
@@ -288,6 +455,19 @@ pub(crate) fn lower_set_timeout(
         ),
         line,
     });
+    // The registration succeeded; pin the transferred callback record into
+    // the permanent frame before the enclosing statement releases its temp
+    // root. The pin is what keeps the record's slot/generation valid across
+    // any later collection and across the post-Halt drain.
+    pin_callback(
+        lower,
+        carrier,
+        handle,
+        callback_slot,
+        span,
+        line,
+        &mut stmts,
+    )?;
     let result = value::number(Lowerer::as_number(var(handle)));
     // Keep the conversion/closure statements inside one expression block: an
     // expression lowering has no statement channel of its own.
@@ -321,9 +501,10 @@ pub(crate) fn lower_clear_timeout(
     let host = lower
         .clear_timeout_host
         .ok_or_else(|| lower.error(span, "clearTimeout requires the approved catalog"))?;
+    let carrier = lower.active_carrier(span)?;
     let mut owned = Vec::new();
     let mut stmts = Vec::new();
-    let handle_argument = match call.args.first() {
+    let (handle_int, handle_argument) = match call.args.first() {
         Some(argument) => {
             let argument = lower.expr(&argument.expr)?;
             owned = argument.owned_roots;
@@ -349,16 +530,29 @@ pub(crate) fn lower_clear_timeout(
             }
             let (handle_int, mut convert) = lower.es5_to_int32_signed(slot, kind, span)?;
             stmts.append(&mut convert);
-            var(handle_int)
+            (handle_int, var(handle_int))
         }
         // Pinned `clearTimeout()` reads `argv[0]` as undefined; `ToInt32`
         // of undefined is zero, so the call cancels slot 0.
-        None => int(0),
+        None => {
+            let handle_int = lower.slot(span)?;
+            stmts.push(S::Let {
+                index: handle_int,
+                declared_schema: Some(T::Int),
+                expr: int(0),
+                line,
+            });
+            (handle_int, var(handle_int))
+        }
     };
     stmts.push(S::Expr {
         expr: host_call(host, vec![handle_argument]),
         line,
     });
+    // The host call cancelled (or silently ignored) the handle; drop the
+    // permanent-frame pin for a slot the host released. Out-of-range handles
+    // never reach a pin entry, which matches the pinned silent no-op.
+    unpin_callback(lower, carrier, handle_int, span, line, &mut stmts)?;
     Ok(Lowered {
         expr: E::Block {
             stmts,

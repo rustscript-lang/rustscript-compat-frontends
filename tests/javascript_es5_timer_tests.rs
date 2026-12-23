@@ -12,7 +12,7 @@
 //! per program in a debug build), so each test compiles as few programs as it
 //! can and the multi-case scripts are deliberate.
 //!
-//! Callback execution model (implemented, with one blocked boundary):
+//! Callback execution model:
 //! - A callback runs after the script, on the *source* VM, through
 //!   `Vm::start_callable` on the adapter closure the call site emitted, with
 //!   fuel recharged before every callback. Core's isolated
@@ -28,32 +28,18 @@
 //!   error when the callback's dispatch completes with a `throw`, so a throwing
 //!   callback is reported against its slot instead of vanishing.
 //!
-//! BLOCKED BOUNDARY (callback bodies do not reliably execute yet): the realm
-//! releases the script frame's value records when the script halts, so the
-//! `ref_slot`/`generation` pair a stored callback (or its adapter's captured
-//! carrier) was minted with is stale by the time `Vm::start_callable` runs it.
-//! The realm's own reference read then fails its generation assertion:
-//!
-//! ```text
-//! compat timer callback error: runtime error: host error: assertion failed
-//! at ip 42018 (line 1)
-//! ```
-//!
-//! The failing instruction pair is `ldloc / ceq / call builtin assert/1` inside
-//! `__compat_ref_read` (`ScriptFunction(11)`, arity 3) — the generation check.
-//! Which callbacks survive depends on the realm allocator: in one probe
-//! (`setTimeout(function(){},0); setTimeout(function(){print(...)},0); ...`)
-//! slots 0, 1 and 2 asserted while slots 3 and 4 ran to completion, so the
-//! failure is not a per-body property but a stale-reference property. Keeping a
-//! captured guest value valid across the script invocation needs a realm-side
-//! persistent root (or an "adopt/retain" operation); `Compat` has neither
-//! today. The tests below therefore assert exactly what is observable without
-//! that seam: slot assignment, admission, the seventeenth-live error, the
-//! guest-side `ToInt32` (including the Dynamic-handle case), `clearTimeout`
-//! returning `undefined`, and the drain's re-selection semantics through the
-//! fixture unit tests. Callback-body assertions (`this === null`, `print`,
-//! ordered firing, nested timers) are recorded as ignored tests with this exact
-//! blocker.
+//! Realm-reference lifetime: a transferred callback is a guest function
+//! record (`ref_slot` + `generation`) that the timer host holds inside a Core
+//! adapter value. The realm collector cannot see that Core value, and the
+//! call expression's own root entry is released right after registration, so
+//! each registration pins the record in the permanent bottom intrinsic frame
+//! at `timer_pin_base + slot` (`prelude::timer::pin_callback`). The permanent
+//! frame is never popped before owner teardown, so the slot/generation stays
+//! current through collections and through the post-Halt drain, including
+//! callbacks registered by a callback whose activation frame has already
+//! left. `clearTimeout` for a slot inside `0..16` drops the pin; out-of-range
+//! handles clear nothing (the pinned silent no-op). A forced `gc()` between
+//! registration and drain therefore cannot invalidate a pending callback.
 //!
 //! Remaining pinned-behavior boundaries:
 //! - `setTimeout()` with no callback is a runtime `TypeError` in the pinned
@@ -87,10 +73,6 @@ const STACK: usize = 33_554_432;
 /// The realm's fatal throw text, carried inside the recorded
 /// `VmError::HostError` rendering (`host error: uncaught JavaScript throw`).
 const UNCAUGHT_THROW: &str = "uncaught JavaScript throw";
-
-/// The internal failure that blocks a drained callback body: the realm's
-/// reference generation check inside `__compat_ref_read`.
-const STALE_REFERENCE_ASSERT: &str = "host error: assertion failed";
 
 struct TimerTestRun {
     output: String,
@@ -159,7 +141,8 @@ fn sixteen_slots_are_lowest_free_and_drained_in_order() {
     // catchable through this frontend's `try/catch`; see the module header),
     // so the ceiling is asserted by the separate test below. Slot assignment is
     // observable in the script's own `handles` line; the per-slot `cb<n>`
-    // lines depend on callback bodies and are covered by the ignored test.
+    // lines depend on callback bodies and are asserted by
+    // `sixteen_callbacks_run_bodies_in_slot_order`.
     let slots = run(
         "\
          function probe(n) { return function () { print('cb' + n); }; }\
@@ -178,7 +161,6 @@ fn sixteen_slots_are_lowest_free_and_drained_in_order() {
 }
 
 #[test]
-#[ignore = "blocked: a captured realm reference (ref_slot/generation) is stale once the script frame ends, so __compat_ref_read asserts inside Vm::start_callable"]
 fn sixteen_callbacks_run_bodies_in_slot_order() {
     let slots = run(
         "\
@@ -244,20 +226,29 @@ fn delay_and_extra_arguments_follow_the_pinned_evaluation_order() {
 }
 
 #[test]
-#[ignore = "blocked: a captured realm reference (ref_slot/generation) is stale once the script frame ends, so __compat_ref_read asserts inside Vm::start_callable"]
 fn delay_and_extra_arguments_order_the_drained_callbacks() {
+    // `valueOf` returns 1000.9 and the delay truncates to 1000 ms; the other
+    // two registrations are past-due (negative clamps to zero, a missing delay
+    // is zero), so they run first. 1000 ms keeps that order a property of the
+    // scheduler even when a loaded machine makes registration cost tens of
+    // milliseconds.
     let run = run(
         "\
          var order = '';\
-         var d = { valueOf: function () { order = order + 'V'; return 30.9; }, toString: function () { order = order + 'S'; return '7'; } };\
-         setTimeout(function () { print('due30'); }, d, (order = order + 'E'));\
+         var d = { valueOf: function () { order = order + 'V'; return 1000.9; }, toString: function () { order = order + 'S'; return '7'; } };\
+         setTimeout(function () { print('due1000'); }, d, (order = order + 'E'));\
          print('order=' + order);\
          setTimeout(function () { print('neg'); }, -3.7);\
          setTimeout(function () { print('missing'); });\
          order === 'EV';"
             .to_string(),
     );
-    assert_eq!(run.output, "order=EV\nneg\nmissing\ndue30\n", "{:?}", run.output);
+    assert_eq!(
+        run.output,
+        "order=EV\nneg\nmissing\ndue1000\n",
+        "{:?}",
+        run.output
+    );
     assert!(run.failures.is_empty(), "{:?}", run.failures);
 }
 
@@ -274,7 +265,7 @@ fn clear_timeout_is_undefined_silent_and_sign_exact() {
     //   extra actual evaluates and ignores it.
     //
     // Every slot/handle/undefined fact here is produced by the script; the
-    // "which callbacks fired" half is the ignored test below.
+    // "which callbacks fired" half is asserted by the sibling test below.
     let run = run(
         "\
          var h0 = setTimeout(function () { print('f0'); }, 0);\
@@ -308,7 +299,6 @@ fn clear_timeout_is_undefined_silent_and_sign_exact() {
 }
 
 #[test]
-#[ignore = "blocked: a captured realm reference (ref_slot/generation) is stale once the script frame ends, so __compat_ref_read asserts inside Vm::start_callable"]
 fn clear_timeout_writes_let_only_the_uncleared_slots_fire() {
     let run = run(
         "\
@@ -372,7 +362,6 @@ fn clear_timeout_coerces_a_dynamic_handle_through_value_of() {
 }
 
 #[test]
-#[ignore = "blocked: a captured realm reference (ref_slot/generation) is stale once the script frame ends, so __compat_ref_read asserts inside Vm::start_callable"]
 fn dynamic_handle_does_not_cancel_a_live_slot() {
     let run = run(
         "\
@@ -388,10 +377,9 @@ fn dynamic_handle_does_not_cancel_a_live_slot() {
 }
 
 #[test]
-#[ignore = "blocked: a captured realm reference (ref_slot/generation) is stale once the script frame ends, so __compat_ref_read asserts inside Vm::start_callable"]
 fn callbacks_run_after_the_script_with_null_this() {
-    // Slot 0 is a late (30 ms) callback that must be cancelled from inside the
-    // slot 1 probe callback. Slot 1 runs first and, only when `this === null`,
+    // Slot 0 is a late (300 ms) callback that must be cancelled from inside
+    // the slot 1 probe callback. Slot 1 runs first and, only when `this === null`,
     // clears slot 0 with a nested `clearTimeout` before throwing its own
     // identifiable error.
     //
@@ -404,7 +392,7 @@ fn callbacks_run_after_the_script_with_null_this() {
     // as the receiver for strict and sloppy callbacks alike.
     let run = run(
         "\
-         var later = setTimeout(function () { throw new Error('late callback ran'); }, 30);\
+         var later = setTimeout(function () { throw new Error('late callback ran'); }, 300);\
          setTimeout(function () { 'use strict'; var self = this; if (self === null) { clearTimeout(later); } throw new Error('this probe ran'); }, 0);\
          print('script');\
          'ok';"
@@ -420,29 +408,38 @@ fn callbacks_run_after_the_script_with_null_this() {
 }
 
 #[test]
-#[ignore = "blocked: a captured realm reference (ref_slot/generation) is stale once the script frame ends, so __compat_ref_read asserts inside Vm::start_callable"]
 fn drain_runs_uncleared_timers_in_due_order_after_the_script() {
-    // Due order: slot 1 (10 ms), slot 2 (20 ms), slot 0 (30 ms).
+    // Due order: slot 1 (500 ms), slot 2 (1000 ms), slot 0 (1500 ms). The
+    // delays are spaced widely on purpose: due time is `registration_time +
+    // delay` (the pinned reference schedules from each call), so a debug-build
+    // registration costs milliseconds and tight 10/20/30 delays can
+    // legitimately reorder. Wide spacing keeps the asserted order a property of
+    // the scheduler, not of registration cost.
     let run = run("\
-         setTimeout(function () { print('due30'); }, 30);\
-         setTimeout(function () { print('due10'); }, 10);\
-         setTimeout(function () { print('due20'); }, 20);\
+         setTimeout(function () { print('due1500'); }, 1500);\
+         setTimeout(function () { print('due500'); }, 500);\
+         setTimeout(function () { print('due1000'); }, 1000);\
          print('script');\
          'ok';"
         .to_string());
-    assert_eq!(run.output, "script\ndue10\ndue20\ndue30\n", "{:?}", run.output);
+    assert_eq!(
+        run.output,
+        "script\ndue500\ndue1000\ndue1500\n",
+        "{:?}",
+        run.output
+    );
     assert!(run.failures.is_empty(), "{:?}", run.failures);
 }
 
 #[test]
-#[ignore = "blocked: a captured realm reference (ref_slot/generation) is stale once the script frame ends, so __compat_ref_read asserts inside Vm::start_callable"]
 fn nested_timers_register_and_run_in_the_same_drain() {
     // Slot 1 (50 ms) registers a nested timer before printing. The drain
     // released slot 1 when it started that callback, so the nested
-    // registration takes slot 1 back and runs next, before slots 3 (120 ms), 2
-    // (200 ms) and 0 (300 ms). Slot 3 throws in the middle of the round: the
+    // registration takes slot 1 back and runs next, before slots 2 (200 ms),
+    // 0 (300 ms) and 3 (1000 ms). Slot 3 throws at the end of the round: the
     // drain records it and keeps going, which is why due200 and due300 still
-    // print.
+    // print. The wide 1000 ms slot keeps the nested-vs-slot-3 order stable
+    // even when a loaded machine delays the drain start.
     //
     // `runtime::timer::timer_tests` already proves this re-selection on fixture
     // IR (`drain_honours_cancellation_and_nested_registration_from_a_callback`);
@@ -452,7 +449,7 @@ fn nested_timers_register_and_run_in_the_same_drain() {
          setTimeout(function () { print('due300'); }, 300);\
          setTimeout(function () { setTimeout(function () { print('nested'); }, 0); print('due50'); }, 50);\
          setTimeout(function () { print('due200'); }, 200);\
-         setTimeout(function () { throw new Error('boom'); }, 120);\
+         setTimeout(function () { throw new Error('boom'); }, 1000);\
          print('script');\
          'ok';"
             .to_string(),
@@ -517,11 +514,13 @@ fn timer_catalog_keeps_the_global_for_in_prefix_byte_identical() {
 fn binary_file_route_drains_after_vm_halted() {
     use std::process::Command;
 
-    // The route must not regress silently: script print, then Core's halt
-    // lines, then the drained callback's own print — a route that registered
-    // the timer but never drained prints no callback line, and one that
-    // drained before halting prints it too early. This assertion is duplicated
-    // from the in-process shape on purpose.
+    // The route must not regress silently: script print, then the Compat
+    // route's own `vm halted` / `stack:` lines, then the drained callback's
+    // print. The pinned reference has no halt line at all, so the relative
+    // order to assert here is "script before the route's halt marker, callback
+    // after it"; a route that registered the timer but never drained prints no
+    // callback line, and one that drained before halting prints it too early.
+    // This assertion is duplicated from the in-process shape on purpose.
     let dir = std::env::temp_dir().join("pd-vm-compat-timer-binary");
     std::fs::create_dir_all(&dir).expect("binary fixture dir");
     let path = dir.join("timer-entry.js");
@@ -572,29 +571,55 @@ fn timer_order_matches_pinned_mqjs() {
     assert_eq!(ours.output, expected);
 }
 
-/// The blocked boundary must stay visible: this test proves the assertion is
-/// the realm's reference generation check and not a timer-backend defect.
+/// A forced collection between registration and drain must not invalidate a
+/// pending callback: every registration pins its record in the permanent
+/// frame, so the collector keeps the row (and its `generation`) alive even
+/// though only the Core adapter value references it.
 #[test]
-#[ignore = "blocked: a captured realm reference (ref_slot/generation) is stale once the script frame ends, so __compat_ref_read asserts inside Vm::start_callable"]
-fn blocked_boundary_is_the_realm_reference_check() {
+fn forced_collections_do_not_invalidate_registered_callbacks() {
     let run = run(
         "\
-         setTimeout(function () {}, 0);\
-         setTimeout(function () { print('p1'); }, 0);\
-         setTimeout(function () { var x = 1; }, 0);\
-         setTimeout(function () { print('p3'); }, 0);\
-         setTimeout(function () { throw new Error('boom'); }, 0);\
+         var a = setTimeout(function () { print('a'); }, 0);\
+         gc();\
+         setTimeout(function () { print('b'); }, 0);\
+         gc();\
+         gc();\
          print('s');\
          'ok';"
             .to_string(),
     );
-    assert_eq!(run.output, "s\np3\n");
-    for failure in &run.failures {
-        assert!(
-            failure.message.contains(STALE_REFERENCE_ASSERT)
-                || failure.message.contains(UNCAUGHT_THROW),
-            "{:?}",
-            failure.message
-        );
-    }
+    assert_eq!(run.output, "s\na\nb\n", "{:?}", run.output);
+    assert!(run.failures.is_empty(), "{:?}", run.failures);
+    assert_eq!(run.pending_after_drain, 0);
+    assert_eq!(
+        field(run.completion.as_ref().unwrap(), "tag"),
+        Value::Int(4)
+    );
+}
+
+/// The drain must also survive a record registered from *inside* a callback
+/// whose own activation frame has already left. Slot 1 registers two nested
+/// callbacks and returns; a forced collection then runs before the nested
+/// adapters are drained, and both must still be generation-valid.
+#[test]
+fn nested_registration_survives_collection_after_the_registering_frame() {
+    let run = run(
+        "\
+         setTimeout(function () {\
+           setTimeout(function () { print('n1'); }, 0);\
+           setTimeout(function () { print('n2'); }, 1);\
+           gc();\
+           print('outer');\
+         }, 0);\
+         print('s');\
+         'ok';"
+            .to_string(),
+    );
+    assert_eq!(
+        run.output,
+        "s\nouter\nn1\nn2\n",
+        "{:?}",
+        run.output
+    );
+    assert!(run.failures.is_empty(), "{:?}", run.failures);
 }

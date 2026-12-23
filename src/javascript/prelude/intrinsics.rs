@@ -1478,6 +1478,13 @@ pub(crate) fn split_fallback_template_root(lower: &Lowerer<'_>) -> i64 {
 }
 
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
+    public_root_capacity(lower) + timer_pin_reserve(lower)
+}
+
+/// Capacity of the permanent bottom root frame before the ES5 timer pin
+/// reserve. Every intrinsic root index is below this value, so a source that
+/// never calls a timer keeps the exact previous permanent frame.
+fn public_root_capacity(lower: &Lowerer<'_>) -> i64 {
     let base = global_this_root(lower) + i64::from(lower.global_this_used.get());
     if !lower.string_split_used.get() {
         base
@@ -1488,6 +1495,28 @@ pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
             0
         }
     }
+}
+
+/// Whether the permanent frame reserves the ES5 timer pin entries. Either
+/// timer name being admitted as a call selects the reserve: `setTimeout`
+/// pins a callback per live slot, and `clearTimeout` must be able to clear a
+/// pin (an unpin of an empty entry is the pinned silent-cancel behavior).
+pub(crate) fn timer_pin_reserve(lower: &Lowerer<'_>) -> i64 {
+    if lower.set_timeout_called.get() || lower.clear_timeout_called.get() {
+        layout::TIMER_PIN_ENTRIES
+    } else {
+        0
+    }
+}
+
+/// First permanent-frame entry owned by the ES5 timer pin table.
+///
+/// One pin entry per timer slot starts here, so slot `n` is pinned at
+/// `timer_pin_base + n`. The value is captured after the intrinsic
+/// bootstrap so every later lowering site reads the same base the frame was
+/// created with.
+pub(crate) fn timer_pin_base(lower: &Lowerer<'_>) -> i64 {
+    public_root_capacity(lower)
 }
 
 /// Cells reserved at bootstrap for the split refusal template and, when

@@ -61,17 +61,16 @@
 //!   log with the slot it came from ([`Es5TimerBackend::callback_failures`]),
 //!   and does not stop the rest of the drain.
 //!
-//! Boundary inherited from the realm representation (open): a stored callback
-//! holds a realm reference (`ref_slot` + `generation`) that the realm releases
-//! when the script frame ends, so a drained callback whose record was not
-//! reused runs and a callback whose record the realm has since re-generated
-//! fails the realm's own `__compat_ref_read` generation assertion
-//! (`host error: assertion failed`) before its body. Which callbacks survive
-//! depends on the realm allocator, not on the timer backend: the slot table,
-//! admission, cancellation, the drain order and the per-slot error reporting
-//! are complete and unit-tested on fixture IR (`timer_tests.rs`). Keeping a
-//! captured guest value valid across a script invocation needs a realm-side
-//! persistent root (or an adopt/retain operation); `Compat` has neither.
+//! Realm-reference lifetime: the transferred value this backend holds is a
+//! Core adapter whose captures are guest references (`ref_slot` +
+//! `generation`). The realm collector cannot see the Core value, so the
+//! frontend pins each registered callback record in the permanent bottom
+//! intrinsic frame (`prelude::timer::pin_callback`). That frame is released
+//! only by owner teardown, so the references stay generation-valid across
+//! collections and across the post-Halt drain, including records registered
+//! by a callback whose own activation frame has already left. `clearTimeout`
+//! drops the pin for a released slot. Nothing in this backend depends on the
+//! realm's allocator state.
 //! A callback's *own* `throw` is reported correctly whenever its body does
 //! run: the emitted adapter raises the realm's fatal
 //! `uncaught JavaScript throw` host error, and the drain records it against

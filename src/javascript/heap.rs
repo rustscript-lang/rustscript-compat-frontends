@@ -183,6 +183,15 @@ pub(super) const ROOT_STRING: i64 = 4;
 pub(super) const ROOT_OBJECT: i64 = 5;
 pub(super) const ROOT_INTERNAL: i64 = 6;
 
+/// Persistent root entries reserved in the permanent intrinsic frame for
+/// live ES5 timer callbacks. One entry per live timer slot: a transferred
+/// callback is a realm reference (`ref_slot` + `generation`), and the timer
+/// host keeps it in a Core value the realm collector cannot see, so the
+/// registration pins it here until the slot is cancelled or the realm is
+/// torn down. Exactly `ES5_TIMER_SLOTS`; `prelude/timer.rs` asserts the two
+/// values agree.
+pub(super) const TIMER_PIN_ENTRIES: i64 = 16;
+
 /// Committed allocations between automatic collections.
 pub(super) const GC_INTERVAL_ALLOCATIONS: i64 = 32;
 /// Total active root entries across frames.
