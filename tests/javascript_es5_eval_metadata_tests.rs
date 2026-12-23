@@ -187,6 +187,23 @@ fn load_first_class_metadata() {
     );
 }
 
+/// Pinned: `Object.create` on a C function is not usable as a prototype, and
+/// the pinned TypeError message is "not a prototype". This differs from the
+/// other object statics (`getPrototypeOf`/`keys`), which report "not an
+/// object" for the same targets.
+#[test]
+fn object_create_c_function_reports_not_a_prototype() {
+    assert_guest_bool(
+        concat!(
+            "var a=false,b=false;",
+            "try{Object.create(eval);}catch(e){a=e.name==='TypeError'&&e.message==='not a prototype';}",
+            "try{Object.create(load);}catch(e){b=e.name==='TypeError'&&e.message==='not a prototype';}",
+            "a && b && typeof Object.create(null)==='object'",
+        ),
+        true,
+    );
+}
+
 /// Mentioning the three names must not insert them into the pinned global
 /// for-in prefix, and globalThis property reads must return the same node.
 #[test]

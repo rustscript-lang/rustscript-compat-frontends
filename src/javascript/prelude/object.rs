@@ -12810,10 +12810,19 @@ fn append_api(
         Ok(b)
     };
     // The pinned TypeError for an object static applied to a C function.
-    // Pinned mqjs reports `not an object`; a primitive target keeps the
+    // Pinned mqjs reports `not an object` for the object statics (codes
+    // 259-266); Object.create is the exception and reports `not a prototype`,
+    // so it takes the separate blob below. A primitive target keeps the
     // existing zero-message TypeError so quiet sources stay byte-identical.
     let c_function_error = if c_function.is_some() {
         let mut b = super::typed_array::error(&mut e, "not an object", false, error)?;
+        b.extend(fail(&mut e)?);
+        Some(b)
+    } else {
+        None
+    };
+    let create_c_function_error = if c_function.is_some() {
+        let mut b = super::typed_array::error(&mut e, "not a prototype", false, error)?;
         b.extend(fail(&mut e)?);
         Some(b)
     } else {
@@ -12928,10 +12937,10 @@ fn append_api(
             tag_is(var(target), value::NULL),
         ),
     };
-    let create_else = match (&c_function, &c_function_error) {
-        (Some(c_function), Some(c_function_error)) => vec![branch(
+    let create_else = match (&c_function, &create_c_function_error) {
+        (Some(c_function), Some(create_c_function_error)) => vec![branch(
             var(*c_function),
-            c_function_error.clone(),
+            create_c_function_error.clone(),
             invalid,
             l,
         )],
