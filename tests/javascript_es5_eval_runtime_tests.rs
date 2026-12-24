@@ -72,39 +72,106 @@ fn indirect_eval_reports_compile_failure_as_realm_error() {
     );
 }
 
-/// Deferred at runtime on the fragment's *throw seam identity*, not on guest
-/// types and not on throw mapping.
+/// An uncaught throw inside indirect-eval code reaches the enclosing `catch`
+/// as the exact thrown value: the same object identity, not a copy and not a
+/// string form.
 ///
-/// Core PR #53 head `42338480` adopts a fragment import on structural identity
-/// (`HostImportSchema::structurally_eq` — name, arity, parameter value
-/// type/passing mode and return type; the catalog fingerprint and parameter
-/// names are ignored). Measured on this pin with
-/// `var got=false;try{(1,eval)("throw {a:7}");}catch(x){got=x.a===7;}got`,
-/// pinned to the enclosing layout `got=0`: the parent carries 16 imports with
-/// 16 schemas, the fragment declares 12 with 12, adoption fires for 11 of them,
-/// and the merged program carries 17 imports — `16 -> 17`, one append.
+/// Two fragment-mode seams had to agree with the enclosing realm, both keyed
+/// on the enclosing program being the *owner* of the realm:
 ///
-/// The one append is the fragment's `throw` seam: it declares
-/// `typescript::throw_error` with arity 1 returning `Unknown` and *no* catalog
-/// schema, while the enclosing program's slot for the same name is arity 1
-/// returning `Null` with the catalog schema (`message: String` by value,
-/// `-> null`). Adoption keys candidates on `(name, arity, return_type)` before
-/// `adoptable_import` ever runs (`plan_fragment_imports`), so the return-type
-/// difference means no candidate is even considered; the appended slot then
-/// carries no schema, and `resolve_import_registry_slot`'s schema-less branch
-/// refuses a name the registry holds a catalog overload for:
-/// `HostError("host import 'typescript::throw_error' has 1 catalog overloads;
-/// full schema and fingerprint are required")`. The fix belongs to the
-/// fragment lowering emitting the catalog identity for that seam (return
-/// `Null`, the `String` parameter, and its schema), not to a Core adoption
-/// relaxation.
-#[ignore = "fragment adopts 11 of 12 host imports (16 -> 17 merged), but its throw seam declares typescript::throw_error arity 1 -> Unknown with no catalog schema while the parent slot returns Null with one, so the (name, arity, return_type) adoption key never matches and the schema-less appended slot fails with HostError(host import 'typescript::throw_error' has 1 catalog overloads; full schema and fingerprint are required)"]
+/// * The throw seam. Core PR #53 head `42338480` adopts a fragment import on
+///   structural identity (`HostImportSchema::structurally_eq` — name, arity,
+///   parameter value type/passing mode and return type; the catalog
+///   fingerprint and parameter names are ignored), with candidates keyed on
+///   `(name, arity, return_type)` before `adoptable_import` runs
+///   (`plan_fragment_imports`). The throw seam is the one import a fragment
+///   declares without calling: fragment lowering publishes an uncaught throw
+///   as the realm's private Completion record instead of converting it to
+///   `typescript::throw_error`, so no call site resolves that import.
+///   Declared as arity 1 -> `Unknown` with no schema it never matched the
+///   enclosing program's arity 1 -> `Null` slot with the catalog schema, was
+///   appended as a schema-less 17th slot, and
+///   `resolve_import_registry_slot` refused it
+///   (`HostError("host import 'typescript::throw_error' has 1 catalog
+///   overloads; full schema and fingerprint are required")`). Fragment
+///   lowering now declares that seam with the catalog identity it validated
+///   (`message`: `String` by value -> `Null`), so it adopts the parent slot
+///   and the registry keeps that slot's catalog schema and fingerprint.
+/// * The intrinsic root frame. The `throw {a:7}` value is a plain object
+///   literal, so the fragment reads the realm's `Object.prototype` through
+///   `__compat_es5_intrinsic_root`. That accessor asserted
+///   `frame + 3 == selected capacity`, which is the *compiling unit's*
+///   demand-derived capacity (`selected_root_capacity`). Fragment lowering
+///   suppresses the intrinsic bootstrap (the enclosing realm already built
+///   the bottom frame), so a fragment could never satisfy that equality and
+///   every intrinsic read aborted with `HostError("assertion failed")`.
+///   The capacity cell belongs to the program that bootstrapped the frame;
+///   fragment mode no longer compares it against its own capacity and reads
+///   the enclosing realm's entries instead.
 #[test]
 fn indirect_eval_guest_throw_carries_the_thrown_value() {
     assert_guest_bool(
         "var got=false;try{(1,eval)(\"throw {a:7}\");}catch(x){got=x.a===7;}got",
         true,
     );
+}
+
+
+/// The fragment's throw seam is declared with the catalog identity the
+/// enclosing program's slot carries. It is the one import a fragment declares
+/// without calling, so no call site would ever attach the schema; adopting it
+/// is what keeps the append from adding a schema-less slot. Realm lowering
+/// keeps the schema-less `Unknown` declaration and resolves it at its throw
+/// call site instead, so the identity is fragment-only.
+#[test]
+fn fragment_throw_seam_declares_the_enclosing_catalog_identity() {
+    use pd_vm_compat_frontends::javascript::{JAVASCRIPT_ES5_FRAGMENT_PLUGIN, JAVASCRIPT_ES5_PLUGIN};
+    use pd_vm_compat_frontends::runtime::eval::{extend_catalog, fragment_compile_options};
+    use pd_vm_compat_frontends::runtime::cli::reference_array_cli_effective_catalog;
+
+    let catalog = extend_catalog(&reference_array_cli_effective_catalog());
+    let realm_context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: None,
+        phase: vm::compiler::ParsePhase::Standalone,
+        host_api_catalog: Some(&catalog),
+        imports: &[],
+    };
+    let options = fragment_compile_options(None).expect("fragment catalog");
+    let fragment_catalog = options.host_api_catalog().expect("fragment catalog");
+    let fragment_context = vm::SourceFrontendContext {
+        source_id: 0,
+        original_path: None,
+        phase: vm::compiler::ParsePhase::Standalone,
+        host_api_catalog: Some(fragment_catalog),
+        imports: &[],
+    };
+    let seam = |ir: &vm::FrontendIr| {
+        ir.functions
+            .iter()
+            .find(|function| function.name == "typescript::throw_error")
+            .expect("the throw seam declaration")
+            .clone()
+    };
+
+    let fragment = vm::SourcePlugin::parse_source(&JAVASCRIPT_ES5_FRAGMENT_PLUGIN, "throw 1;", &fragment_context)
+        .expect("a fragment throw is lowerable");
+    let fragment_seam = seam(&fragment);
+    assert_eq!(fragment_seam.arity, 1);
+    assert_eq!(fragment_seam.return_type, vm::ValueType::Null);
+    assert_eq!(fragment_seam.arg_schemas, vec![Some(vm::TypeSchema::String)]);
+    assert_eq!(fragment_seam.return_schema, Some(vm::TypeSchema::Null));
+
+    let realm = vm::SourcePlugin::parse_source(&JAVASCRIPT_ES5_PLUGIN, "throw 1;", &realm_context)
+        .expect("realm throw is lowerable");
+    let realm_seam = seam(&realm);
+    assert_eq!(realm_seam.arity, 1);
+    assert_eq!(
+        realm_seam.return_type,
+        vm::ValueType::Unknown,
+        "realm lowering resolves the seam at its throw call site"
+    );
+    assert_eq!(realm_seam.return_schema, None);
 }
 
 #[test]

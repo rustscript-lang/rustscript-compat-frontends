@@ -2633,6 +2633,17 @@ pub(crate) fn append(
         }
         let array_entry = int(array_prototype_root(e.lower));
         let name_empty_entry = int(function_name_empty_root(e.lower));
+        // The capacity cell at `frame + 3` belongs to the program that
+        // bootstrapped this root frame. An enclosing realm owns it and must
+        // see exactly its own selected capacity; a fragment reads the
+        // enclosing realm's frame and never bootstraps, so comparing it with
+        // the fragment's own demand-derived capacity would refuse every
+        // intrinsic read (an object literal in eval code, for instance).
+        let root_capacity_matches = if super::super::lowerer::fragment_mode() {
+            E::Bool(true)
+        } else {
+            eq(e.decoded(add(var(frame), int(3))), int(root_capacity))
+        };
         // The anonymous-name slot is only a String root when that gate is
         // selected. Otherwise the same index is occupied by a later root
         // (such as `gc`, `print`, `console`, or `Date`), and treating it as a
@@ -2660,10 +2671,7 @@ pub(crate) fn append(
                 line,
             ),
             assert_stmt(eq(e.decoded(add(var(frame), int(2))), int(0)), line),
-            assert_stmt(
-                eq(e.decoded(add(var(frame), int(3))), int(root_capacity)),
-                line,
-            ),
+            assert_stmt(root_capacity_matches, line),
             assert_stmt(
                 not(lt(e.decoded(var(frame)), int(4 + 3 * root_capacity))),
                 line,
@@ -6490,7 +6498,14 @@ pub(crate) fn append(
             assert_stmt(
                 and(
                     not(lt(var(frame), int(layout::PREFIX_CELLS))),
-                    eq(e.decoded(add(var(frame), int(3))), int(root_capacity)),
+                    // Same ownership rule as the root accessor: a fragment
+                    // reads the enclosing realm's frame, whose capacity the
+                    // enclosing program selected.
+                    if super::super::lowerer::fragment_mode() {
+                        E::Bool(true)
+                    } else {
+                        eq(e.decoded(add(var(frame), int(3))), int(root_capacity))
+                    },
                 ),
                 line,
             ),

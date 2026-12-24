@@ -8144,9 +8144,26 @@ fn install_scalar_error_host(
     if !exact {
         return Err(missing());
     }
-    context
+    let index = context
         .install_host_function(ir, crate::runtime::scalar_error::THROW_ERROR_FUNCTION, 1)
-        .map_err(|_| missing())
+        .map_err(|_| missing())?;
+    // A fragment never calls this seam: its uncaught throw is published as the
+    // realm's private Completion record instead of being converted, so no
+    // call site ever resolves the import. The enclosing program does call it,
+    // and its slot for the same name is arity 1 -> `Null` with the catalog
+    // schema. Declaring the catalog identity here (instead of the
+    // schema-less `Unknown` declaration `install_host_function` leaves) keeps
+    // the append-time adoption key `(name, arity, return_type)` able to
+    // match that slot, so the fragment's seam adopts the parent import
+    // instead of appending a schema-less duplicate the registry refuses.
+    if fragment_mode()
+        && let Some(declaration) = ir.functions.iter_mut().find(|function| function.index == index)
+    {
+        declaration.arg_schemas = vec![Some(TypeSchema::String)];
+        declaration.return_schema = Some(TypeSchema::Null);
+        declaration.return_type = vm::ValueType::Null;
+    }
+    Ok(index)
 }
 
 fn helper_index(
