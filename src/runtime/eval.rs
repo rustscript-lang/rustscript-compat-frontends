@@ -284,7 +284,9 @@ pub fn extend_catalog(base: &vm::HostApiCatalog) -> Arc<vm::HostApiCatalog> {
 /// realm published a shared global environment — the pinned layout of that
 /// environment, carried in the one per-compile channel a `&'static` plugin
 /// can read (the host catalog).
-pub fn fragment_compile_options(pinned: Option<&PinnedGlobals>) -> CompileSourceFileOptions {
+pub fn fragment_compile_options(
+    pinned: Option<&PinnedGlobals>,
+) -> Result<CompileSourceFileOptions, vm::HostApiCatalogError> {
     let base = extend_catalog(&crate::runtime::cli::reference_array_cli_effective_catalog());
     let catalog = match pinned {
         None => base,
@@ -307,14 +309,15 @@ pub fn fragment_compile_options(pinned: Option<&PinnedGlobals>) -> CompileSource
                 )
                 .with_description(globals.encode()),
             );
-            Arc::new(
-                builder
-                    .build()
-                    .expect("eval fragment catalog with a pinned globals manifest"),
-            )
+            // The manifest rides in a host-function description, which the
+            // catalog caps at `MAX_HOST_DESCRIPTION_LEN` (4096 bytes). A realm
+            // whose layout outgrows that cap is a guest-visible compile
+            // refusal, never a host panic: the caller maps the error to the
+            // fragment compile-failure completion.
+            Arc::new(builder.build()?)
         }
     };
-    javascript_es5_fragment_compile_options().with_host_api_catalog(catalog)
+    Ok(javascript_es5_fragment_compile_options().with_host_api_catalog(catalog))
 }
 
 /// Reads the pinned global layout an enclosing realm handed to a fragment
@@ -390,7 +393,13 @@ fn eval_indirect(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
         .module_state::<EvalRealmBinding>()
         .and_then(EvalRealmBinding::globals)
         .cloned();
-    let options = fragment_compile_options(pinned.as_ref());
+    let Ok(options) = fragment_compile_options(pinned.as_ref()) else {
+        // A pinned layout too large for the catalog is a compile refusal, the
+        // same guest-visible completion as an unparseable fragment.
+        return Ok(CallOutcome::Return(CallReturn::one(
+            compile_failure_record(),
+        )));
+    };
     let entry = match vm.append_source_fragment(
         &source,
         javascript_es5_fragment_flavor(),
@@ -483,9 +492,6 @@ fn bind_globals(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
             "compat_eval::bind_globals received a malformed global name layout".to_owned(),
         ));
     };
-    eprintln!(
-        "EVALDEBUG bind_globals env={environment} layout={layout:?} decoded={globals:?}"
-    );
     let mut binding = vm
         .host_context()
         .module_state::<EvalRealmBinding>()

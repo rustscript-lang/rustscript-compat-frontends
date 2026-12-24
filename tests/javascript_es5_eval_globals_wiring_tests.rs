@@ -48,7 +48,7 @@ fn fragment_ir(
     source: &str,
     pinned: Option<&PinnedGlobals>,
 ) -> Result<vm::FrontendIr, vm::ParseError> {
-    let options = fragment_compile_options(pinned);
+    let options = fragment_compile_options(pinned).expect("fragment catalog");
     let catalog = options.host_api_catalog().expect("fragment catalog");
     let context = vm::SourceFrontendContext {
         source_id: 0,
@@ -58,6 +58,17 @@ fn fragment_ir(
         imports: &[],
     };
     vm::SourcePlugin::parse_source(&JAVASCRIPT_ES5_FRAGMENT_PLUGIN, source, &context)
+}
+
+/// A layout whose manifest encoding outgrows the catalog description cap
+/// (`MAX_HOST_DESCRIPTION_LEN`, 4096 bytes).
+fn overflowing_manifest() -> PinnedGlobals {
+    PinnedGlobals {
+        count: 600,
+        entries: (0..600)
+            .map(|i| (format!("g{i}"), i64::from(i)))
+            .collect::<BTreeMap<_, _>>(),
+    }
 }
 
 fn function_index(ir: &vm::FrontendIr, name: &str) -> Option<u16> {
@@ -221,4 +232,48 @@ fn layout_encoding_round_trips() {
     assert_eq!(PinnedGlobals::decode(""), None);
     assert_eq!(PinnedGlobals::decode("7|a=1|a=2"), None, "duplicate names fail closed");
     assert_eq!(PinnedGlobals::decode("x|a=1"), None);
+}
+
+/// A nested `globalThis`-property write already records the script binding as
+/// an environment entry. That must not suppress the layout publication: the
+/// fragment still has to be pinned, or the binding lives in the parent
+/// environment with no layout any eval fragment can read.
+#[test]
+fn nested_global_this_write_still_publishes_the_layout_for_eval() {
+    let ir = parent_ir("var x=1;function f(){var saved=globalThis;saved.x=2;}f();(1,eval)('x')");
+    assert!(
+        has_function(&ir, BIND_GLOBALS_FUNCTION),
+        "the layout must be published even when every binding is already a source binding"
+    );
+    let layout = published_layout(&ir).expect("the script publishes its environment layout");
+    let decoded = PinnedGlobals::decode(&layout).expect("the layout round-trips");
+    assert!(
+        decoded.entries.contains_key("x"),
+        "the nested globalThis write must not leave `x` out of the layout"
+    );
+    assert_eq!(
+        decoded.count as usize,
+        decoded.entries.len(),
+        "the published layout covers exactly its entries: {layout:?}"
+    );
+}
+
+/// The manifest rides in a catalog description capped at 4096 bytes. A realm
+/// with a larger layout must surface a typed error (mapped to the guest's
+/// compile failure), never panic in the host.
+#[test]
+fn layout_larger_than_the_catalog_cap_is_a_typed_error() {
+    let manifest = overflowing_manifest();
+    let encoded = manifest.encode();
+    assert!(
+        encoded.len() > 4096,
+        "the manifest must outgrow the description cap: {} bytes",
+        encoded.len()
+    );
+    let error = fragment_compile_options(Some(&manifest))
+        .expect_err("an over-long manifest is refused, not panicked on");
+    let message = error.to_string();
+    assert!(message.contains("description"), "{message}");
+    assert!(message.contains("4096"), "{message}");
+    fragment_compile_options(None).expect("the unpinned catalog still builds");
 }

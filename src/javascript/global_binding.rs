@@ -1286,11 +1286,16 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
             }
             published.push(id);
         }
-        if published.is_empty() {
-            // Nothing to publish: no environment, no layout, and the program
-            // keeps the exact IR it had before `eval` became observable.
+        if published.is_empty() && source_bindings.is_empty() {
+            // Nothing to publish and no binding already lives in the shared
+            // environment: no environment, no layout, and the program keeps
+            // the exact IR it had before `eval` became observable.
             plan.eval_pinned = false;
         } else {
+            // Bindings already recorded as environment entries (nested
+            // `globalThis`-property writes) still need the layout published;
+            // otherwise `bind_globals` never runs and indirect eval cannot see
+            // them.
             source_bindings.extend(published);
             source_bindings.sort_unstable_by_key(|id| id.0);
         }

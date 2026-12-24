@@ -182,3 +182,25 @@ fn indirect_eval_refuses_a_name_the_enclosing_realm_never_declared() {
         true,
     );
 }
+
+/// A parent with script bindings publishes its layout through
+/// `compat_eval::bind_globals` even when the fragment itself is the primitive
+/// `1+1` route: the publish path must stay silent and side-effect free (no
+/// host debug output on every bind).
+#[test]
+fn indirect_eval_with_script_bindings_runs_a_primitive_fragment() {
+    assert_guest_bool("var x=1;(1,eval)('1+1')===2", true);
+}
+
+/// A realm whose published layout outgrows the catalog description cap
+/// (4096 bytes) must surface as the realm's compile-failure error, never as a
+/// host panic or VM abort.
+#[test]
+fn indirect_eval_reports_an_oversized_pinned_layout_as_a_realm_error() {
+    let mut source = String::new();
+    for i in 0..120 {
+        source.push_str(&format!("var g{i:0>38}=0;"));
+    }
+    source.push_str("var e=false;try{(1,eval)('1+1');}catch(x){e=x.name==='TypeError';}e");
+    assert_guest_bool(&source, true);
+}
