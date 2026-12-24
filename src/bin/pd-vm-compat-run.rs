@@ -12,11 +12,13 @@ const TYPESCRIPT_REFERENCE_ARRAYS: &str = "--typescript-reference-arrays";
 /// cost nothing in IR), and it must never miss a real timer call.
 const TIMER_NAMES: [&str; 2] = ["setTimeout", "clearTimeout"];
 
-/// Global names that select the ES5 indirect-`eval` route. Same heuristic as
-/// the timer scan: a widened catalog leaves a quiet source byte-identical
-/// (the eval module contributes catalog entries only), and a missed `eval`
-/// would compile against a catalog that cannot lower the call at all.
-const EVAL_NAMES: [&str; 1] = ["eval"];
+/// Global names that select the ES5 indirect-`eval` family route. Same
+/// heuristic as the timer scan: a widened catalog leaves a quiet source
+/// byte-identical (the eval module contributes catalog entries only), and a
+/// missed name would compile against a catalog that cannot lower the call at
+/// all. `load` needs the same `compat_eval` module as `eval`; `Function`
+/// joins this list in its own slice (its construction is still a Core seam).
+const EVAL_NAMES: [&str; 2] = ["eval", "load"];
 
 /// Core CLI flags that consume the following argument as their value. This
 /// mirrors the value-taking arms of `vm::cli::parse_cli_args`; a new flag
@@ -87,8 +89,9 @@ fn source_mentions_timers(path: &str) -> bool {
     source_mentions(path, &TIMER_NAMES)
 }
 
-/// Whether the source file names `eval`.
-fn source_mentions_eval(path: &str) -> bool {
+/// Whether the source file names any of the eval-family globals (`eval`,
+/// `load`).
+fn source_mentions_eval_family(path: &str) -> bool {
     source_mentions(path, &EVAL_NAMES)
 }
 
@@ -156,8 +159,8 @@ const ES5_FILE_ROUTE_USAGE: &str = "`<source.js>` and `--fuel N`";
 /// The timer route's name in refusals.
 const TIMER_ROUTE: &str = "ES5 timer file route";
 
-/// The eval route's name in refusals.
-const EVAL_ROUTE: &str = "ES5 eval file route";
+/// The eval-family route's name in refusals.
+const EVAL_ROUTE: &str = "ES5 eval/load file route";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -197,14 +200,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // adapter — would be gone before the drain. The route therefore owns
     // compile/run/drain itself (`javascript::cli::run_javascript_es5_timer_file`).
     let timer_requested = source_argument(&args).is_some_and(source_mentions_timers);
-    let eval_requested = source_argument(&args).is_some_and(source_mentions_eval);
+    let eval_requested = source_argument(&args).is_some_and(source_mentions_eval_family);
     // The two demand-gated ES5 catalogs are separate routes, and each route
     // installs only its own host module. A source that asks for both would
     // compile against one of them and lose the other, so it is refused rather
     // than run with a host surface it did not ask for.
     if timer_requested && eval_requested {
         eprintln!(
-            "ES5 timer/eval file routes: a source that names setTimeout/clearTimeout and eval \
+            "ES5 timer/eval family file routes: a source that names setTimeout/clearTimeout and \
              needs both demand-gated host catalogs, which no single route installs"
         );
         std::process::exit(1);
@@ -265,7 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::{
         EVAL_ROUTE, TIMER_ROUTE, es5_file_route_args, source_argument, source_mentions,
-        source_mentions_eval, source_mentions_timers,
+        source_mentions_eval_family, source_mentions_timers,
     };
 
     #[test]
@@ -299,18 +302,24 @@ mod tests {
         let plain = dir.join("plain.js");
         let timer = dir.join("timer.js");
         let eval = dir.join("eval.js");
+        let load = dir.join("load.js");
         std::fs::write(&plain, "var x = 1; x;").expect("plain fixture");
         std::fs::write(&timer, "setTimeout(function () {}, 0);").expect("timer fixture");
         std::fs::write(&eval, "(1,eval)('1+1');").expect("eval fixture");
+        std::fs::write(&load, "load('other.js');").expect("load fixture");
         assert!(!source_mentions_timers(plain.to_str().unwrap()));
         assert!(source_mentions_timers(timer.to_str().unwrap()));
         assert!(!source_mentions(plain.to_str().unwrap(), &["eval"]));
-        assert!(source_mentions_eval(eval.to_str().unwrap()));
+        assert!(source_mentions_eval_family(eval.to_str().unwrap()));
+        assert!(
+            source_mentions_eval_family(load.to_str().unwrap()),
+            "load selects the same demand-gated catalog as eval"
+        );
         assert!(!source_mentions_timers(eval.to_str().unwrap()));
         assert!(!source_mentions_timers(
             dir.join("missing.js").to_str().unwrap()
         ));
-        assert!(!source_mentions_eval(
+        assert!(!source_mentions_eval_family(
             dir.join("missing.js").to_str().unwrap()
         ));
     }

@@ -35,6 +35,7 @@ use vm::{
 pub(super) mod abstract_equality;
 pub(super) mod bitwise;
 mod fixed_scalar_string;
+mod managed_to_string;
 mod member_sites;
 mod number_key;
 pub(super) mod primitive_addition;
@@ -252,9 +253,10 @@ pub(super) struct Lowerer<'a> {
     /// first-class function value with pinned `length`/`name`; String source
     /// evaluation stays a Core seam.
     pub(super) eval_used: std::cell::Cell<bool>,
-    /// Unshadowed global `load`. Metadata-only slice: the name publishes a
-    /// first-class function value with pinned `length`/`name`; file reading
-    /// and execution stay Core seams.
+    /// Unshadowed global `load`. The name publishes a first-class function
+    /// value with pinned `length`/`name`; with the `compat_eval` module it also
+    /// installs the file host and the guest adapter that reads the path and
+    /// runs the file as a same-VM fragment.
     pub(super) load_used: std::cell::Cell<bool>,
     /// `Function.prototype.name` static member name in the source. Only a
     /// source that can spell the property pays the name accessor row, its
@@ -359,6 +361,9 @@ pub(super) struct Lowerer<'a> {
     string_concat_sealed: std::cell::Cell<bool>,
     helper_string_concat: Option<u16>,
     helper_fixed_scalar_string: Option<u16>,
+    /// Private managed value -> String conversion shared by the ES5 family
+    /// guests (`load` today, `Function` next). One declaration per realm.
+    helper_managed_to_string: Option<u16>,
     relational_sites: std::cell::RefCell<HashMap<(u32, u32), relational::Site>>,
     relational_sealed: std::cell::Cell<bool>,
     helper_string_compare: Option<u16>,
@@ -391,6 +396,8 @@ pub(super) struct Lowerer<'a> {
     /// Host index of `compat_eval::eval_indirect`, installed only when the
     /// source admits indirect `eval`.
     pub(super) eval_indirect_host: Option<u16>,
+ /// `compat_eval::load_file` host import for the pinned global `load`.
+ pub(super) load_file_host: Option<u16>,
     /// Host index of `compat_eval::bind_realm`, the enclosing carrier handoff.
     pub(super) eval_bind_realm_host: Option<u16>,
     /// Host index of `compat_eval::realm_carrier`. The parent calls it once so
@@ -7961,6 +7968,7 @@ fn lower_primitive(
         string_concat_sealed: std::cell::Cell::new(false),
         helper_string_concat: None,
         helper_fixed_scalar_string: None,
+        helper_managed_to_string: None,
         relational_sites: std::cell::RefCell::new(HashMap::new()),
         relational_sealed: std::cell::Cell::new(false),
         helper_string_compare: None,
@@ -8036,6 +8044,7 @@ helper_construct: None,
         function_args: None,
         carrier_override: None,
         eval_indirect_host: None,
+        load_file_host: None,
         eval_bind_realm_host: None,
         eval_realm_carrier_host: None,
         eval_realm_globals_host: None,
@@ -8542,6 +8551,7 @@ fn lower_with_realm(
         string_concat_sealed: std::cell::Cell::new(false),
         helper_string_concat: None,
         helper_fixed_scalar_string: None,
+        helper_managed_to_string: None,
         relational_sites: std::cell::RefCell::new(HashMap::new()),
         relational_sealed: std::cell::Cell::new(false),
         helper_string_compare: None,
@@ -8617,6 +8627,7 @@ helper_construct: None,
         function_args: None,
         carrier_override: None,
         eval_indirect_host: None,
+        load_file_host: None,
         eval_bind_realm_host: None,
         eval_realm_carrier_host: None,
         eval_realm_globals_host: None,
@@ -9034,6 +9045,74 @@ helper_construct: None,
             // bound is fixed.
         }
     }
+    // `load` needs the same `compat_eval` module: file execution plus the
+    // carrier plumbing the appended fragment resolves its own import through.
+    // A catalog without the module keeps the pinned metadata slice only — the
+    // adapter then refuses every call as a realm error instead of the previous
+    // host abort, and never reads a path.
+    if lower.load_used.get()
+        && let Some(catalog) = context.host_api_catalog
+    {
+        let file = catalog.functions_named(crate::runtime::eval::LOAD_FILE_FUNCTION);
+        let bind = catalog.functions_named(crate::runtime::eval::BIND_REALM_FUNCTION);
+        let realm = catalog.functions_named(crate::runtime::eval::REALM_CARRIER_FUNCTION);
+        let exact = matches!(file.as_slice(), [c] if c.params.len() == 1
+                && c.params[0].ty == vm::HostTypeSchema::String)
+            && matches!(bind.as_slice(), [c] if c.params.len() == 1)
+            && matches!(realm.as_slice(), [c] if c.params.is_empty());
+        if exact {
+            let load_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::LOAD_FILE_FUNCTION,
+                1,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == load_host)
+            {
+                // The file's completion record crosses the seam: the catalog
+                // declares `Unknown` physically and this declaration carries
+                // the exact schema the strict typing pass needs.
+                declaration.return_schema = Some(value::completion_schema());
+                declaration.return_type = vm::ValueType::Map;
+            }
+            lower.load_file_host = Some(load_host);
+            // `load` reuses eval's carrier plumbing verbatim: the guest adapter
+            // binds the realm carrier and calls `realm_carrier` once, so the
+            // registry binds the name and the appended fragment's own import
+            // resolves. A source that also uses `eval` has already installed
+            // both slots, and `install_host_function` returns them unchanged.
+            let bind_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::BIND_REALM_FUNCTION,
+                1,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == bind_host)
+            {
+                declaration.arg_schemas = vec![Some(carrier_schema.clone())];
+                declaration.return_type = vm::ValueType::Null;
+            }
+            lower.eval_bind_realm_host = Some(bind_host);
+            let realm_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::REALM_CARRIER_FUNCTION,
+                0,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == realm_host)
+            {
+                declaration.return_schema = Some(carrier_schema.clone());
+                declaration.return_type = vm::ValueType::Map;
+            }
+            lower.eval_realm_carrier_host = Some(realm_host);
+        }
+    }
     // Script strictness from the exact raw prologue; inherited by every
     // admitted function without its own directive.
     //
@@ -9041,8 +9120,27 @@ helper_construct: None,
     // helper pool arms its next function index, because a helper pool reserves
     // the index it will declare at and an import installed afterwards would
     // take that index.
-    let publishes_globals = lower.globals.eval_pinned && lower.globals.shared;
-    let reads_globals = lower.globals.pinned.is_some();
+    //
+    // The environment plumbing exists only with the `compat_eval` module, and a
+    // catalog without it cannot install the imports: a source that names
+    // `eval`/`load` there keeps the pinned metadata slice and publishes
+    // nothing, instead of demanding a host surface the route never declared.
+    let globals_module_present = context.host_api_catalog.is_some_and(|catalog| {
+        !catalog
+            .functions_named(crate::runtime::eval::REALM_GLOBALS_FUNCTION)
+            .is_empty()
+            && !catalog
+                .functions_named(crate::runtime::eval::BIND_GLOBALS_FUNCTION)
+                .is_empty()
+    });
+    // Only the enclosing program publishes: a fragment owns no environment and
+    // adopts the parent's node and layout, so it must never call
+    // `bind_globals` with a layout of its own.
+    let publishes_globals = lower.globals.eval_pinned
+        && lower.globals.shared
+        && !fragment_mode()
+        && globals_module_present;
+    let reads_globals = lower.globals.pinned.is_some() && globals_module_present;
     if publishes_globals || reads_globals {
         let realm_globals_host = context.install_host_function(
             &mut base_ir,
@@ -9598,10 +9696,15 @@ helper_construct: None,
         if lower.closures.active() {
             lower.current_env = lower.global_env;
         }
-        if lower.globals.eval_pinned {
-            // Publish the environment handle and its name layout once, so a
-            // later indirect eval fragment can be pinned to this exact node
-            // and entry numbering instead of allocating a second one.
+        // Publish the environment handle and its name layout once, so a
+        // later indirect eval/`load` fragment can be pinned to this exact node
+        // and entry numbering instead of allocating a second one. Only the
+        // enclosing program publishes (a fragment adopts the parent's node),
+        // and only when the route actually declared the `compat_eval` imports.
+        if lower.globals.eval_pinned
+            && lower.eval_realm_globals_host.is_some()
+            && !fragment_mode()
+        {
             let globals = crate::runtime::eval::PinnedGlobals {
                 count: lower.globals.count(),
                 entries: lower

@@ -447,6 +447,23 @@ pub fn run_javascript_es5_timer_file(
     Ok(())
 }
 
+/// A process-fatal `load` refusal.
+///
+/// The host marks it with [`crate::runtime::eval::LOAD_FATAL_MARK`] so the run
+/// loop can print the exact pin-shaped text — `<path>: <message>` — and exit
+/// 1 without Core's `runtime error: ` / `host error: ` prefixes, the
+/// `at ip …` tail, or the source-caret block. Nothing else mints the mark.
+#[derive(Debug)]
+struct LoadFatal(String);
+
+impl std::fmt::Display for LoadFatal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoadFatal {}
+
 /// The run loop shared by the ES5 file routes, mirroring Core's CLI
 /// `run_vm_loop` for the three status kinds that loop handles.
 fn run_es5_source_to_halt(
@@ -456,6 +473,19 @@ fn run_es5_source_to_halt(
     loop {
         let status = match machine.run() {
             Ok(status) => status,
+            Err(vm::VmError::HostError(message)) => {
+                let mark = crate::runtime::eval::LOAD_FATAL_MARK;
+                match message.strip_prefix(mark) {
+                    Some(payload) => return Err(Box::new(LoadFatal(payload.to_owned()))),
+                    None => {
+                        return Err(vm::render_vm_error(
+                            machine,
+                            &vm::VmError::HostError(message),
+                        )
+                        .into());
+                    }
+                }
+            }
             Err(error) => return Err(vm::render_vm_error(machine, &error).into()),
         };
         match status {

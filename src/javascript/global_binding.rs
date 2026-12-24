@@ -56,10 +56,11 @@ pub(super) struct Plan {
     /// or transitively), collected before statement scanning so function
     /// declarations see aliases declared later in the script.
     pub global_this_aliases: HashSet<BindingId>,
-    /// The source references `eval`, so every script binding is published in
-    /// the shared environment: indirect eval code reaches enclosing globals by
-    /// name, and a name is only reachable when its value lives in the
-    /// environment node rather than in a script-frame local slot.
+    /// The source references a same-VM fragment consumer (`eval` or `load`),
+    /// so every script binding is published in the shared environment: the
+    /// fragment reaches enclosing globals by name, and a name is only
+    /// reachable when its value lives in the environment node rather than in
+    /// a script-frame local slot.
     pub eval_pinned: bool,
     /// Fragment mode only: the enclosing program's environment layout, pinned
     /// at eval-compile time. The fragment emits helpers with exactly this
@@ -254,15 +255,20 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Records that the source names the global `eval`.
+    /// Records that the source names a same-VM fragment consumer (`eval` or
+    /// `load`).
     ///
+    /// Code compiled through either name runs as an appended fragment of the
+    /// enclosing realm and addresses that realm's globals by name, so the
+    /// enclosing program must publish every script binding into the shared
+    /// environment (see the `eval_pinned` handling below).
     /// A binding of the same name outside the script scope shadows it and the
-    /// pin is unnecessary. A script-scope binding spelled `eval` really does
-    /// replace the global one, and over-approximating there only costs
+    /// pin is unnecessary. A script-scope binding spelled `eval`/`load` really
+    /// does replace the global one, and over-approximating there only costs
     /// environment entries, never correctness, so an unresolved name pins
     /// too.
-    fn note_eval_reference(&mut self, name: &str, scope: ScopeId) {
-        if name != "eval" || self.plan.eval_pinned {
+    fn note_family_reference(&mut self, name: &str, scope: ScopeId) {
+        if !matches!(name, "eval" | "load") || self.plan.eval_pinned {
             return;
         }
         if self
@@ -343,7 +349,7 @@ impl<'a> Scan<'a> {
     }
 
     fn access(&mut self, scope: ScopeId, name: &str, write: bool, span: Span, proof: bool) {
-        self.note_eval_reference(name, scope);
+        self.note_family_reference(name, scope);
         if self.binding(scope, name).is_none()
             && index(name).is_none()
             && self

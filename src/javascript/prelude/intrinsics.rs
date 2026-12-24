@@ -787,6 +787,11 @@ pub(crate) struct Intrinsics {
     /// actuals. A String first actual is refused: runtime compilation is the
     /// Core seam, so this slice never fake-evaluates source text.
     pub eval_api: Option<u16>,
+    /// Private pinned-metadata `load` adapter behind code 380. Reached only
+    /// when the source reads `load`. With the `compat_eval` module it runs the
+    /// path's file as a same-VM fragment; without it, it refuses the call as a
+    /// realm error and never reads a path.
+    pub load_api: Option<u16>,
     /// Private `Function.prototype.length` getter behind code 377, installed
     /// only when `Date` is demanded.
     pub function_length_get: Option<u16>,
@@ -7275,6 +7280,166 @@ pub(crate) fn append(
     } else {
         None
     };
+    let load_api = if lower.load_used.get() {
+        if let (Some(load_host), Some(bind_host), Some(realm_host)) = (
+            lower.load_file_host,
+            lower.eval_bind_realm_host,
+            lower.eval_realm_carrier_host,
+        ) {
+            // The path's ToString is this slice's one new guest conversion:
+            // the realm's units bridge only formats an already-String value,
+            // and `String(value)` refuses plain objects. `load_file` takes a
+            // Core String, so the converted managed String crosses the existing
+            // units bridge exactly as eval's String actual does.
+            let managed_to_string =
+                lower.managed_to_string_helper(ir, carrier_schema, span, stmts)?;
+            let units_helper = lower.ensure_print_managed_to_units(ir, span)?;
+            let units_to_text = vm::BuiltinFunction::CompatUnitsToText.call_index();
+            let h = lower.heap_ref(span)?.helpers;
+            let index = super::heap::fresh_index(lower, ir, span)?;
+            let carrier = lower.slot(span)?;
+            let args = lower.slot(span)?;
+            let mut e = Emit::new(lower, span, carrier)?;
+            let sp = e.lower.ir_span(span);
+            let argc = e.integer()?;
+            let value = e.boxed()?;
+            let path = e.boxed()?;
+            let units = e.temp(
+                T::Array(Box::new(T::Int)),
+                call(vm::BuiltinFunction::ArrayNew.call_index(), vec![]),
+            )?;
+            let text = e.temp(T::String, E::String(String::new()))?;
+            let frame = e.integer()?;
+            let bound = e.temp(T::Null, E::Null)?;
+            let completion = e.temp(value::completion_schema(), value::completion_normal())?;
+            let carrier_check = e.temp(carrier_schema.clone(), var(carrier))?;
+            let out = e.temp(
+                value::logical_result_schema(),
+                value::result_ok(value::completion_normal(), sp),
+            )?;
+            let body = vec![
+                assign(
+                    argc,
+                    call(
+                        vm::BuiltinFunction::Len.call_index(),
+                        vec![E::Borrow(Box::new(var(args)))],
+                    ),
+                    line,
+                ),
+                assign(value, value::undefined(), line),
+                branch(
+                    lt(int(0), var(argc)),
+                    vec![assign(
+                        value,
+                        call(
+                            vm::BuiltinFunction::Get.call_index(),
+                            vec![E::Borrow(Box::new(var(args))), int(0)],
+                        ),
+                        line,
+                    )],
+                    Vec::new(),
+                    line,
+                ),
+                // One root entry holds the converted path text while the
+                // fragment compiles. The producers publish into it, and the
+                // frame is the only thing keeping that text alive across
+                // `load_file`'s own allocations.
+                assign(
+                    frame,
+                    call(h.root_enter, vec![var(carrier), int(1)]),
+                    line,
+                ),
+                assign(
+                    path,
+                    call(
+                        managed_to_string,
+                        vec![var(carrier), var(value), var(frame), int(0)],
+                    ),
+                    line,
+                ),
+                assign(
+                    units,
+                    call(units_helper, vec![var(carrier), var(path)]),
+                    line,
+                ),
+                assign(text, call(units_to_text, vec![var(units)]), line),
+                assign(bound, call(bind_host, vec![var(carrier)]), line),
+                // One real call site for the name the appended fragment imports:
+                // the merge resolves appended host imports by name, and the VM
+                // registry only binds names the parent program itself imports.
+                assign(carrier_check, call(realm_host, Vec::new()), line),
+                assign(completion, call(load_host, vec![var(text)]), line),
+                // The text is spent; leave the frame before the completion is
+                // mapped. A fatal `load_file` never reaches this statement, and
+                // the VM is stopped then anyway.
+                e.effect(h.root_leave, vec![var(carrier), var(frame)])?,
+                // A file that threw keeps exact payload identity; every other
+                // completion (including the file's own value) makes `load`
+                // answer `undefined`.
+                branch(
+                    eq(value::field_of(var(completion), "kind"), int(2)),
+                    vec![assign(
+                        out,
+                        value::result_err(value::field_of(var(completion), "value"), sp),
+                        line,
+                    )],
+                    vec![assign(
+                        out,
+                        value::result_ok(value::completion_return(value::undefined()), sp),
+                        line,
+                    )],
+                    line,
+                ),
+            ];
+            let body = e.finish(body);
+            declare(
+                ir,
+                stmts,
+                "__compat_es5_load",
+                index,
+                vec![carrier, args],
+                vec![carrier_schema.clone(), T::Array(Box::new(value::schema()))],
+                value::logical_result_schema(),
+                body,
+                var(out),
+                line,
+            );
+            Some(index)
+        } else {
+            // Plain catalog: the pinned metadata-only `load` refuses every call
+            // as a realm TypeError instead of aborting the run. It never reads
+            // a path, so no capability appears without the `compat_eval` module.
+            let index = super::heap::fresh_index(lower, ir, span)?;
+            let carrier = lower.slot(span)?;
+            let args = lower.slot(span)?;
+            let mut e = Emit::new(lower, span, carrier)?;
+            let sp = e.lower.ir_span(span);
+            let out = e.temp(
+                value::logical_result_schema(),
+                value::result_ok(value::completion_normal(), sp),
+            )?;
+            let body = e.finish(vec![assign(
+                out,
+                value::result_err(call(type_error, vec![var(carrier)]), sp),
+                line,
+            )]);
+            declare(
+                ir,
+                stmts,
+                "__compat_es5_load",
+                index,
+                vec![carrier, args],
+                vec![carrier_schema.clone(), T::Array(Box::new(value::schema()))],
+                value::logical_result_schema(),
+                body,
+                var(out),
+                line,
+            );
+            Some(index)
+        }
+    } else {
+        None
+    };
     let function_length_get = if function_length_accessor_selected(lower) {
         let index = super::heap::fresh_index(lower, ir, span)?;
         let carrier = lower.slot(span)?;
@@ -7350,6 +7515,7 @@ pub(crate) fn append(
         gc_api,
         print_api,
         eval_api,
+        load_api,
         function_length_get,
         uri_error,
         array_proto,

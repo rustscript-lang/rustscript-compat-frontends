@@ -1040,6 +1040,23 @@ pub(crate) fn append_dispatch(
             line,
         )];
     }
+    if let Some(load_api) = intrinsic.load_api {
+        // Pinned `load` C function: the file is read at the process cwd and run
+        // as a same-VM fragment. The call answers `undefined` unless the file
+        // threw, in which case the exact thrown value crosses to the caller.
+        // Open/read and compile refusals are process-fatal, so they never
+        // arrive here as a result.
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::LOAD_CODE)),
+            vec![assign(
+                out,
+                call(load_api, vec![var(carrier), var(args)]),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
     if let Some(gc_api) = intrinsic.gc_api {
         tail = vec![branch(
             eq(var(code), int(super::intrinsics::GC_CODE)),
