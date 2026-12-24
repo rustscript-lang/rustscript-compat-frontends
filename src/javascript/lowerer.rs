@@ -396,6 +396,14 @@ pub(super) struct Lowerer<'a> {
     /// Host index of `compat_eval::realm_carrier`. The parent calls it once so
     /// the VM registry binds the name the appended fragment also imports.
     pub(super) eval_realm_carrier_host: Option<u16>,
+    /// Host index of `compat_eval::realm_globals`: the enclosing realm's
+    /// packed global-environment handle. A fragment calls it once at script
+    /// entry; a publishing parent calls it once so the registry binds the name
+    /// the fragment also imports.
+    pub(super) eval_realm_globals_host: Option<u16>,
+    /// Host index of `compat_eval::bind_globals`: publishes the handle and the
+    /// name→entry layout of the environment the enclosing script just created.
+    pub(super) eval_bind_globals_host: Option<u16>,
     /// Active root-frame override inside function bodies (the frame base
     /// slot reserved for the activation). Mirrors the carrier override.
     frame_override: Option<u16>,
@@ -7747,10 +7755,19 @@ std::thread_local! {
     /// plugin sets this for exactly the duration of one fragment parse. It is
     /// a construction mode, not realm state: no value crosses threads.
     static FRAGMENT_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fragment mode only: the enclosing realm's global-environment layout,
+    /// read out of the eval host's catalog for exactly this parse.
+    static PINNED_GLOBALS: std::cell::RefCell<Option<crate::runtime::eval::PinnedGlobals>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn fragment_mode() -> bool {
     FRAGMENT_MODE.with(|mode| mode.get())
+}
+
+/// The pinned enclosing-realm global layout of the fragment being lowered.
+pub(super) fn pinned_globals() -> Option<crate::runtime::eval::PinnedGlobals> {
+    PINNED_GLOBALS.with(|slot| slot.borrow().clone())
 }
 
 struct FragmentModeGuard(bool);
@@ -7758,6 +7775,15 @@ struct FragmentModeGuard(bool);
 impl Drop for FragmentModeGuard {
     fn drop(&mut self) {
         FRAGMENT_MODE.with(|mode| mode.set(self.0));
+    }
+}
+
+struct PinnedGlobalsGuard(Option<crate::runtime::eval::PinnedGlobals>);
+
+impl Drop for PinnedGlobalsGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        PINNED_GLOBALS.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -7769,6 +7795,11 @@ impl Drop for FragmentModeGuard {
 /// root frame and host imports. The tail is published as the value
 /// (the completion record when the source can throw) instead of being
 /// converted into `typescript::throw_error`.
+///
+/// When the enclosing program published a shared global environment, the
+/// eval host hands this parse its exact entry layout through the host
+/// catalog; the fragment then reads and writes those entries instead of
+/// allocating a second environment of its own.
 pub(super) fn lower_fragment(
     script: &ast::Script,
     source: &str,
@@ -7778,6 +7809,11 @@ pub(super) fn lower_fragment(
 ) -> Result<FrontendIr, ParseError> {
     let previous = FRAGMENT_MODE.with(|mode| mode.replace(true));
     let _guard = FragmentModeGuard(previous);
+    let pinned = context
+        .host_api_catalog
+        .and_then(crate::runtime::eval::pinned_globals_from_catalog);
+    let previous_pinned = PINNED_GLOBALS.with(|slot| slot.replace(pinned));
+    let _pinned_guard = PinnedGlobalsGuard(previous_pinned);
     lower(script, source, source_id, base, context)
 }
 
@@ -8002,6 +8038,8 @@ helper_construct: None,
         eval_indirect_host: None,
         eval_bind_realm_host: None,
         eval_realm_carrier_host: None,
+        eval_realm_globals_host: None,
+        eval_bind_globals_host: None,
         frame_override: None,
         root_scope: None,
         timer_pin_base: None,
@@ -8564,6 +8602,8 @@ helper_construct: None,
         eval_indirect_host: None,
         eval_bind_realm_host: None,
         eval_realm_carrier_host: None,
+        eval_realm_globals_host: None,
+        eval_bind_globals_host: None,
         frame_override: None,
         root_scope: None,
         timer_pin_base: None,
@@ -8979,6 +9019,45 @@ helper_construct: None,
     }
     // Script strictness from the exact raw prologue; inherited by every
     // admitted function without its own directive.
+    //
+    // Enclosing-realm globals: install the two import names here, before any
+    // helper pool arms its next function index, because a helper pool reserves
+    // the index it will declare at and an import installed afterwards would
+    // take that index.
+    let publishes_globals = lower.globals.eval_pinned && lower.globals.shared;
+    let reads_globals = lower.globals.pinned.is_some();
+    if publishes_globals || reads_globals {
+        let realm_globals_host = context.install_host_function(
+            &mut base_ir,
+            crate::runtime::eval::REALM_GLOBALS_FUNCTION,
+            0,
+        )?;
+        if let Some(declaration) = base_ir
+            .functions
+            .iter_mut()
+            .find(|function| function.index == realm_globals_host)
+        {
+            declaration.return_schema = Some(TypeSchema::Int);
+            declaration.return_type = vm::ValueType::Int;
+        }
+        lower.eval_realm_globals_host = Some(realm_globals_host);
+    }
+    if publishes_globals {
+        let bind_globals_host = context.install_host_function(
+            &mut base_ir,
+            crate::runtime::eval::BIND_GLOBALS_FUNCTION,
+            2,
+        )?;
+        if let Some(declaration) = base_ir
+            .functions
+            .iter_mut()
+            .find(|function| function.index == bind_globals_host)
+        {
+            declaration.arg_schemas = vec![Some(TypeSchema::Int), Some(TypeSchema::String)];
+            declaration.return_type = vm::ValueType::Null;
+        }
+        lower.eval_bind_globals_host = Some(bind_globals_host);
+    }
     // Only append the object/function helpers when some source shape needs
     // them; pure numeric-array/string sources keep the accepted program
     // without dead native code.
@@ -9478,10 +9557,78 @@ helper_construct: None,
         next_entry: 0,
     });
     let mut body = Vec::new();
-    if lower.globals.shared {
+    if lower.globals.pinned.is_some() {
+        // A fragment adopts the enclosing realm's environment node: the
+        // packed handle comes from the eval host bridge, and the fragment's
+        // copy of the realm env helpers asserts the pinned entry count, so
+        // every read and write lands in the enclosing program's node.
+        let host = lower
+            .eval_realm_globals_host
+            .ok_or_else(|| lower.error(probe_span, "pinned realm globals host is missing"))?;
+        let env = lower.slot(probe_span)?;
+        body.push(Stmt::Let {
+            index: env,
+            declared_schema: Some(TypeSchema::Int),
+            expr: Lowerer::guest_call(host, Vec::new()),
+            line: lower.line(probe_span),
+        });
+        lower.global_env = Some(env);
+        if lower.closures.active() {
+            lower.current_env = lower.global_env;
+        }
+    } else if lower.globals.shared {
         lower.initialize_global_environment(probe_span, &mut body)?;
         if lower.closures.active() {
             lower.current_env = lower.global_env;
+        }
+        if lower.globals.eval_pinned {
+            // Publish the environment handle and its name layout once, so a
+            // later indirect eval fragment can be pinned to this exact node
+            // and entry numbering instead of allocating a second one.
+            let globals = crate::runtime::eval::PinnedGlobals {
+                count: lower.globals.count(),
+                entries: lower
+                    .globals
+                    .source_bindings
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| {
+                        (
+                            lower.graph.binding(*id).name.clone(),
+                            lower.globals.builtin_count() + index as i64,
+                        )
+                    })
+                    .collect(),
+            };
+            let realm_host = lower
+                .eval_realm_globals_host
+                .ok_or_else(|| lower.error(probe_span, "realm globals host is missing"))?;
+            // One real call site for each name the appended fragment imports:
+            // the merge and the registry bind them from the enclosing
+            // program's own imports.
+            let read = lower.slot(probe_span)?;
+            body.push(Stmt::Let {
+                index: read,
+                declared_schema: Some(TypeSchema::Int),
+                expr: Lowerer::guest_call(realm_host, Vec::new()),
+                line: lower.line(probe_span),
+            });
+            let bind_host = lower
+                .eval_bind_globals_host
+                .ok_or_else(|| lower.error(probe_span, "realm globals publish host is missing"))?;
+            let env = lower
+                .global_env
+                .ok_or_else(|| lower.error(probe_span, "shared environment unavailable"))?;
+            let ack = lower.slot(probe_span)?;
+            body.push(Stmt::Let {
+                index: ack,
+                declared_schema: Some(TypeSchema::Null),
+                expr: Lowerer::guest_call(
+                    bind_host,
+                    vec![Expr::Var(env), Expr::String(globals.encode())],
+                ),
+                line: lower.line(probe_span),
+            });
         }
     }
     reference::lower_script_statements(&mut lower, &script.body, &mut body)?;

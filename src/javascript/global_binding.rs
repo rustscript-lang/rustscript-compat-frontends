@@ -56,6 +56,16 @@ pub(super) struct Plan {
     /// or transitively), collected before statement scanning so function
     /// declarations see aliases declared later in the script.
     pub global_this_aliases: HashSet<BindingId>,
+    /// The source references `eval`, so every script binding is published in
+    /// the shared environment: indirect eval code reaches enclosing globals by
+    /// name, and a name is only reachable when its value lives in the
+    /// environment node rather than in a script-frame local slot.
+    pub eval_pinned: bool,
+    /// Fragment mode only: the enclosing program's environment layout, pinned
+    /// at eval-compile time. The fragment emits helpers with exactly this
+    /// entry count and reads/writes entries of this node; it allocates no
+    /// environment of its own.
+    pub pinned: Option<super::super::runtime::eval::PinnedGlobals>,
 }
 impl Plan {
     pub fn contains(&self, i: u8) -> bool {
@@ -71,13 +81,20 @@ impl Plan {
         self.mutated.count_ones() as i64
     }
     pub fn count(&self) -> i64 {
-        self.builtin_count() + self.source_bindings.len() as i64
+        match &self.pinned {
+            Some(pinned) => pinned.count,
+            None => self.builtin_count() + self.source_bindings.len() as i64,
+        }
     }
     pub fn source_entry(&self, id: BindingId) -> Option<i64> {
         self.source_bindings
             .iter()
             .position(|candidate| *candidate == id)
             .map(|index| self.builtin_count() + index as i64)
+    }
+    /// Fragment mode: entry index of an enclosing-realm global name.
+    pub fn pinned_entry(&self, name: &str) -> Option<i64> {
+        self.pinned.as_ref()?.entries.get(name).copied()
     }
 }
 pub(super) fn gc_requested(plan: &Plan) -> bool {
@@ -222,6 +239,10 @@ struct Scan<'a> {
     /// Syntactic loop nesting of the body currently being scanned.
     loop_depth: u32,
     source_property_writes: HashSet<BindingId>,
+    /// Fragment mode: the enclosing realm's pinned environment layout.
+    pinned: Option<super::super::runtime::eval::PinnedGlobals>,
+    /// Fragment mode: the source reads at least one name from that layout.
+    pinned_reference: bool,
 }
 impl<'a> Scan<'a> {
     fn binding(&self, mut scope: ScopeId, name: &str) -> Option<BindingId> {
@@ -231,6 +252,26 @@ impl<'a> Scan<'a> {
             }
             scope = self.g.scope(scope).parent?;
         }
+    }
+
+    /// Records that the source names the global `eval`.
+    ///
+    /// A binding of the same name outside the script scope shadows it and the
+    /// pin is unnecessary. A script-scope binding spelled `eval` really does
+    /// replace the global one, and over-approximating there only costs
+    /// environment entries, never correctness, so an unresolved name pins
+    /// too.
+    fn note_eval_reference(&mut self, name: &str, scope: ScopeId) {
+        if name != "eval" || self.plan.eval_pinned {
+            return;
+        }
+        if self
+            .binding(scope, name)
+            .is_some_and(|id| self.g.binding(id).scope != self.g.script)
+        {
+            return;
+        }
+        self.plan.eval_pinned = true;
     }
 
     fn is_global_this_value(&self, expression: &a::Expr, scope: ScopeId) -> bool {
@@ -302,6 +343,19 @@ impl<'a> Scan<'a> {
     }
 
     fn access(&mut self, scope: ScopeId, name: &str, write: bool, span: Span, proof: bool) {
+        self.note_eval_reference(name, scope);
+        if self.binding(scope, name).is_none()
+            && index(name).is_none()
+            && self
+                .pinned
+                .as_ref()
+                .is_some_and(|pinned| pinned.entries.contains_key(name))
+        {
+            // A fragment reads this name from the enclosing realm's pinned
+            // environment, so the fragment must lower on the realm route and
+            // emit the environment helpers pinned to that layout.
+            self.pinned_reference = true;
+        }
         if let Some(i) = canonical(self.g, scope, name) {
             let bit = 1 << i;
             if scope != self.g.script {
@@ -1191,6 +1245,12 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
         order: CallOrder::default(),
         loop_depth: 0,
         source_property_writes: HashSet::new(),
+        pinned: if super::lowerer::fragment_mode() {
+            super::lowerer::pinned_globals()
+        } else {
+            None
+        },
+        pinned_reference: false,
     };
     scan.collect_stmts(&script.body, g.script);
     for id in &g.scope(g.script).order {
@@ -1207,12 +1267,47 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
         first,
         used_aliases,
         source_property_writes,
+        pinned,
+        pinned_reference,
         ..
     } = scan;
     let mut source_bindings: Vec<_> = source_property_writes.into_iter().collect();
     source_bindings.sort_unstable_by_key(|id| id.0);
+    if plan.eval_pinned && !super::lowerer::fragment_mode() {
+        // Indirect eval code addresses the enclosing realm's globals by name,
+        // so every script-owned binding must be an environment entry: a value
+        // that only lives in a script-frame local slot is unreachable from an
+        // appended fragment. Ordered by binding id, which is the declaration
+        // order the environment layout is published with.
+        let mut published = Vec::new();
+        for id in g.scope(g.script).order.iter().copied() {
+            if index(&g.binding(id).name).is_some() || source_bindings.contains(&id) {
+                continue;
+            }
+            published.push(id);
+        }
+        if published.is_empty() {
+            // Nothing to publish: no environment, no layout, and the program
+            // keeps the exact IR it had before `eval` became observable.
+            plan.eval_pinned = false;
+        } else {
+            source_bindings.extend(published);
+            source_bindings.sort_unstable_by_key(|id| id.0);
+        }
+    }
     plan.shared |= !source_bindings.is_empty();
     plan.source_bindings = source_bindings;
+    if pinned_reference
+        && let Some(pinned) = pinned
+    {
+        // A fragment owns no environment: it adopts the enclosing realm's node
+        // and entry layout, so its helpers assert against the parent's count
+        // and address the parent's entries. Writable environment state also
+        // means this source must lower on the realm route. A fragment that
+        // references no enclosing global keeps its ordinary route and cost.
+        plan.pinned = Some(pinned);
+        plan.shared = true;
+    }
     plan.global_this_aliases = used_aliases;
     for (i, span) in first.into_iter().enumerate() {
         if let Some(span) = span {

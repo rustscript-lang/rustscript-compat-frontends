@@ -281,6 +281,44 @@ fn timer_source_catalog() -> Arc<vm::HostApiCatalog> {
     crate::runtime::timer::extend_catalog(&default_source_catalog())
 }
 
+/// The eval file route's catalog: the default source catalog plus the same-VM
+/// fragment `eval` host surface.
+fn eval_source_catalog() -> Arc<vm::HostApiCatalog> {
+    crate::runtime::eval::extend_catalog(&default_source_catalog())
+}
+
+fn eval_source_registry(catalog: &vm::HostApiCatalog) -> vm::VmResult<HostFunctionRegistry> {
+    let mut registry = default_source_registry(catalog)?;
+    crate::runtime::eval::eval_host_module().install_from_catalog(&mut registry, catalog)?;
+    Ok(registry)
+}
+
+/// Compile and run one ES5 source file that may call indirect `eval`.
+///
+/// This is the file-route mirror of
+/// [`compile_javascript_es5_eval_source`]: the same eval-extended catalog,
+/// the same registry including the `compat_eval` module, the same per-VM
+/// initialization, and Core's halt lines. A source that never mentions
+/// `eval` keeps byte-identical IR under this catalog (the eval module adds
+/// catalog entries only), so the route can be selected by a source scan
+/// without changing what a quiet source compiles to.
+pub fn run_javascript_es5_eval_file(
+    path: &std::path::Path,
+    fuel: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = eval_source_catalog();
+    let options =
+        super::javascript_es5_compile_options().with_host_api_catalog(Arc::clone(&catalog));
+    let issued = vm::compile_source_file_with_capture_certification_and_options(path, options)?;
+    let mut machine = issued.into_vm()?;
+    eval_source_registry(&catalog)?.bind_vm_cached(&mut machine)?;
+    initialize(&mut machine)?;
+    if let Some(fuel) = fuel {
+        machine.set_fuel(fuel);
+    }
+    run_es5_source_to_halt(&mut machine, fuel)
+}
+
 fn timer_source_registry(catalog: &vm::HostApiCatalog) -> vm::VmResult<HostFunctionRegistry> {
     let mut registry = default_source_registry(catalog)?;
     crate::runtime::timer::timer_host_module().install_from_catalog(&mut registry, catalog)?;
@@ -404,14 +442,14 @@ pub fn run_javascript_es5_timer_file(
     if let Some(fuel) = fuel {
         machine.set_fuel(fuel);
     }
-    run_timer_source_to_halt(&mut machine, fuel)?;
+    run_es5_source_to_halt(&mut machine, fuel)?;
     backend.drain(&mut machine);
     Ok(())
 }
 
-/// The run loop of [`run_javascript_es5_timer_file`], mirroring Core's CLI
+/// The run loop shared by the ES5 file routes, mirroring Core's CLI
 /// `run_vm_loop` for the three status kinds that loop handles.
-fn run_timer_source_to_halt(
+fn run_es5_source_to_halt(
     machine: &mut vm::Vm,
     fuel_recharge: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {

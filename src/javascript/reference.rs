@@ -575,7 +575,38 @@ pub(super) fn lower_get(lower: &Lowerer<'_>, ident: &ast::Ident) -> Result<Lower
             array_length: None,
             owned_roots: Vec::new(),
         }),
-        NameHit::Missing => Err(lower.error(ident.span, &format!("unknown local '{}'", ident.sym))),
+        NameHit::Missing => {
+            // A fragment resolves a name it does not declare against the
+            // enclosing realm's pinned environment: indirect eval code sees
+            // the enclosing program's globals and nothing else.
+            if let Some(entry) = lower.globals.pinned_entry(ident.sym.as_str()) {
+                let env = lower
+                    .global_env
+                    .ok_or_else(|| lower.error(ident.span, "pinned global environment unavailable"))?;
+                let helpers = lower
+                    .global_helpers
+                    .ok_or_else(|| lower.error(ident.span, "pinned global helpers unavailable"))?;
+                return Ok(Lowered {
+                    expr: Lowerer::guest_call(
+                        helpers.get,
+                        vec![
+                            Expr::Var(lower.active_carrier(ident.span)?),
+                            Expr::Var(env),
+                            Expr::Int(entry),
+                        ],
+                    ),
+                    kind: Kind::Dynamic,
+                    array_length: None,
+                    owned_roots: Vec::new(),
+                });
+            }
+            let message = if super::lowerer::fragment_mode() {
+                format!("`{}` is not a global of the enclosing realm", ident.sym)
+            } else {
+                format!("unknown local '{}'", ident.sym)
+            };
+            Err(lower.error(ident.span, &message))
+        }
     }
 }
 
@@ -4425,6 +4456,51 @@ pub(super) fn store_local(
     lowered: Lowered,
     out: &mut Vec<Stmt>,
 ) -> Result<(Expr, Kind), ParseError> {
+    if matches!(resolve(lower, name), NameHit::Missing)
+        && let Some(entry) = lower.globals.pinned_entry(name)
+    {
+        // A fragment assigning a name it does not declare writes the
+        // enclosing realm's pinned entry, so the parent observes the value.
+        // A name the fragment itself declares stays fragment-local storage.
+        let kind = lowered.kind;
+        let owned = lowered.owned_roots;
+        let (rhs, mut eval) = lower.bind_evaluation(lowered.expr, kind, span)?;
+        out.append(&mut eval);
+        let env = lower
+            .global_env
+            .ok_or_else(|| lower.error(span, "pinned global environment unavailable"))?;
+        let helpers = lower
+            .global_helpers
+            .ok_or_else(|| lower.error(span, "pinned global helpers unavailable"))?;
+        let ack = lower.slot(span)?;
+        let line = lower.line(span);
+        let store = Stmt::Let {
+            index: ack,
+            declared_schema: Some(TypeSchema::Int),
+            expr: Lowerer::guest_call(
+                helpers.set,
+                vec![
+                    Expr::Var(lower.active_carrier(span)?),
+                    Expr::Var(env),
+                    Expr::Int(entry),
+                    Expr::Var(rhs),
+                ],
+            ),
+            line,
+        };
+        if let Some(normal) = lower.pending_normal {
+            out.push(Stmt::IfElse {
+                condition: Expr::Var(normal),
+                then_branch: vec![store],
+                else_branch: Vec::new(),
+                line,
+            });
+        } else {
+            out.push(store);
+        }
+        release_consumed_roots(lower, &owned, rhs, span, out)?;
+        return Ok((Expr::Var(rhs), kind));
+    }
     if let NameHit::Global(i) = resolve(lower, name) {
         if let Some(id) = binding_id(lower, name) {
             lower.global_this_aliases.remove(&id);
@@ -7704,7 +7780,15 @@ fn ident_fact(
             lower.needs_ordinary_realm.set(true);
             Ok(ProfileFact::scalar(Kind::Dynamic))
         }
-        NameHit::Missing => Err(lower.error(ident.span, &format!("unknown local '{}'", ident.sym))),
+        NameHit::Missing => {
+            // The enclosing realm's pinned globals are ordinary dynamic
+            // values; a fragment reads them through the realm environment.
+            if lower.globals.pinned_entry(ident.sym.as_str()).is_some() {
+                lower.needs_ordinary_realm.set(true);
+                return Ok(ProfileFact::scalar(Kind::Dynamic));
+            }
+            Err(lower.error(ident.span, &format!("unknown local '{}'", ident.sym)))
+        }
     }
 }
 

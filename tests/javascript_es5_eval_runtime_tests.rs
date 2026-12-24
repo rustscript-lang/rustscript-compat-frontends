@@ -76,7 +76,24 @@ fn indirect_eval_reports_compile_failure_as_realm_error() {
 /// program's synthetic `__guest_type_*` named structs at `append_fragment`
 /// (`NamedStructConflict`), so the fragment is refused before it can run and
 /// the throw channel cannot be exercised end to end.
-#[ignore = "realm fragment append hits NamedStructConflict; needs Core-side struct merging or external helper bindings"]
+///
+/// The collision is not a frontend artifact: Core names every guest type
+/// declaration `__guest_type_m<module>_s<index>` where the index is that
+/// declaration's *alphabetical rank inside its compile* (CORE
+/// `src/compiler/linker.rs:76-78` plus `local_type_names.sort()` in CORE
+/// `src/compiler/source_loader/graph.rs`), and `append_fragment` compares the
+/// two programs' declarations by that rank-derived name (CORE
+/// `src/bytecode.rs` named-struct merge, `AppendError::NamedStructConflict`).
+/// Two compiles that legitimately declare different type sets therefore
+/// disagree about what `__guest_type_m0_s88` means. The frontend already
+/// emits the same ten JS-side names in both compiles (verified:
+/// `__CompatEs5Allocation` … `__Es5RegExpKernelResult`); the remaining
+/// declarations come from the fixed TS prelude and from compiler-synthesized
+/// nominal shapes, so identical decls cannot be produced frontend-side.
+/// Closing this needs a Core append channel that re-keys fragment guest types
+/// by declared name (or external root callable bindings), not Core-side
+/// merging of unequal declarations.
+#[ignore = "realm fragment append hits NamedStructConflict on rank-derived __guest_type_* names; needs a Core guest-type re-keying channel"]
 #[test]
 fn indirect_eval_guest_throw_carries_the_thrown_value() {
     assert_guest_bool(
@@ -127,12 +144,41 @@ fn eval_catalog_leaves_quiet_sources_byte_identical() {
 }
 
 
-/// Deferred: indirect eval of a free identifier needs the enclosing realm's
-/// global environment handle and a pinned manifest; the fragment compile has
-/// no channel for either, so `x` is refused at lowering and surfaces as a
-/// realm error instead of the parent's global value.
-#[ignore = "eval of parent globals needs the enclosing global-env handle and a pinned manifest"]
+/// Indirect eval code resolves names it does not declare against the
+/// enclosing realm's shared global environment. The lowering contract is
+/// verified end to end by
+/// `javascript_es5_eval_globals_wiring_tests.rs` (the parent publishes its
+/// entry layout, the fragment reads and writes the published entries).
+///
+/// Deferred at runtime: the fragment now needs the *realm* route (an
+/// environment read is a heap helper call), and Core's `append_fragment`
+/// refuses every realm fragment whose guest-type declaration set differs from
+/// the enclosing program's — the same `NamedStructConflict` as the throw test
+/// below, raised over rank-derived `__guest_type_*` names. This test starts
+/// passing as soon as that Core channel exists.
+#[ignore = "realm fragment append hits NamedStructConflict; lowering is covered by the globals wiring tests"]
 #[test]
 fn indirect_eval_sees_the_enclosing_realm_globals() {
     assert_guest_bool("var x=41;(1,eval)('x')===41", true);
+}
+
+/// A write from eval code to an enclosing global lands in the same
+/// environment entry, so the parent observes it (ES5 global-variable
+/// semantics for the names the enclosing program published). Same runtime
+/// boundary as the read case above.
+#[ignore = "realm fragment append hits NamedStructConflict; lowering is covered by the globals wiring tests"]
+#[test]
+fn indirect_eval_assignment_is_visible_to_the_parent() {
+    assert_guest_bool("var x=1;(1,eval)('x=5');x===5", true)
+}
+
+/// Names the enclosing realm never declared are not globals of the realm:
+/// the fragment refuses them at lowering, which reaches the guest as the
+/// realm's error rather than a silently undefined value.
+#[test]
+fn indirect_eval_refuses_a_name_the_enclosing_realm_never_declared() {
+    assert_guest_bool(
+        "var e=false;try{(1,eval)('nope===1');}catch(x){e=x.name==='TypeError';}e",
+        true,
+    );
 }

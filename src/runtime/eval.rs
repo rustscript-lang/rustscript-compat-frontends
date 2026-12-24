@@ -18,7 +18,23 @@
 //! `typescript::throw_error`). Compile/append failure becomes
 //! `syntax_error` (= 9), which the guest adapter maps to the realm's
 //! `SyntaxError` when it was already demanded, else its `TypeError`.
+//!
+//! Enclosing globals. Indirect eval code must observe the enclosing realm's
+//! global variables, but this realm keeps script `var` bindings in
+//! script-frame local slots, which an appended fragment cannot address. A
+//! program that names `eval` therefore publishes every script binding into
+//! the realm's shared environment node (the existing
+//! `__compat_es5_global_env_*` machinery), and its script calls
+//! `compat_eval::bind_globals` once with the packed environment handle and
+//! the name→entry layout it just allocated. `eval_indirect` pins the
+//! fragment compile to that layout through the only per-compile channel a
+//! `&'static` source plugin can read (the host catalog), the fragment imports
+//! `compat_eval::realm_globals` for the handle, and emits the realm's own
+//! environment helpers with the parent's entry count. A name outside the
+//! published layout is not a global of the realm: the fragment refuses it at
+//! lowering instead of reading a wrong entry.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use vm::host_extension::{guest_resource_effects, HostResourceTypeMeta};
@@ -33,6 +49,13 @@ use crate::javascript::{javascript_es5_fragment_compile_options, javascript_es5_
 pub const EVAL_INDIRECT_FUNCTION: &str = "compat_eval::eval_indirect";
 pub const REALM_CARRIER_FUNCTION: &str = "compat_eval::realm_carrier";
 pub const BIND_REALM_FUNCTION: &str = "compat_eval::bind_realm";
+pub const REALM_GLOBALS_FUNCTION: &str = "compat_eval::realm_globals";
+pub const BIND_GLOBALS_FUNCTION: &str = "compat_eval::bind_globals";
+/// Catalog-only marker: carries the enclosing realm's global-environment
+/// layout to the one fragment compile the eval host starts. It is never
+/// imported, never installed, and never called; it exists because a
+/// `&'static` source plugin's only per-compile input is the host catalog.
+pub const GLOBALS_MANIFEST_FUNCTION: &str = "compat_eval::eval_globals_manifest";
 pub const CARRIER_RESOURCE: &str = "compat.number_array";
 
 /// Completion kinds mirrored from the realm's private record.
@@ -56,6 +79,65 @@ fn realm_carrier_schema() -> HostFunctionSchema {
         .with_description("Carrier record of the enclosing realm")
 }
 
+fn realm_globals_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(REALM_GLOBALS_FUNCTION, Vec::new(), HostTypeSchema::Int)
+        .with_description("Packed global-environment handle of the enclosing realm")
+}
+
+fn bind_globals_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(
+        BIND_GLOBALS_FUNCTION,
+        vec![
+            HostParamSchema::value("environment", HostTypeSchema::Int),
+            HostParamSchema::value("layout", HostTypeSchema::String),
+        ],
+        HostTypeSchema::Null,
+    )
+    .with_description("Publishes the realm global-environment handle and its name layout")
+}
+
+/// The enclosing realm's global environment, pinned for one eval fragment.
+///
+/// `count` is the enclosing program's environment entry count (the value the
+/// realm's own `__compat_es5_global_env_*` helpers assert against), and
+/// `entries` maps a script-global name to its entry index. The fragment's
+/// lowering emits exactly those entries and no allocation, so a read or a
+/// write lands in the enclosing program's environment node.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedGlobals {
+    pub count: i64,
+    pub entries: BTreeMap<String, i64>,
+}
+
+impl PinnedGlobals {
+    /// `count|name=entry|name=entry`. Names are JS identifiers, which can
+    /// hold neither `|` nor `=`, so the encoding is unambiguous and
+    /// round-trips exactly.
+    pub fn encode(&self) -> String {
+        let mut text = self.count.to_string();
+        for (name, entry) in &self.entries {
+            text.push('|');
+            text.push_str(name);
+            text.push('=');
+            text.push_str(&entry.to_string());
+        }
+        text
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut parts = text.split('|');
+        let count = parts.next()?.parse::<i64>().ok()?;
+        let mut entries = BTreeMap::new();
+        for part in parts {
+            let (name, entry) = part.split_once('=')?;
+            if name.is_empty() || entries.insert(name.to_owned(), entry.parse::<i64>().ok()?).is_some() {
+                return None;
+            }
+        }
+        Some(Self { count, entries })
+    }
+}
+
 fn bind_realm_schema() -> HostFunctionSchema {
     HostFunctionSchema::with_return(
         BIND_REALM_FUNCTION,
@@ -65,16 +147,25 @@ fn bind_realm_schema() -> HostFunctionSchema {
     .with_description("Records the enclosing realm carrier for later eval fragments")
 }
 
-/// Per-VM eval realm binding captured by `bind_realm`: the enclosing realm's
-/// `__CompatRefCarrier` record (a guest map sharing one dispatcher/backing).
-#[derive(Clone, Debug)]
+/// Per-VM eval realm binding captured by `bind_realm`/`bind_globals`: the
+/// enclosing realm's `__CompatRefCarrier` record (a guest map sharing one
+/// dispatcher/backing) and, when the enclosing program published one, its
+/// shared global environment.
+#[derive(Clone, Debug, Default)]
 pub struct EvalRealmBinding {
-    carrier: Value,
+    carrier: Option<Value>,
+    /// Packed guest reference of the enclosing program's environment node.
+    environment: Option<i64>,
+    globals: Option<PinnedGlobals>,
 }
 
 impl EvalRealmBinding {
-    pub fn carrier(&self) -> Value {
+    pub fn carrier(&self) -> Option<Value> {
         self.carrier.clone()
+    }
+
+    pub fn globals(&self) -> Option<&PinnedGlobals> {
+        self.globals.as_ref()
     }
 }
 
@@ -120,10 +211,40 @@ fn bind_realm_descriptor() -> HostFunctionDescriptor {
     }
 }
 
+fn realm_globals_descriptor() -> HostFunctionDescriptor {
+    let schema = realm_globals_schema();
+    let effects = guest_resource_effects(&schema);
+    HostFunctionDescriptor {
+        schema,
+        binding: HostBindingDescriptor {
+            kind: HostBindingKind::Static,
+        },
+        adapter: HostAdapterDescriptor::Static(realm_globals),
+        effects,
+        resource_types: Vec::new(),
+    }
+}
+
+fn bind_globals_descriptor() -> HostFunctionDescriptor {
+    let schema = bind_globals_schema();
+    let effects = guest_resource_effects(&schema);
+    HostFunctionDescriptor {
+        schema,
+        binding: HostBindingDescriptor {
+            kind: HostBindingKind::Static,
+        },
+        adapter: HostAdapterDescriptor::Static(bind_globals),
+        effects,
+        resource_types: Vec::new(),
+    }
+}
+
 const EVAL_FUNCTIONS: &[fn() -> HostFunctionDescriptor] = &[
     eval_indirect_descriptor,
     realm_carrier_descriptor,
     bind_realm_descriptor,
+    realm_globals_descriptor,
+    bind_globals_descriptor,
 ];
 
 /// `compat_eval` host module: the same-VM fragment eval seam.
@@ -159,10 +280,52 @@ pub fn extend_catalog(base: &vm::HostApiCatalog) -> Arc<vm::HostApiCatalog> {
 }
 
 /// Compile options for one eval fragment: the fragment plugin plus the
-/// host surface the fragment helper layer imports.
-pub fn fragment_compile_options() -> CompileSourceFileOptions {
-    let catalog = extend_catalog(&crate::runtime::cli::reference_array_cli_effective_catalog());
+/// host surface the fragment helper layer imports, and — when the enclosing
+/// realm published a shared global environment — the pinned layout of that
+/// environment, carried in the one per-compile channel a `&'static` plugin
+/// can read (the host catalog).
+pub fn fragment_compile_options(pinned: Option<&PinnedGlobals>) -> CompileSourceFileOptions {
+    let base = extend_catalog(&crate::runtime::cli::reference_array_cli_effective_catalog());
+    let catalog = match pinned {
+        None => base,
+        Some(globals) => {
+            let mut builder = vm::HostApiCatalog::builder();
+            for resource in base.resources() {
+                builder.resource(resource.clone());
+            }
+            for schema in base.structs() {
+                builder.named_struct(schema.clone());
+            }
+            for function in base.functions() {
+                builder.function(function.clone());
+            }
+            builder.function(
+                HostFunctionSchema::with_return(
+                    GLOBALS_MANIFEST_FUNCTION,
+                    Vec::new(),
+                    HostTypeSchema::Null,
+                )
+                .with_description(globals.encode()),
+            );
+            Arc::new(
+                builder
+                    .build()
+                    .expect("eval fragment catalog with a pinned globals manifest"),
+            )
+        }
+    };
     javascript_es5_fragment_compile_options().with_host_api_catalog(catalog)
+}
+
+/// Reads the pinned global layout an enclosing realm handed to a fragment
+/// compile. `None` means the enclosing program published no shared global
+/// environment, so fragment code sees no enclosing globals at all.
+pub fn pinned_globals_from_catalog(catalog: &vm::HostApiCatalog) -> Option<PinnedGlobals> {
+    let candidates = catalog.functions_named(GLOBALS_MANIFEST_FUNCTION);
+    let [manifest] = candidates.as_slice() else {
+        return None;
+    };
+    PinnedGlobals::decode(&manifest.description)
 }
 
 fn map_field(key: &str) -> Value {
@@ -218,7 +381,16 @@ fn eval_indirect(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
             "compat_eval::eval_indirect requires one string actual".to_owned(),
         ));
     };
-    let options = fragment_compile_options();
+    // The enclosing program published its shared global environment (when it
+    // has one) before running, so this compile is pinned to that exact
+    // layout: the fragment reads and writes the enclosing realm's own
+    // environment entries and allocates nothing.
+    let pinned = vm
+        .host_context()
+        .module_state::<EvalRealmBinding>()
+        .and_then(EvalRealmBinding::globals)
+        .cloned();
+    let options = fragment_compile_options(pinned.as_ref());
     let entry = match vm.append_source_fragment(
         &source,
         javascript_es5_fragment_flavor(),
@@ -245,7 +417,7 @@ fn realm_carrier(vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
         let context = vm.host_context();
         context
             .module_state::<EvalRealmBinding>()
-            .map(EvalRealmBinding::carrier)
+            .and_then(|binding| binding.carrier())
     }
     .ok_or_else(|| vm::VmError::HostError("compat eval realm is not bound on this VM".to_owned()))?;
     Ok(CallOutcome::Return(CallReturn::one(carrier)))
@@ -257,8 +429,71 @@ fn bind_realm(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
             "compat_eval::bind_realm requires the realm carrier".to_owned(),
         ));
     };
-    vm.host_context()
-        .set_module_state(EvalRealmBinding { carrier });
+    let mut binding = vm
+        .host_context()
+        .module_state::<EvalRealmBinding>()
+        .cloned()
+        .unwrap_or_default();
+    binding.carrier = Some(carrier);
+    vm.host_context().set_module_state(binding);
+    Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
+}
+
+/// The enclosing realm's packed global-environment handle.
+///
+/// A fragment uses it as the environment operand of the realm's
+/// `__compat_es5_global_env_*` helpers, so its reads and writes land in the
+/// enclosing program's environment node instead of a second one. `0` means
+/// the enclosing program published no environment, and a fragment only ever
+/// imports this name when it was compiled against a pinned layout.
+fn realm_globals(vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+    let environment = {
+        let context = vm.host_context();
+        context
+            .module_state::<EvalRealmBinding>()
+            .and_then(|binding| binding.environment)
+    };
+    Ok(CallOutcome::Return(CallReturn::one(Value::Int(
+        environment.unwrap_or(0),
+    ))))
+}
+
+/// Publishes the enclosing program's environment handle and entry layout.
+///
+/// The enclosing script calls this once, right after it creates the
+/// environment node, so a later eval fragment can be pinned to that exact
+/// node and layout without a second environment or a shifted entry index.
+fn bind_globals(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+    let environment = args.first().and_then(|value| match value {
+        Value::Int(handle) => Some(*handle),
+        _ => None,
+    });
+    let layout = args.get(1).and_then(|value| match value {
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    });
+    let (Some(environment), Some(layout)) = (environment, layout) else {
+        return Err(vm::VmError::HostError(
+            "compat_eval::bind_globals requires the environment handle and its name layout"
+                .to_owned(),
+        ));
+    };
+    let Some(globals) = PinnedGlobals::decode(&layout) else {
+        return Err(vm::VmError::HostError(
+            "compat_eval::bind_globals received a malformed global name layout".to_owned(),
+        ));
+    };
+    eprintln!(
+        "EVALDEBUG bind_globals env={environment} layout={layout:?} decoded={globals:?}"
+    );
+    let mut binding = vm
+        .host_context()
+        .module_state::<EvalRealmBinding>()
+        .cloned()
+        .unwrap_or_default();
+    binding.environment = Some(environment);
+    binding.globals = Some(globals);
+    vm.host_context().set_module_state(binding);
     Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
 }
 
@@ -267,7 +502,11 @@ fn bind_realm(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
 /// The guest adapter refreshes it with `bind_realm` before each eval call so
 /// a VM that hosts more than one realm never reads a stale carrier.
 pub fn install_eval_realm(machine: &mut Vm, carrier: Value) {
-    machine
+    let mut binding = machine
         .host_context()
-        .set_module_state(EvalRealmBinding { carrier });
+        .module_state::<EvalRealmBinding>()
+        .cloned()
+        .unwrap_or_default();
+    binding.carrier = Some(carrier);
+    machine.host_context().set_module_state(binding);
 }

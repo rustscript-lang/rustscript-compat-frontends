@@ -254,6 +254,8 @@ mod tests {
                 eval_indirect_host: None,
                 eval_bind_realm_host: None,
                 eval_realm_carrier_host: None,
+                eval_realm_globals_host: None,
+                eval_bind_globals_host: None,
                 frame_override: None,
                 root_scope: None,
                 timer_pin_base: None,
