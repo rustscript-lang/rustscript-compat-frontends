@@ -7047,6 +7047,13 @@ pub(crate) fn append(
         None
     };
     let eval_api = if lower.eval_used.get() {
+        if let (Some(indirect_host), Some(bind_host), Some(realm_host)) = (
+            lower.eval_indirect_host,
+            lower.eval_bind_realm_host,
+            lower.eval_realm_carrier_host,
+        ) {
+        let syntax_allocator = optional_errors[OptionalError::Syntax as usize];
+        let units_helper = lower.ensure_print_managed_to_units(ir, span)?;
         let index = super::heap::fresh_index(lower, ir, span)?;
         let carrier = lower.slot(span)?;
         let args = lower.slot(span)?;
@@ -7054,20 +7061,93 @@ pub(crate) fn append(
         let sp = e.lower.ir_span(span);
         let argc = e.integer()?;
         let value = e.boxed()?;
+        let text = e.temp(T::String, E::String(String::new()))?;
+        let bound = e.temp(T::Null, E::Null)?;
+        let completion = e.temp(value::completion_schema(), value::completion_normal())?;
+        let carrier_check = e.temp(carrier_schema.clone(), var(carrier))?;
         let out = e.temp(
             value::logical_result_schema(),
             value::result_ok(value::completion_normal(), sp),
         )?;
-        let ok = vec![assign(
+        let syn = e.boxed()?;
+        let passthrough = vec![assign(
             out,
             value::result_ok(value::completion_return(var(value)), sp),
             line,
         )];
-        let fail = vec![assign(
+        let units_to_text = vm::BuiltinFunction::CompatUnitsToText.call_index();
+        // Compile/append failure through the completion channel (kind 9).
+        // The realm SyntaxError constructor is used when the parent already
+        // demanded it; otherwise the pinned TypeError allocator is the honest
+        // realm error (forced SyntaxError demand trips a bootstrap bound).
+        let syntax = match syntax_allocator {
+            Some(allocator) => vec![
+                assign(syn, call(allocator, vec![var(carrier), int(0)]), line),
+                assign(out, value::result_err(var(syn), sp), line),
+            ],
+            None => vec![assign(
+                out,
+                value::result_err(call(type_error, vec![var(carrier)]), sp),
+                line,
+            )],
+        };
+        // A guest throw keeps exact identity: the fragment's completion
+        // record carries the realm's own thrown record.
+        let thrown = vec![assign(
             out,
-            value::result_err(call(type_error, vec![var(carrier)]), sp),
+            value::result_err(value::field_of(var(completion), "value"), sp),
             line,
         )];
+        let normal = vec![
+            assign(
+                text,
+                call(
+                    units_to_text,
+                    vec![call(units_helper, vec![var(carrier), var(value)])],
+                ),
+                line,
+            ),
+            assign(bound, call(bind_host, vec![var(carrier)]), line),
+            // One real call site for the name the appended fragment imports:
+            // the merge resolves appended host imports by name, and the VM
+            // registry only binds names the parent program itself imports.
+            assign(carrier_check, call(realm_host, Vec::new()), line),
+            assign(
+                completion,
+                call(indirect_host, vec![var(text)]),
+                line,
+            ),
+            branch(
+                eq(value::field_of(var(completion), "kind"), int(9)),
+                syntax,
+                vec![branch(
+                    eq(value::field_of(var(completion), "kind"), int(2)),
+                    thrown,
+                    vec![branch(
+                        value::field_of(var(completion), "has_value"),
+                        vec![assign(
+                            out,
+                            value::result_ok(
+                                value::completion_return(value::field_of(
+                                    var(completion),
+                                    "value",
+                                )),
+                                sp,
+                            ),
+                            line,
+                        )],
+                        vec![assign(
+                            out,
+                            value::result_ok(value::completion_normal(), sp),
+                            line,
+                        )],
+                        line,
+                    )],
+                    line,
+                )],
+                line,
+            ),
+        ];
         let mut body = vec![assign(
             argc,
             call(vm::BuiltinFunction::Len.call_index(), vec![E::Borrow(Box::new(var(args)))]),
@@ -7084,7 +7164,7 @@ pub(crate) fn append(
                     ),
                     line,
                 ),
-                branch(tag_is(var(value), value::STRING), fail, ok, line),
+                branch(tag_is(var(value), value::STRING), normal, passthrough, line),
             ],
             vec![assign(
                 out,
@@ -7109,7 +7189,74 @@ pub(crate) fn append(
             var(out),
             line,
         );
-        Some(index)
+            Some(index)
+        } else {
+            // Plain catalog: the pinned metadata-only eval keeps its String
+            // refusal and never fake-evaluates source text.
+            let index = super::heap::fresh_index(lower, ir, span)?;
+            let carrier = lower.slot(span)?;
+            let args = lower.slot(span)?;
+            let mut e = Emit::new(lower, span, carrier)?;
+            let sp = e.lower.ir_span(span);
+            let argc = e.integer()?;
+            let value = e.boxed()?;
+            let out = e.temp(
+                value::logical_result_schema(),
+                value::result_ok(value::completion_normal(), sp),
+            )?;
+            let ok = vec![assign(
+                out,
+                value::result_ok(value::completion_return(var(value)), sp),
+                line,
+            )];
+            let fail = vec![assign(
+                out,
+                value::result_err(call(type_error, vec![var(carrier)]), sp),
+                line,
+            )];
+            let mut body = vec![assign(
+                argc,
+                call(vm::BuiltinFunction::Len.call_index(), vec![E::Borrow(Box::new(var(args)))]),
+                line,
+            )];
+            body.push(branch(
+                lt(int(0), var(argc)),
+                vec![
+                    assign(
+                        value,
+                        call(
+                            vm::BuiltinFunction::Get.call_index(),
+                            vec![E::Borrow(Box::new(var(args))), int(0)],
+                        ),
+                        line,
+                    ),
+                    branch(tag_is(var(value), value::STRING), fail, ok, line),
+                ],
+                vec![assign(
+                    out,
+                    value::result_ok(
+                        value::completion_return(value::undefined()),
+                        sp,
+                    ),
+                    line,
+                )],
+                line,
+            ));
+            let body = e.finish(body);
+            declare(
+                ir,
+                stmts,
+                "__compat_es5_eval",
+                index,
+                vec![carrier, args],
+                vec![carrier_schema.clone(), T::Array(Box::new(value::schema()))],
+                value::logical_result_schema(),
+                body,
+                var(out),
+                line,
+            );
+            Some(index)
+        }
     } else {
         None
     };

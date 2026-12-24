@@ -388,6 +388,14 @@ pub(super) struct Lowerer<'a> {
     /// Active carrier override inside function bodies (the carrier
     /// parameter slot). When `None`, the root realm carrier is used.
     carrier_override: Option<u16>,
+    /// Host index of `compat_eval::eval_indirect`, installed only when the
+    /// source admits indirect `eval`.
+    pub(super) eval_indirect_host: Option<u16>,
+    /// Host index of `compat_eval::bind_realm`, the enclosing carrier handoff.
+    pub(super) eval_bind_realm_host: Option<u16>,
+    /// Host index of `compat_eval::realm_carrier`. The parent calls it once so
+    /// the VM registry binds the name the appended fragment also imports.
+    pub(super) eval_realm_carrier_host: Option<u16>,
     /// Active root-frame override inside function bodies (the frame base
     /// slot reserved for the activation). Mirrors the carrier override.
     frame_override: Option<u16>,
@@ -7734,6 +7742,45 @@ impl Lowerer<'_> {
     }
 }
 
+std::thread_local! {
+    /// Fragment-mode lowering runs on the compiler's per-compile thread; the
+    /// plugin sets this for exactly the duration of one fragment parse. It is
+    /// a construction mode, not realm state: no value crosses threads.
+    static FRAGMENT_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn fragment_mode() -> bool {
+    FRAGMENT_MODE.with(|mode| mode.get())
+}
+
+struct FragmentModeGuard(bool);
+
+impl Drop for FragmentModeGuard {
+    fn drop(&mut self) {
+        FRAGMENT_MODE.with(|mode| mode.set(self.0));
+    }
+}
+
+/// Fragment-mode entry: lower the source as a piece of an enclosing realm.
+///
+/// Realm construction (carrier allocation, header/page-table bootstrap,
+/// intrinsic bootstrap, initial cell seeding) is suppressed; the fragment
+/// uses the enclosing realm's carrier and still emits its own per-invocation
+/// root frame and host imports. The tail is published as the value
+/// (the completion record when the source can throw) instead of being
+/// converted into `typescript::throw_error`.
+pub(super) fn lower_fragment(
+    script: &ast::Script,
+    source: &str,
+    source_id: u32,
+    base: u32,
+    context: &SourceFrontendContext<'_>,
+) -> Result<FrontendIr, ParseError> {
+    let previous = FRAGMENT_MODE.with(|mode| mode.replace(true));
+    let _guard = FragmentModeGuard(previous);
+    lower(script, source, source_id, base, context)
+}
+
 pub(super) fn lower(
     script: &ast::Script,
     source: &str,
@@ -7952,6 +7999,9 @@ helper_construct: None,
         function_this: None,
         function_args: None,
         carrier_override: None,
+        eval_indirect_host: None,
+        eval_bind_realm_host: None,
+        eval_realm_carrier_host: None,
         frame_override: None,
         root_scope: None,
         timer_pin_base: None,
@@ -8511,6 +8561,9 @@ helper_construct: None,
         function_this: None,
         function_args: None,
         carrier_override: None,
+        eval_indirect_host: None,
+        eval_bind_realm_host: None,
+        eval_realm_carrier_host: None,
         frame_override: None,
         root_scope: None,
         timer_pin_base: None,
@@ -8583,17 +8636,57 @@ helper_construct: None,
         &lower,
     )?;
     let mut statements = Vec::new();
-    // Fixed realm header plus zeroed page table through the existing
-    // factory; the static budget seeds the known fixed layout cost.
-    let carrier = heap_emitters::emit_bootstrap(
-        &mut lower,
-        helper_make,
-        helper_write,
-        helper_resize,
-        probe_span,
-        &mut statements,
-    )?;
-    lower.init_cells = (layout::PREFIX_CELLS + layout::FRAME_FIXED_CELLS) as u64;
+    let carrier_schema = base_ir
+        .functions
+        .iter()
+        .find(|function| function.index == helper_make)
+        .and_then(|function| function.return_schema.clone())
+        .ok_or_else(|| {
+            lower.error(
+                probe_span,
+                "JS source-function table requires the carrier helper return schema",
+            )
+        })?;
+    let carrier = if fragment_mode() {
+        // A fragment runs on an enclosing realm: no carrier allocation, no
+        // header/page-table bootstrap, and no initial cell seed. The carrier
+        // record is supplied by the enclosing realm through the eval host
+        // bridge and shares its dispatcher (hence its one B1 backing store).
+        let host = context.install_host_function(
+            &mut base_ir,
+            crate::runtime::eval::REALM_CARRIER_FUNCTION,
+            0,
+        )?;
+        if let Some(declaration) = base_ir
+            .functions
+            .iter_mut()
+            .find(|function| function.index == host)
+        {
+            declaration.return_schema = Some(carrier_schema.clone());
+            declaration.return_type = vm::ValueType::Map;
+        }
+        let slot = lower.slot(probe_span)?;
+        statements.push(Stmt::Let {
+            index: slot,
+            declared_schema: Some(carrier_schema.clone()),
+            expr: Lowerer::guest_call(host, Vec::new()),
+            line: lower.line(probe_span),
+        });
+        slot
+    } else {
+        // Fixed realm header plus zeroed page table through the existing
+        // factory; the static budget seeds the known fixed layout cost.
+        let carrier = heap_emitters::emit_bootstrap(
+            &mut lower,
+            helper_make,
+            helper_write,
+            helper_resize,
+            probe_span,
+            &mut statements,
+        )?;
+        lower.init_cells = (layout::PREFIX_CELLS + layout::FRAME_FIXED_CELLS) as u64;
+        carrier
+    };
     let decode = append_decode_int(&mut lower, &mut base_ir, probe_span, &mut statements)?;
     lower.helper_decode = Some(decode);
     lower.helper_int_identity = Some(super::prelude::object::append_int_identity(
@@ -8620,17 +8713,6 @@ helper_construct: None,
         helper_write,
         helpers,
     });
-    let carrier_schema = base_ir
-        .functions
-        .iter()
-        .find(|function| function.index == helper_make)
-        .and_then(|function| function.return_schema.clone())
-        .ok_or_else(|| {
-            lower.error(
-                probe_span,
-                "JS source-function table requires the carrier helper return schema",
-            )
-        })?;
     let string_eq = value_emitters::append_string_equality(
         &mut lower,
         &mut base_ir,
@@ -8823,6 +8905,77 @@ helper_construct: None,
             "compat_timer::clear_timeout",
             1,
         )?);
+    }
+    if lower.eval_used.get() {
+        let catalog = context
+            .host_api_catalog
+            .ok_or_else(|| lower.error(probe_span, "eval requires the approved catalog"))?;
+        let indirect = catalog.functions_named(crate::runtime::eval::EVAL_INDIRECT_FUNCTION);
+        let bind = catalog.functions_named(crate::runtime::eval::BIND_REALM_FUNCTION);
+        let realm = catalog.functions_named(crate::runtime::eval::REALM_CARRIER_FUNCTION);
+        let exact = matches!(indirect.as_slice(), [c] if c.params.len() == 1
+                && c.params[0].ty == vm::HostTypeSchema::String)
+            && matches!(bind.as_slice(), [c] if c.params.len() == 1)
+            && matches!(realm.as_slice(), [c] if c.params.is_empty());
+        if exact {
+            let indirect_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::EVAL_INDIRECT_FUNCTION,
+                1,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == indirect_host)
+            {
+                declaration.return_schema = Some(value::completion_schema());
+                declaration.return_type = vm::ValueType::Map;
+            }
+            lower.eval_indirect_host = Some(indirect_host);
+            let bind_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::BIND_REALM_FUNCTION,
+                1,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == bind_host)
+            {
+                // The carrier is the realm's `__CompatRefCarrier` record, not
+                // a bare resource handle: the catalog says Unknown so the
+                // runtime accepts it, and the IR declaration carries the exact
+                // schema the strict typing pass needs.
+                declaration.arg_schemas = vec![Some(carrier_schema.clone())];
+                declaration.return_type = vm::ValueType::Null;
+            }
+            lower.eval_bind_realm_host = Some(bind_host);
+            // The appended fragment imports `compat_eval::realm_carrier` for
+            // its carrier; the parent calls it once (in the eval adapter) so
+            // the registry binds that name and the merge resolves it.
+            let realm_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::REALM_CARRIER_FUNCTION,
+                0,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == realm_host)
+            {
+                declaration.return_schema = Some(carrier_schema.clone());
+                declaration.return_type = vm::ValueType::Map;
+            }
+            lower.eval_realm_carrier_host = Some(realm_host);
+            // The guest adapter maps a fragment compile failure to the realm's
+            // error constructor. Forcing the SyntaxError manifest is not yet
+            // safe (next note), so the TypeError allocator is the fallback.
+            // NOTE: forcing the SyntaxError manifest here is rejected by the
+            // realm bootstrap (`decode_int` guard) because the constructor
+            // demand is not accompanied by a source spelling; compile failures
+            // therefore use the realm TypeError until that latent bootstrap
+            // bound is fixed.
+        }
     }
     // Script strictness from the exact raw prologue; inherited by every
     // admitted function without its own directive.
@@ -9304,7 +9457,9 @@ helper_construct: None,
             carrier_schema.clone(),
         );
     }
-    if let Some(intrinsics) = lower.intrinsics {
+    // Realm construction is suppressed in fragment mode: the intrinsic
+    // bottom frame already exists in the enclosing realm's carrier.
+    if let Some(intrinsics) = lower.intrinsics.filter(|_| !fragment_mode()) {
         let sink = lower.slot(probe_span)?;
         statements.push(Stmt::Let {
             index: sink,

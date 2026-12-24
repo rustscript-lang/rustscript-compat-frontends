@@ -882,7 +882,24 @@ pub(super) fn lower_script_statements(
     } else {
         lower_stmt_list(lower, statements, out, false)
     };
-    if can_throw {
+    if super::lowerer::fragment_mode() {
+        // Fragment mode: an uncaught throw is not the program boundary. The
+        // fragment's tail value is the realm's private Completion record, so
+        // the eval bridge can map a throw to the exact thrown value and a
+        // normal completion to its value. Nothing converts to
+        // `typescript::throw_error` here.
+        if can_throw || enhanced {
+            if let Some(completion) = lower.pending_completion {
+                out.push(Stmt::Expr {
+                    expr: Expr::Var(completion),
+                    line: lower.line(statements[0].span()),
+                });
+            }
+        }
+        lower.pending_normal = None;
+        lower.pending_completion = None;
+        lower.pending_payload = None;
+    } else if can_throw {
         let span = statements[0].span();
         emit_uncaught_script_throw(lower, span, out)?;
         lower.pending_normal = None;

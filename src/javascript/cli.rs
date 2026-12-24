@@ -169,6 +169,27 @@ pub fn compile_javascript_es5_source(source: &str) -> Result<vm::Vm, Box<dyn std
     Ok(machine)
 }
 
+/// In-memory Script compiled against the `compat_eval` catalog and registry.
+///
+/// The parent program declares the eval host surface (including the fragment
+/// helper imports), so the VM registry must expose it before the first run.
+pub fn compile_javascript_es5_eval_source(source: &str) -> Result<vm::Vm, Box<dyn std::error::Error>> {
+    let catalog = crate::runtime::eval::extend_catalog(&default_source_catalog());
+    let options =
+        super::javascript_es5_compile_options().with_host_api_catalog(Arc::clone(&catalog));
+    let issued = vm::compile_source_with_flavor_and_options_with_capture_certification(
+        source,
+        super::javascript_es5_flavor(),
+        options,
+    )?;
+    let mut machine = issued.into_vm()?;
+    let mut registry = default_source_registry(&catalog)?;
+    crate::runtime::eval::eval_host_module().install_from_catalog(&mut registry, &catalog)?;
+    registry.bind_vm_cached(&mut machine)?;
+    initialize(&mut machine)?;
+    Ok(machine)
+}
+
 /// In-memory Script compiled against the `Date.now` catalog and registry.
 pub fn compile_javascript_es5_date_now_source(
     source: &str,

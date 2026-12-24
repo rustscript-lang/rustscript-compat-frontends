@@ -75,8 +75,19 @@ pub struct JavaScriptEs5Plugin;
 
 pub static JAVASCRIPT_ES5_PLUGIN: JavaScriptEs5Plugin = JavaScriptEs5Plugin;
 
+/// Fragment-mode plugin: same admission and lowering, but realm construction
+/// is suppressed because the fragment executes on an enclosing realm.
+pub struct JavaScriptEs5FragmentPlugin;
+
+pub static JAVASCRIPT_ES5_FRAGMENT_PLUGIN: JavaScriptEs5FragmentPlugin =
+    JavaScriptEs5FragmentPlugin;
+
 pub fn javascript_es5_flavor() -> SourceFlavor {
     SourceFlavor::Plugin(FrontendId::new("javascript-es5"))
+}
+
+pub fn javascript_es5_fragment_flavor() -> SourceFlavor {
+    SourceFlavor::Plugin(FrontendId::new("javascript-es5-fragment"))
 }
 
 fn es5_number_tag() -> i64 {
@@ -85,6 +96,59 @@ fn es5_number_tag() -> i64 {
 
 pub fn javascript_es5_compile_options() -> CompileSourceFileOptions {
     CompileSourceFileOptions::new().with_source_plugin(&JAVASCRIPT_ES5_PLUGIN)
+}
+
+pub fn javascript_es5_fragment_compile_options() -> CompileSourceFileOptions {
+    CompileSourceFileOptions::new().with_source_plugin(&JAVASCRIPT_ES5_FRAGMENT_PLUGIN)
+}
+
+impl SourcePlugin for JavaScriptEs5FragmentPlugin {
+    fn descriptor(&self) -> SourceFrontendDescriptor {
+        SourceFrontendDescriptor {
+            id: FrontendId::new("javascript-es5-fragment"),
+            extensions: &["js"],
+            typing_policy: FrontendTypingPolicy::Strict,
+            supports_ownership_checking: true,
+        }
+    }
+
+    fn parse_source(
+        &self,
+        source: &str,
+        context: &SourceFrontendContext<'_>,
+    ) -> Result<FrontendIr, ParseError> {
+        let (script, base) = parser::parse_script(source, context.source_id)?;
+        lowerer::lower_fragment(&script, source, context.source_id, base, context)
+    }
+
+    fn module_type_exports(
+        &self,
+        _source: &str,
+        _context: &SourceFrontendContext<'_>,
+        _ir: &FrontendIr,
+    ) -> Result<Vec<FrontendTypeExport>, ParseError> {
+        Ok(Vec::new())
+    }
+
+    fn validate_typed_ir(
+        &self,
+        _typed_ir: &vm::compiler::FrontendTypedIr<'_>,
+    ) -> Result<(), vm::compiler::CompileError> {
+        Ok(())
+    }
+
+    fn parse_module_imports(
+        &self,
+        _source: &str,
+        _path: &Path,
+        _context: &SourceFrontendContext<'_>,
+    ) -> Result<Vec<vm::ModuleImport>, SourcePathError> {
+        Ok(Vec::new())
+    }
+
+    fn strip_import_directives(&self, source: &str) -> String {
+        source.to_owned()
+    }
 }
 
 impl SourcePlugin for JavaScriptEs5Plugin {
