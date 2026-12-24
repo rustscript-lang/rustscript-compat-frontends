@@ -72,33 +72,32 @@ fn indirect_eval_reports_compile_failure_as_realm_error() {
     );
 }
 
-/// Deferred on a Core *host-import slot* boundary, not on guest types.
+/// Deferred at runtime on a Core *host-import identity* boundary, not on guest
+/// types and not on throw mapping.
 ///
-/// With declared-name unification (CORE `append_fragment`'s
-/// `plan_guest_type_renames`, PR #53 head `1a88a5f`) the fragment's guest type
-/// declarations now append cleanly: `append_fragment` returns `Ok` and the
-/// merged program carries both the parent's and the fragment's imports. Measured
-/// on this pin with `var x=41;(1,eval)('x')===41`: the parent program has 16
-/// imports, the merged program has 28.
+/// PR #53 head `8adb0fc3` (append-time import adoption by name, plus registry
+/// retention in `bind_vm_cached`) removes the old positional `InvalidCall`
+/// refusal, but the fragment's host imports are still appended rather than
+/// adopted. Measured on this pin with `var x=41;(1,eval)('x')===41`:
+/// `append_fragment` returns `Ok` and the merged program carries 28 imports —
+/// the parent's 16 plus all 12 of the fragment's, duplicates included.
 ///
-/// Execution then stops at the fragment's *first* host call. CORE
-/// `src/bytecode.rs` appends the fragment's imports after the parent's and
-/// relocates every host-call operand by `delta_import` (the parent's import
-/// count), but a VM bound through `HostFunctionRegistry::bind_vm_cached` gets
-/// its slots positionally (`Vm::register_function`), leaving
-/// `host_function_symbols` empty. `Vm::ensure_call_bindings` therefore takes its
-/// legacy positional path and refuses every appended slot with
-/// `InvalidCall(<parent import count>)` — here `InvalidCall(16)`, the first
-/// appended slot.
+/// The adoption predicate compares full `HostImportSchema` values, which are
+/// `PartialEq`/`Eq`/`Hash` over every field including the catalog
+/// `fingerprint` (Core `src/host_api.rs`), so a fragment compiled against its
+/// own eval-extended catalog can never match the parent's schema identity even
+/// when name, arity and return type agree. The appended slot then cannot be
+/// resolved either (`catalog_by_schema` lookup in
+/// `resolve_import_registry_slot`), and execution stops at the fragment's
+/// first host call with `UnboundImport("__compat_array_owner::allocate")`.
 ///
 /// The frontend imports only names the enclosing realm already declares
 /// (`arrays::*`, `__compat_array_owner::*`, `typescript::throw_error`,
-/// `compat_eval::realm_globals`), so adopting a parent slot for the same
-/// name+arity would bind every appended slot. Closing this needs that Core
-/// channel (append-time import adoption or a binding hook for appended slots);
-/// no frontend-side binding change reaches it, because the registry bind path is
+/// `compat_eval::realm_globals`), so a fingerprint-insensitive adoption (or a
+/// binding hook for appended slots) would bind every appended slot. No
+/// frontend-side binding change reaches it: the registry bind path is
 /// positional and a re-bind requires an unbound VM.
-#[ignore = "Core append appends fragment host imports but a positionally-bound VM has no slots for them (InvalidCall at the first appended slot); needs append-time import adoption by name"]
+#[ignore = "Core append_fragment still appends the fragment's 12 host imports (16 -> 28) instead of adopting them; schema identity includes the catalog fingerprint, so the appended slot cannot resolve and the fragment run stops at UnboundImport(\"__compat_array_owner::allocate\")"]
 #[test]
 fn indirect_eval_guest_throw_carries_the_thrown_value() {
     assert_guest_bool(
@@ -155,13 +154,13 @@ fn eval_catalog_leaves_quiet_sources_byte_identical() {
 /// `javascript_es5_eval_globals_wiring_tests.rs` (the parent publishes its
 /// entry layout, the fragment reads and writes the published entries).
 ///
-/// Deferred at runtime on the same Core host-import slot boundary as the throw
-/// test below: the guest-type half is fixed on this pin (`append_fragment`
-/// adopts declared type names, so the realm fragment merges and installs —
-/// 16 parent imports become 28), but the first appended host call is refused
-/// with `InvalidCall(16)` because the VM binds hosts positionally and has no
-/// slots past its own import count.
-#[ignore = "realm fragment merges now, but its first appended host import has no VM slot (InvalidCall(16)); needs Core append-time import adoption by name"]
+/// Deferred at runtime on the same Core host-import identity boundary as the
+/// throw test above: the guest-type half is fixed on this pin (`append_fragment`
+/// adopts declared type names, so the realm fragment merges and installs), but
+/// the merge still appends the fragment's 12 host imports instead of adopting
+/// them (16 parent imports become 28), and the fragment's first host call
+/// stops with `UnboundImport("__compat_array_owner::allocate")`.
+#[ignore = "realm fragment merges, but its 12 host imports are appended (16 -> 28), not adopted; the appended slot cannot resolve, so the run stops at UnboundImport(\"__compat_array_owner::allocate\")"]
 #[test]
 fn indirect_eval_sees_the_enclosing_realm_globals() {
     assert_guest_bool("var x=41;(1,eval)('x')===41", true);
@@ -170,8 +169,8 @@ fn indirect_eval_sees_the_enclosing_realm_globals() {
 /// A write from eval code to an enclosing global lands in the same
 /// environment entry, so the parent observes it (ES5 global-variable
 /// semantics for the names the enclosing program published). Same Core
-/// host-import slot boundary as the read case above.
-#[ignore = "realm fragment merges now, but its first appended host import has no VM slot (InvalidCall(16)); needs Core append-time import adoption by name"]
+/// host-import identity boundary as the read case above.
+#[ignore = "realm fragment merges, but its 12 host imports are appended (16 -> 28), not adopted; the appended slot cannot resolve, so the run stops at UnboundImport(\"__compat_array_owner::allocate\")"]
 #[test]
 fn indirect_eval_assignment_is_visible_to_the_parent() {
     assert_guest_bool("var x=1;(1,eval)('x=5');x===5", true)
