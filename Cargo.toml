@@ -15,8 +15,8 @@ name = "pd-vm-compat-run"
 path = "src/bin/pd-vm-compat-run.rs"
 
 [dependencies]
-pd-host-function = { git = "https://github.com/rustscript-lang/rustscript", rev = "8adb0fc3b7f8dc9107bf4285653d40211271cebb", package = "pd-host-function" }
-pd-vm = { git = "https://github.com/rustscript-lang/rustscript", rev = "8adb0fc3b7f8dc9107bf4285653d40211271cebb" }
+pd-host-function = { git = "https://github.com/rustscript-lang/rustscript", rev = "42338480bddb09bc9583c762504ce52e221d8676", package = "pd-host-function" }
+pd-vm = { git = "https://github.com/rustscript-lang/rustscript", rev = "42338480bddb09bc9583c762504ce52e221d8676" }
 swc_common = "26.0.0"
 swc_ecma_ast = "29.0.2"
 swc_ecma_parser = { version = "46.0.0", default-features = false, features = ["typescript", "stacker"] }

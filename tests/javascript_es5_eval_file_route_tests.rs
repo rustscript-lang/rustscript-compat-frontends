@@ -57,14 +57,10 @@ fn eval_file_route_runs_indirect_eval_on_the_product_binary() {
 /// The same route serves the enclosing-realm globals, so a real file can read
 /// a value the parent declared.
 ///
-/// Deferred today on the Core host-import identity boundary: the fragment
-/// merges (declared-name type unification), but its 12 host imports are
-/// appended rather than adopted (16 parent imports become 28), and the
-/// fragment's first host call fails to resolve
-/// (`UnboundImport("__compat_array_owner::allocate")` at the fragment's code
-/// offset). The lowering and product wiring that reach the append are covered by
-/// `javascript_es5_eval_globals_wiring_tests.rs`.
-#[ignore = "the realm fragment's appended host imports have no resolvable slot (16 -> 28, UnboundImport(\"__compat_array_owner::allocate\")); needs fingerprint-insensitive import adoption in Core"]
+/// Enforced with Core `42338480` append-time import adoption on structural
+/// identity: the fragment's unchanged host imports reuse the enclosing
+/// program's slots instead of being appended, so the fragment's host calls
+/// resolve on the parent's registry and the piped print sees `true`.
 #[test]
 fn eval_file_route_reads_the_enclosing_realm_globals() {
     let path = fixture("globals.js", "var x=41; print((1,eval)('x')===41);");

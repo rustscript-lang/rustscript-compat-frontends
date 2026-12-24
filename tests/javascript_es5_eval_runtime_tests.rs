@@ -72,32 +72,33 @@ fn indirect_eval_reports_compile_failure_as_realm_error() {
     );
 }
 
-/// Deferred at runtime on a Core *host-import identity* boundary, not on guest
+/// Deferred at runtime on the fragment's *throw seam identity*, not on guest
 /// types and not on throw mapping.
 ///
-/// PR #53 head `8adb0fc3` (append-time import adoption by name, plus registry
-/// retention in `bind_vm_cached`) removes the old positional `InvalidCall`
-/// refusal, but the fragment's host imports are still appended rather than
-/// adopted. Measured on this pin with `var x=41;(1,eval)('x')===41`:
-/// `append_fragment` returns `Ok` and the merged program carries 28 imports —
-/// the parent's 16 plus all 12 of the fragment's, duplicates included.
+/// Core PR #53 head `42338480` adopts a fragment import on structural identity
+/// (`HostImportSchema::structurally_eq` — name, arity, parameter value
+/// type/passing mode and return type; the catalog fingerprint and parameter
+/// names are ignored). Measured on this pin with
+/// `var got=false;try{(1,eval)("throw {a:7}");}catch(x){got=x.a===7;}got`,
+/// pinned to the enclosing layout `got=0`: the parent carries 16 imports with
+/// 16 schemas, the fragment declares 12 with 12, adoption fires for 11 of them,
+/// and the merged program carries 17 imports — `16 -> 17`, one append.
 ///
-/// The adoption predicate compares full `HostImportSchema` values, which are
-/// `PartialEq`/`Eq`/`Hash` over every field including the catalog
-/// `fingerprint` (Core `src/host_api.rs`), so a fragment compiled against its
-/// own eval-extended catalog can never match the parent's schema identity even
-/// when name, arity and return type agree. The appended slot then cannot be
-/// resolved either (`catalog_by_schema` lookup in
-/// `resolve_import_registry_slot`), and execution stops at the fragment's
-/// first host call with `UnboundImport("__compat_array_owner::allocate")`.
-///
-/// The frontend imports only names the enclosing realm already declares
-/// (`arrays::*`, `__compat_array_owner::*`, `typescript::throw_error`,
-/// `compat_eval::realm_globals`), so a fingerprint-insensitive adoption (or a
-/// binding hook for appended slots) would bind every appended slot. No
-/// frontend-side binding change reaches it: the registry bind path is
-/// positional and a re-bind requires an unbound VM.
-#[ignore = "Core append_fragment still appends the fragment's 12 host imports (16 -> 28) instead of adopting them; schema identity includes the catalog fingerprint, so the appended slot cannot resolve and the fragment run stops at UnboundImport(\"__compat_array_owner::allocate\")"]
+/// The one append is the fragment's `throw` seam: it declares
+/// `typescript::throw_error` with arity 1 returning `Unknown` and *no* catalog
+/// schema, while the enclosing program's slot for the same name is arity 1
+/// returning `Null` with the catalog schema (`message: String` by value,
+/// `-> null`). Adoption keys candidates on `(name, arity, return_type)` before
+/// `adoptable_import` ever runs (`plan_fragment_imports`), so the return-type
+/// difference means no candidate is even considered; the appended slot then
+/// carries no schema, and `resolve_import_registry_slot`'s schema-less branch
+/// refuses a name the registry holds a catalog overload for:
+/// `HostError("host import 'typescript::throw_error' has 1 catalog overloads;
+/// full schema and fingerprint are required")`. The fix belongs to the
+/// fragment lowering emitting the catalog identity for that seam (return
+/// `Null`, the `String` parameter, and its schema), not to a Core adoption
+/// relaxation.
+#[ignore = "fragment adopts 11 of 12 host imports (16 -> 17 merged), but its throw seam declares typescript::throw_error arity 1 -> Unknown with no catalog schema while the parent slot returns Null with one, so the (name, arity, return_type) adoption key never matches and the schema-less appended slot fails with HostError(host import 'typescript::throw_error' has 1 catalog overloads; full schema and fingerprint are required)"]
 #[test]
 fn indirect_eval_guest_throw_carries_the_thrown_value() {
     assert_guest_bool(
@@ -154,13 +155,11 @@ fn eval_catalog_leaves_quiet_sources_byte_identical() {
 /// `javascript_es5_eval_globals_wiring_tests.rs` (the parent publishes its
 /// entry layout, the fragment reads and writes the published entries).
 ///
-/// Deferred at runtime on the same Core host-import identity boundary as the
-/// throw test above: the guest-type half is fixed on this pin (`append_fragment`
-/// adopts declared type names, so the realm fragment merges and installs), but
-/// the merge still appends the fragment's 12 host imports instead of adopting
-/// them (16 parent imports become 28), and the fragment's first host call
-/// stops with `UnboundImport("__compat_array_owner::allocate")`.
-#[ignore = "realm fragment merges, but its 12 host imports are appended (16 -> 28), not adopted; the appended slot cannot resolve, so the run stops at UnboundImport(\"__compat_array_owner::allocate\")"]
+/// Enforced at runtime on Core `42338480`: append-time import adoption compares
+/// structural identity only, so the fragment's unchanged imports (compiled
+/// against the pinned eval catalog, hence a different catalog fingerprint)
+/// reuse the enclosing program's slots instead of appending duplicates. This
+/// read-only slice adopts all of them and runs on the enclosing realm.
 #[test]
 fn indirect_eval_sees_the_enclosing_realm_globals() {
     assert_guest_bool("var x=41;(1,eval)('x')===41", true);
@@ -168,9 +167,9 @@ fn indirect_eval_sees_the_enclosing_realm_globals() {
 
 /// A write from eval code to an enclosing global lands in the same
 /// environment entry, so the parent observes it (ES5 global-variable
-/// semantics for the names the enclosing program published). Same Core
-/// host-import identity boundary as the read case above.
-#[ignore = "realm fragment merges, but its 12 host imports are appended (16 -> 28), not adopted; the appended slot cannot resolve, so the run stops at UnboundImport(\"__compat_array_owner::allocate\")"]
+/// semantics for the names the enclosing program published). Structurally
+/// adopted imports (Core `42338480`) keep the fragment on the enclosing
+/// realm's environment node, so the write is visible to the parent.
 #[test]
 fn indirect_eval_assignment_is_visible_to_the_parent() {
     assert_guest_bool("var x=1;(1,eval)('x=5');x===5", true)
