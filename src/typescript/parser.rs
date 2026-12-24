@@ -547,6 +547,10 @@ fn empty_frontend_ir() -> FrontendIr {
         host_api_metadata: None,
         semantic_index: None,
         parsed_semantic_index: None,
+        // Core's linker derives declared-name provenance from the declaration
+        // table itself (CORE `src/compiler/linker.rs` guest-type remap), so the
+        // frontend never has to supply it.
+        guest_type_declared_names: HashMap::new(),
         catalog_visibility: None,
         lexer_tokens: Vec::new(),
     }
@@ -2208,6 +2212,10 @@ impl<'a> Lowerer<'a> {
             semantic_index: None,
             parsed_semantic_index: Some(parsed),
             catalog_visibility: Some(self.catalog_visibility),
+            // Core's linker records the declared spelling for every guest
+            // `struct_schemas` entry from the declaration table itself, so the
+            // frontend emits no provenance map of its own.
+            guest_type_declared_names: HashMap::new(),
             lexer_tokens: Vec::new(),
         })
     }

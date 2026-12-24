@@ -14,9 +14,11 @@
 //!   and the exact cost/IR it had before, and a source that publishes no
 //!   script binding keeps its pre-`eval` IR unchanged.
 //!
-//! End-to-end execution of the realm fragment is still refused by Core's
-//! `append_fragment` named-struct merge (`AppendError::NamedStructConflict`
-//! over rank-derived `__guest_type_*` names); see
+//! End-to-end execution of the realm fragment is gated on a Core host-import
+//! slot boundary, not on guest types: on the pinned Core head `append_fragment`
+//! adopts guest type declarations by declared name, so the realm fragment
+//! merges and installs, but the appended host imports have no slot on a
+//! positionally-bound VM (`InvalidCall` at the first appended slot); see
 //! `javascript_es5_eval_runtime_tests.rs` for that boundary.
 
 use std::collections::BTreeMap;

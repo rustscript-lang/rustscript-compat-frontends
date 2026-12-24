@@ -72,28 +72,33 @@ fn indirect_eval_reports_compile_failure_as_realm_error() {
     );
 }
 
-/// Deferred: a realm-using fragment currently collides with the enclosing
-/// program's synthetic `__guest_type_*` named structs at `append_fragment`
-/// (`NamedStructConflict`), so the fragment is refused before it can run and
-/// the throw channel cannot be exercised end to end.
+/// Deferred on a Core *host-import slot* boundary, not on guest types.
 ///
-/// The collision is not a frontend artifact: Core names every guest type
-/// declaration `__guest_type_m<module>_s<index>` where the index is that
-/// declaration's *alphabetical rank inside its compile* (CORE
-/// `src/compiler/linker.rs:76-78` plus `local_type_names.sort()` in CORE
-/// `src/compiler/source_loader/graph.rs`), and `append_fragment` compares the
-/// two programs' declarations by that rank-derived name (CORE
-/// `src/bytecode.rs` named-struct merge, `AppendError::NamedStructConflict`).
-/// Two compiles that legitimately declare different type sets therefore
-/// disagree about what `__guest_type_m0_s88` means. The frontend already
-/// emits the same ten JS-side names in both compiles (verified:
-/// `__CompatEs5Allocation` … `__Es5RegExpKernelResult`); the remaining
-/// declarations come from the fixed TS prelude and from compiler-synthesized
-/// nominal shapes, so identical decls cannot be produced frontend-side.
-/// Closing this needs a Core append channel that re-keys fragment guest types
-/// by declared name (or external root callable bindings), not Core-side
-/// merging of unequal declarations.
-#[ignore = "realm fragment append hits NamedStructConflict on rank-derived __guest_type_* names; needs a Core guest-type re-keying channel"]
+/// With declared-name unification (CORE `append_fragment`'s
+/// `plan_guest_type_renames`, PR #53 head `1a88a5f`) the fragment's guest type
+/// declarations now append cleanly: `append_fragment` returns `Ok` and the
+/// merged program carries both the parent's and the fragment's imports. Measured
+/// on this pin with `var x=41;(1,eval)('x')===41`: the parent program has 16
+/// imports, the merged program has 28.
+///
+/// Execution then stops at the fragment's *first* host call. CORE
+/// `src/bytecode.rs` appends the fragment's imports after the parent's and
+/// relocates every host-call operand by `delta_import` (the parent's import
+/// count), but a VM bound through `HostFunctionRegistry::bind_vm_cached` gets
+/// its slots positionally (`Vm::register_function`), leaving
+/// `host_function_symbols` empty. `Vm::ensure_call_bindings` therefore takes its
+/// legacy positional path and refuses every appended slot with
+/// `InvalidCall(<parent import count>)` — here `InvalidCall(16)`, the first
+/// appended slot.
+///
+/// The frontend imports only names the enclosing realm already declares
+/// (`arrays::*`, `__compat_array_owner::*`, `typescript::throw_error`,
+/// `compat_eval::realm_globals`), so adopting a parent slot for the same
+/// name+arity would bind every appended slot. Closing this needs that Core
+/// channel (append-time import adoption or a binding hook for appended slots);
+/// no frontend-side binding change reaches it, because the registry bind path is
+/// positional and a re-bind requires an unbound VM.
+#[ignore = "Core append appends fragment host imports but a positionally-bound VM has no slots for them (InvalidCall at the first appended slot); needs append-time import adoption by name"]
 #[test]
 fn indirect_eval_guest_throw_carries_the_thrown_value() {
     assert_guest_bool(
@@ -150,13 +155,13 @@ fn eval_catalog_leaves_quiet_sources_byte_identical() {
 /// `javascript_es5_eval_globals_wiring_tests.rs` (the parent publishes its
 /// entry layout, the fragment reads and writes the published entries).
 ///
-/// Deferred at runtime: the fragment now needs the *realm* route (an
-/// environment read is a heap helper call), and Core's `append_fragment`
-/// refuses every realm fragment whose guest-type declaration set differs from
-/// the enclosing program's — the same `NamedStructConflict` as the throw test
-/// below, raised over rank-derived `__guest_type_*` names. This test starts
-/// passing as soon as that Core channel exists.
-#[ignore = "realm fragment append hits NamedStructConflict; lowering is covered by the globals wiring tests"]
+/// Deferred at runtime on the same Core host-import slot boundary as the throw
+/// test below: the guest-type half is fixed on this pin (`append_fragment`
+/// adopts declared type names, so the realm fragment merges and installs —
+/// 16 parent imports become 28), but the first appended host call is refused
+/// with `InvalidCall(16)` because the VM binds hosts positionally and has no
+/// slots past its own import count.
+#[ignore = "realm fragment merges now, but its first appended host import has no VM slot (InvalidCall(16)); needs Core append-time import adoption by name"]
 #[test]
 fn indirect_eval_sees_the_enclosing_realm_globals() {
     assert_guest_bool("var x=41;(1,eval)('x')===41", true);
@@ -164,9 +169,9 @@ fn indirect_eval_sees_the_enclosing_realm_globals() {
 
 /// A write from eval code to an enclosing global lands in the same
 /// environment entry, so the parent observes it (ES5 global-variable
-/// semantics for the names the enclosing program published). Same runtime
-/// boundary as the read case above.
-#[ignore = "realm fragment append hits NamedStructConflict; lowering is covered by the globals wiring tests"]
+/// semantics for the names the enclosing program published). Same Core
+/// host-import slot boundary as the read case above.
+#[ignore = "realm fragment merges now, but its first appended host import has no VM slot (InvalidCall(16)); needs Core append-time import adoption by name"]
 #[test]
 fn indirect_eval_assignment_is_visible_to_the_parent() {
     assert_guest_bool("var x=1;(1,eval)('x=5');x===5", true)
