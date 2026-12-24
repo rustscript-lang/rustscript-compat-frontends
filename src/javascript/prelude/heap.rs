@@ -5415,13 +5415,26 @@ pub(crate) fn append_heap_collect(
             decode,
             header_cell(helper_read, param_carrier, layout::HDR_HEAP_END),
         );
+        // The capacity cell at `frame + 3` belongs to the program that
+        // bootstrapped this root frame. An enclosing realm owns it and must
+        // see exactly its own selected capacity. A fragment never bootstraps
+        // one: it reads the enclosing realm's frame, whose demand is larger
+        // than the fragment's, so comparing it against the fragment's own
+        // demand-derived capacity would abort every collect the fragment
+        // triggers. Skip the ownership equality in fragment mode, exactly as
+        // the intrinsic readers do; the realm keeps the exact assert.
+        let capacity_owned = if super::super::lowerer::fragment_mode() {
+            Expr::Bool(true)
+        } else {
+            eq(
+                var(cap),
+                int(super::intrinsics::selected_root_capacity(lower)),
+            )
+        };
         let valid = and(
             eq(var(f), permanent.clone()),
             and(
-                eq(
-                    var(cap),
-                    int(super::intrinsics::selected_root_capacity(lower)),
-                ),
+                capacity_owned,
                 and(
                     not(lt(
                         size.clone(),

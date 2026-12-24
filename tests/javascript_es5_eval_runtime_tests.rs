@@ -116,6 +116,31 @@ fn indirect_eval_guest_throw_carries_the_thrown_value() {
     );
 }
 
+/// The thrown value must cross the fragment seam as the *same* object, not a
+/// structural copy: `x.a===7` alone would also pass for a clone. Comparing the
+/// caught value with the parent's object by reference identity is the witness.
+#[test]
+fn indirect_eval_guest_throw_preserves_reference_identity() {
+    assert_guest_bool(
+        "var o={};var same=false;try{(1,eval)('throw o');}catch(e){same=e===o;}same",
+        true,
+    );
+}
+
+/// A fragment that allocates past the GC interval triggers the collector
+/// inside the fragment, where the bottom root frame's capacity cell belongs
+/// to the enclosing realm (a larger demand than the fragment's). The realm
+/// keeps the exact capacity assert; the fragment must not compare the realm's
+/// cell with its own. This also witnesses the thrown object's identity after
+/// a collection.
+#[test]
+fn indirect_eval_fragment_collects_with_the_enclosing_realm_capacity() {
+    assert_guest_bool(
+        "var o={};var i=0;var t={};var same=false;try{(1,eval)('for(i=0;i<64;i=i+1){t={a:i};}throw o');}catch(e){same=e===o;}same",
+        true,
+    );
+}
+
 
 /// The fragment's throw seam is declared with the catalog identity the
 /// enclosing program's slot carries. It is the one import a fragment declares
