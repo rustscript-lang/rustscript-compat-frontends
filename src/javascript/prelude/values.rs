@@ -523,7 +523,7 @@ pub(crate) fn append_dispatch(
     function_prototype_api: Option<u16>,
 ) -> Result<u16, ParseError> {
     use super::object::*;
-    let index = fresh_index(lower, ir, span)?;
+    let index = super::heap::fresh_index_before_utf16_window(lower, ir, span)?;
     // The UTF-16 initializer pool is already armed at dispatch+1 and may claim
     // the next POOL_LIMIT indices. The repeat helper sits just past that range.
     let repeat = index

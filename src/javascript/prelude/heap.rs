@@ -135,6 +135,19 @@ pub(crate) fn fresh_index(
     fresh_index_above(lower, ir, span, 0)
 }
 
+/// Fresh flat function index for a helper declared in the slot the layout
+/// reserved *before* the UTF-16 initializer window — today only the dispatch
+/// helper. The pool is armed at `dispatch + 1` and describes that whole
+/// window, so this caller must not skip it; every other fresh helper must
+/// (see `fresh_index_above`).
+pub(crate) fn fresh_index_before_utf16_window(
+    lower: &Lowerer<'_>,
+    ir: &FrontendIr,
+    span: swc_common::Span,
+) -> Result<u16, ParseError> {
+    fresh_index_exact(lower, ir, span, 0, false)
+}
+
 /// Fresh flat function index above every declared helper and above the last
 /// index a caller has already reserved but not declared yet. A block owner
 /// (intrinsics reserves `start..=ascii_init` before declaring any of them)
@@ -146,6 +159,27 @@ pub(crate) fn fresh_index_above(
     span: swc_common::Span,
     reserved_high: u16,
 ) -> Result<u16, ParseError> {
+    fresh_index_exact(lower, ir, span, reserved_high, true)
+}
+
+fn fresh_index_exact(
+    lower: &Lowerer<'_>,
+    ir: &FrontendIr,
+    span: swc_common::Span,
+    reserved_high: u16,
+    skip_utf16_window: bool,
+) -> Result<u16, ParseError> {
+    // A reserved-but-undeclared UTF-16 initializer slot is as unavailable as a
+    // declared helper: the pool declares its helpers only in
+    // `append_declarations`, after body emission, so a helper or host import
+    // that landed on one of those indices would panic at declaration time.
+    // Take the pool's reserved window into account for every fresh index
+    // except the dispatch helper that owns the slot immediately below it.
+    let reserved_high = if skip_utf16_window {
+        reserved_high.max(lower.utf16_inits.reserved_through().unwrap_or(0))
+    } else {
+        reserved_high
+    };
     ir.functions
         .iter()
         .map(|function| function.index)
@@ -180,7 +214,11 @@ pub(crate) fn declare_helper(
     assert!(
         !ir.functions.iter().any(|function| function.index == index)
             && !ir.function_impls.contains_key(&index),
-        "helper declaration reuses function index {index} ({name})"
+        "helper declaration reuses function index {index} ({name}); existing declaration: {:?}",
+        ir.functions
+            .iter()
+            .find(|function| function.index == index)
+            .map(|function| function.name.as_str())
     );
     ir.functions.push(FunctionDecl {
         name: name.to_owned(),

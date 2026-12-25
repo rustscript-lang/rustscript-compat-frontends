@@ -53,6 +53,14 @@ pub(crate) struct Utf16InitPool {
     carrier_schema: Option<TypeSchema>,
     /// First index passed to `arm`, kept after `next_index` advances.
     armed_first: Option<u16>,
+    /// Highest flat index this pool reserved at `arm` and has not declared
+    /// yet. Any fresh helper or host import must stay above it: the pool
+    /// declares its helpers only in `append_declarations`, long after body
+    /// emission, so a later allocation that took a reserved index would
+    /// collide with the pool's helper at declaration time (measured: index 93
+    /// was reserved for `__compat_es5_utf16_init_0` and then taken by
+    /// `compat_eval::foreign_receiver`).
+    reserved_through: Option<u16>,
     /// Reserved by parse emission; declared after the pool, before render.
     pub(crate) json_skip_space: Option<u16>,
     /// Reserved by stringify emission; declared after the pool, before decimal.
@@ -68,6 +76,19 @@ pub(crate) struct Utf16InitPool {
 impl Utf16InitPool {
     pub(crate) fn is_armed(&self) -> bool {
         self.armed
+    }
+
+    /// Highest flat index reserved but not declared by the pool.
+    pub(crate) fn reserved_through(&self) -> Option<u16> {
+        self.reserved_through
+    }
+
+    /// Close the pool to any further interning while keeping the helpers it
+    /// already interned. `append_declarations` still owns their declaration;
+    /// this only guarantees a *later* emitter cannot take a reserved slot.
+    pub(crate) fn stop_interning(&mut self) {
+        self.remaining = 0;
+        self.next_index = None;
     }
 }
 
@@ -108,6 +129,10 @@ pub(crate) fn arm(
     pool.armed = true;
     pool.armed_first = first;
     pool.remaining = remaining;
+    pool.reserved_through = first.and_then(|first| {
+        // `reservable_utf16_indices` proved the whole window fits in `u16`.
+        (remaining > 0).then(|| first + remaining - 1)
+    });
     pool.next_index = if remaining == 0 { None } else { first };
     pool.helper_write = Some(helper_write);
     pool.carrier_schema = Some(carrier_schema);
@@ -169,6 +194,9 @@ pub(crate) fn append_declarations(
         .ok_or_else(|| lower.error(span, "utf16 initializer missing carrier schema"))?;
     let line = lower.line(span);
     let outlined = std::mem::take(&mut lower.utf16_inits.helpers);
+    // Once these declarations take their reserved indices, the window is no
+    // longer unavailable to later fresh helpers.
+    lower.utf16_inits.reserved_through = None;
     let mut decls = Vec::new();
     for (ordinal, helper) in outlined.iter().enumerate() {
         let param_carrier = lower.slot(span)?;

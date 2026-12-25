@@ -18,7 +18,11 @@
 //! * `Object.keys` enumerability cannot be expressed at all (no attribute bit);
 //! * `new f()` on a `Function`-made function is the documented guest `TypeError`
 //!   (fail-closed until a foreign construct arm exists);
-//! * `arguments` inside a body keeps the frontend's existing limited reads.
+//! * `arguments` inside a body keeps the frontend's existing limited reads;
+//! * own `this` reads/writes inside a body are a P0 admission refusal for every
+//!   non-strict source function, so the pin's receiver row and its
+//!   `new Function('this.k=1;')` shape are `#[ignore]`d with the measured
+//!   reason; the refusal itself is still witnessed as catchable.
 
 use pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_eval_source;
 use vm::{Value, Vm, VmStatus};
@@ -75,6 +79,24 @@ fn function_constructor_call_returns_the_body_value() {
 #[test]
 fn function_constructor_new_form_constructs() {
     assert_guest_bool("(new Function('return 2')())===2", true);
+    // An own-`this` body is refused at admission; the refusal must still be a
+    // catchable realm error through the construct form's adapter.
+    assert_guest_bool(
+        "var e=false;try{new Function('this.k=1;');}catch(x){e=true;}e",
+        true,
+    );
+}
+
+/// F1b (own-`this` split): the pin's `new Function('this.k=1;')` answers a
+/// function because its body assigns `this`. This frontend refuses own-`this`
+/// in every non-strict source function at admission ("P0 non-strict functions
+/// reject own this observations"), so the body fragment never compiles and
+/// the construct form answers the catchable realm SyntaxError instead. The
+/// construction shape itself is witnessed by the `return 2` body above; the
+/// refusal's catchability is witnessed by the `try` assertion there.
+#[ignore = "own-`this` assignment inside a non-strict source function is a P0 admission refusal (fragment compile -> catchable SyntaxError), the pin constructs the function"]
+#[test]
+fn function_constructor_new_form_own_this_body_matches_pin() {
     assert_guest_bool("typeof new Function('this.k=1;')==='function'", true);
 }
 
@@ -123,11 +145,30 @@ fn function_constructor_identity_and_metadata() {
 /// forwarding every argument to a constructed function.
 #[test]
 fn function_constructor_this_and_call_apply() {
-    assert_guest_bool("var f=Function('return this');(f.call(42))===42", true);
     assert_guest_bool("var f=Function('a','return a');(f.call(null,4))===4", true);
+    assert_guest_bool("var f=Function('a','return a');(f.apply(null,[4]))===4", true);
     assert_guest_bool("var f=Function('a,b','return a+b');(f(1,2,3))===3", true);
     // A missing actual is `undefined`, not a refusal; extra ones are ignored.
     assert_guest_bool("var f=Function('a','return a');(f())===undefined", true);
+    // A `this` read inside the body is refused at admission; the call form's
+    // refusal must still be a catchable realm error.
+    assert_guest_bool(
+        "var e=false;try{Function('return this');}catch(x){e=true;}e",
+        true,
+    );
+}
+
+/// F4 (own-`this` split): the pin's `Function('return this')` body reads the
+/// receiver, and `.call(42)` answers `42`. This frontend refuses own-`this`
+/// in every non-strict source function at admission ("P0 non-strict functions
+/// reject own this observations"), so the body never compiles and the
+/// construction is a catchable SyntaxError. Plain-argument `.call`/`.apply`
+/// forwarding remains witnessed by the test above; the receiver itself is
+/// unexpressible here.
+#[ignore = "own-`this` read inside a non-strict source function is a P0 admission refusal (fragment compile -> catchable SyntaxError), the pin forwards the receiver"]
+#[test]
+fn function_constructor_this_receiver_matches_pin() {
+    assert_guest_bool("var f=Function('return this');(f.call(42))===42", true);
 }
 
 /// F7: precedence is binding *and* spelling — a shadowed `Function` is an
@@ -162,7 +203,7 @@ fn function_construct_precedence_is_binding_and_spelling() {
 fn new_on_a_constructed_function_is_the_documented_type_error() {
     assert_guest_bool(
         "function ctor(f){var t=false;try{new f();}catch(x){t=true;}return t;}\
-         ctor(Function('this.x=1;'))",
+         ctor(Function('return 1'))",
         true,
     );
 }

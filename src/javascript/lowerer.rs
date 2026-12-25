@@ -8134,6 +8134,56 @@ fn foreign_body_wrapper<'a>(
 /// not a global of the enclosing realm) — which is what an enclosing function
 /// local must be: the pin answers `undefined` there, and this fragment never
 /// sees the local at all.
+/// Install the two host imports a `Function` body reads its call-site data
+/// through, and give both their exact schemas.
+///
+/// `install_host_function` reuses a slot already bound to the same catalog
+/// family, so calling this twice is safe and returns the same indices.
+///
+/// These are the only host imports a fragment installs *after* the realm
+/// prelude, so a `Function` body fragment defers the UTF-16 initializer arm
+/// until all of them are declared (see `defer_pool_arm` in
+/// `lower_with_realm`): Core allocates the smallest free flat index, which
+/// would otherwise land inside the pool's reserved window (measured: index 93
+/// was shared by `compat_eval::foreign_receiver` and
+/// `__compat_es5_utf16_init_0`, which panicked at declaration time).
+fn install_foreign_body_imports(
+    lower: &mut Lowerer<'_>,
+    ir: &mut FrontendIr,
+    context: &SourceFrontendContext<'_>,
+) -> Result<(u16, u16), ParseError> {
+    let receiver_host = context.install_host_function(
+        ir,
+        crate::runtime::eval::FOREIGN_RECEIVER_FUNCTION,
+        0,
+    )?;
+    if let Some(declaration) = ir
+        .functions
+        .iter_mut()
+        .find(|function| function.index == receiver_host)
+    {
+        declaration.return_schema = Some(value::schema());
+        declaration.return_type = vm::ValueType::Map;
+    }
+    lower.foreign_receiver_host = Some(receiver_host);
+    let args_host = context.install_host_function(
+        ir,
+        crate::runtime::eval::FOREIGN_ARGS_FUNCTION,
+        0,
+    )?;
+    let args_schema = TypeSchema::Array(Box::new(value::schema()));
+    if let Some(declaration) = ir
+        .functions
+        .iter_mut()
+        .find(|function| function.index == args_host)
+    {
+        declaration.return_schema = Some(args_schema.clone());
+        declaration.return_type = vm::ValueType::Array;
+    }
+    lower.foreign_args_host = Some(args_host);
+    Ok((receiver_host, args_host))
+}
+
 fn lower_foreign_function_body(
     lower: &mut Lowerer<'_>,
     base_ir: &mut FrontendIr,
@@ -8156,30 +8206,7 @@ fn lower_foreign_function_body(
         .copied()
         .ok_or_else(|| lower.error(probe_span, "Function body scope was not collected"))?;
     let line = lower.line(probe_span);
-    let receiver_host = context.install_host_function(
-        base_ir,
-        crate::runtime::eval::FOREIGN_RECEIVER_FUNCTION,
-        0,
-    )?;
-    if let Some(declaration) = base_ir
-        .functions
-        .iter_mut()
-        .find(|function| function.index == receiver_host)
-    {
-        declaration.return_schema = Some(value::schema());
-        declaration.return_type = vm::ValueType::Map;
-    }
-    let args_host =
-        context.install_host_function(base_ir, crate::runtime::eval::FOREIGN_ARGS_FUNCTION, 0)?;
-    let args_schema = TypeSchema::Array(Box::new(value::schema()));
-    if let Some(declaration) = base_ir
-        .functions
-        .iter_mut()
-        .find(|function| function.index == args_host)
-    {
-        declaration.return_schema = Some(args_schema.clone());
-        declaration.return_type = vm::ValueType::Array;
-    }
+    let (receiver_host, args_host) = install_foreign_body_imports(lower, base_ir, context)?;
     let receiver = lower.slot(probe_span)?;
     out.push(Stmt::Let {
         index: receiver,
@@ -8190,7 +8217,7 @@ fn lower_foreign_function_body(
     let args = lower.slot(probe_span)?;
     out.push(Stmt::Let {
         index: args,
-        declared_schema: Some(args_schema),
+        declared_schema: Some(TypeSchema::Array(Box::new(value::schema()))),
         expr: Lowerer::guest_call(args_host, Vec::new()),
         line,
     });
@@ -10212,6 +10239,26 @@ helper_construct: None,
                 uri_calls::extend_dispatch(&mut base_ir, dispatch, adapter, lower.uri_used.get());
             }
         }
+    }
+    if fragment_mode() && foreign_body().is_some() {
+        // The guest-supplied `Function` body is compiled after this realm
+        // prelude. Close the UTF-16 initializer pool and declare the helpers
+        // the prelude already interned *now*, before the body emits: Core's
+        // host-import allocation takes the smallest free flat index, so a
+        // lingering reserved window would be taken by
+        // `compat_eval::foreign_receiver` / `foreign_args` (measured: index 93
+        // was shared with `__compat_es5_utf16_init_0`, which panicked at
+        // declaration time). Body literals then keep the inline initializer
+        // path instead of extending the pool.
+        lower.utf16_inits.stop_interning();
+        let decl_at = statements.len();
+        utf16_init::append_declarations(
+            &mut lower,
+            &mut base_ir,
+            &mut statements,
+            decl_at,
+            probe_span,
+        )?;
     }
     if !lower.utf16_inits.is_armed() {
         let first = base_ir
