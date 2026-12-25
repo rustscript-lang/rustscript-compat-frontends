@@ -13,16 +13,22 @@
 //!
 //! Recorded gaps this suite deliberately does not assert:
 //!
-//! * no own `prototype` row and no `constructor` back-link (F2 stage), so
-//!   `hasOwnProperty('prototype')` is still false;
-//! * `Object.keys` enumerability cannot be expressed at all (no attribute bit);
 //! * `new f()` on a `Function`-made function is the documented guest `TypeError`
-//!   (fail-closed until a foreign construct arm exists);
+//!   (fail-closed until a foreign construct arm exists), so the pin's
+//!   constructed instance and any later `f.prototype` assignment fed into it
+//!   stay unobservable through the construct path;
 //! * `arguments` inside a body keeps the frontend's existing limited reads;
 //! * own `this` reads/writes inside a body are a P0 admission refusal for every
 //!   non-strict source function, so the pin's receiver row and its
 //!   `new Function('this.k=1;')` shape are `#[ignore]`d with the measured
 //!   reason; the refusal itself is still witnessed as catchable.
+//!
+//! The own `prototype` row, its `constructor` back-link, the per-construction
+//! identity and the ES5 `writable/non-enumerable/non-configurable` attribute
+//! trio are all real row cells here — see the F2 witnesses below, which read
+//! them through `hasOwnProperty`, `Object.keys`,
+//! `Object.getOwnPropertyDescriptor`, `delete` and `getPrototypeOf` rather
+//! than through any lazily materialized accessor.
 
 use pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_eval_source;
 use vm::{Value, Vm, VmStatus};
@@ -124,6 +130,83 @@ fn function_body_sees_globals_not_enclosing_locals() {
     assert_guest_bool(
         "var refused=false;function h(){var loc=5; return Function('return loc');}\
          try{h();}catch(x){refused=true;}refused",
+        true,
+    );
+}
+
+/// F2: the function owns a `prototype` data row from construction (no accessor
+/// read first), its value is a fresh ordinary object with
+/// `[[Prototype]] = Object.prototype`, and that object's `constructor` row
+/// points back at the function itself.
+#[test]
+fn function_constructor_owns_a_prototype_row() {
+    assert_guest_bool(
+        "var f=Function('a','return a');\
+         (f.hasOwnProperty('prototype'))&&('prototype' in f)&&(typeof f.prototype==='object')",
+        true,
+    );
+    // The back-link is the function node itself, and its `name` row is the
+    // pinned `anonymous`.
+    assert_guest_bool(
+        "var f=Function('return 1');\
+         (f.prototype.constructor===f)&&(f.prototype.constructor.name==='anonymous')",
+        true,
+    );
+    assert_guest_bool(
+        "var f=Function('');\
+         (Object.getPrototypeOf(f.prototype)===Object.prototype)&&\
+         (f.prototype!==Function.prototype)",
+        true,
+    );
+    // An empty-body construction owns the same shape.
+    assert_guest_bool("var f=Function('');f.hasOwnProperty('prototype')", true);
+}
+
+/// F2: identity is per construction — two `Function(…)` calls never share a
+/// prototype object — while one construction answers the same object for its
+/// whole lifetime, including across calls of the function.
+#[test]
+fn function_constructor_prototype_identity_is_per_construction() {
+    assert_guest_bool(
+        "var a=Function('a','return a'),b=Function('a','return a');\
+         (a!==b)&&(a.prototype!==b.prototype)",
+        true,
+    );
+    assert_guest_bool("Function('').prototype!==Function('').prototype", true);
+    assert_guest_bool(
+        "var f=Function('a','return a');f.prototype!==Function('').prototype",
+        true,
+    );
+    assert_guest_bool(
+        "var f=Function('a','return a'),p=f.prototype;f(1);f(2);\
+         (f.prototype===p)&&(f.prototype===f.prototype)",
+        true,
+    );
+}
+
+/// F2: the row carries the ES5 data attributes — writable, non-enumerable,
+/// non-configurable — so `Object.keys` stays empty, `delete` is refused, and
+/// the row survives. The `constructor` row is writable/configurable but
+/// non-enumerable, so `Object.keys` of the prototype object is empty too.
+#[test]
+fn function_constructor_prototype_row_has_the_es5_attributes() {
+    assert_guest_bool(
+        "var f=Function('a','return a'),d=Object.getOwnPropertyDescriptor(f,'prototype');\
+         (d.writable===true)&&(d.enumerable===false)&&(d.configurable===false)",
+        true,
+    );
+    assert_guest_bool(
+        "var f=Function('a','return a');Object.keys(f).length===0",
+        true,
+    );
+    assert_guest_bool(
+        "var f=Function('a','return a'),d=Object.getOwnPropertyDescriptor(f.prototype,'constructor');\
+         (d.writable===true)&&(d.enumerable===false)&&(d.configurable===true)&&\
+         (Object.keys(f.prototype).length===0)",
+        true,
+    );
+    assert_guest_bool(
+        "var f=Function('a','return a');(delete f.prototype)===false&&f.hasOwnProperty('prototype')",
         true,
     );
 }

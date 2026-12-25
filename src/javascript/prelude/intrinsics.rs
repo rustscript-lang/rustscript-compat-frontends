@@ -7677,6 +7677,9 @@ pub(crate) fn append(
                 )?;
                 let node = e.boxed()?;
                 let prototype = e.boxed()?;
+                let prototype_key_value = e.boxed()?;
+                let constructor_key_value = e.boxed()?;
+                let prototype_object = e.boxed()?;
                 let length_key_value = e.boxed()?;
                 let name_key_value = e.boxed()?;
                 let name_value = e.boxed()?;
@@ -7704,17 +7707,44 @@ pub(crate) fn append(
                 // inherited read (`length`, `name`, `call`, `apply`,
                 // `toString`) resolves through the same hidden
                 // Function.prototype chain.
+                //
+                // An ordinary function owns a `prototype` data row from
+                // construction, so this node installs one instead of relying
+                // on the inherited `Function.prototype.prototype` accessor:
+                // the row's value is a fresh `{constructor: node}` object
+                // whose `[[Prototype]]` is Object.prototype, and the
+                // `constructor` row closes the back-link to this node. Two
+                // constructions therefore answer two distinct objects, while
+                // each node answers the same object for its whole lifetime.
+                // Its attributes are the ES5 pair (writable, non-enumerable,
+                // non-configurable), so `Object.keys(<function>)` stays empty.
                 let mut ok_body: Vec<S> = Vec::new();
-                // The name String is published into its own root entry before
-                // the node reserves, so a collection during either reservation
-                // can never observe an unpublished node.
+                // The name String and both row keys are published into their
+                // own root entries before the node reserves, so a collection
+                // during either reservation can never observe an unpublished
+                // node or an unrooted key.
                 let name_text = string(&mut e, "anonymous", frame, 1, &mut ok_body)?;
+                let prototype_key_text = string(
+                    &mut e,
+                    FUNCTION_PROTOTYPE_NAME,
+                    frame,
+                    2,
+                    &mut ok_body,
+                )?;
+                let constructor_key_text =
+                    string(&mut e, "constructor", frame, 3, &mut ok_body)?;
                 ok_body.push(assign(arity, call(arity_host, vec![var(id)]), line));
                 ok_body.push(assign(code, add(int(FOREIGN_CODE_BASE), var(id)), line));
                 ok_body.push(assign(name_value, var(name_text), line));
+                ok_body.push(assign(prototype, call(root, vec![var(carrier), int(1)]), line));
                 ok_body.push(assign(
-                    prototype,
-                    call(root, vec![var(carrier), int(1)]),
+                    prototype_key_value,
+                    var(prototype_key_text),
+                    line,
+                ));
+                ok_body.push(assign(
+                    constructor_key_value,
+                    var(constructor_key_text),
                     line,
                 ));
                 ok_body.push(assign(
@@ -7727,7 +7757,7 @@ pub(crate) fn append(
                     call(name_key_helper, vec![var(carrier)]),
                     line,
                 ));
-                let cells = layout::FUNCTION_CELLS + 2 * layout::OBJECT_CELLS_PER_PROPERTY;
+                let cells = layout::FUNCTION_CELLS + 3 * layout::OBJECT_CELLS_PER_PROPERTY;
                 ok_body.push(assign(
                     alloc,
                     call(
@@ -7777,11 +7807,56 @@ pub(crate) fn append(
                             field(var(alloc), "generation"),
                             var(base),
                             var(frame),
-                            int(2),
+                            int(4),
                         ],
                     ),
                     line,
                 ));
+                // The node's own `prototype` object: a fresh ordinary object
+                // with Object.prototype in its prototype pair, published into
+                // its own root entry before either row names it. The
+                // `constructor` row is written first (it points at the
+                // already-published node) and the function's `prototype` row
+                // second, so both edges are live the moment a row becomes
+                // visible. A collection can run inside the allocation below,
+                // which is why the node stays rooted at its publish entry.
+                ok_body.push(assign(
+                    prototype_object,
+                    call(
+                        allocate,
+                        vec![
+                            var(carrier),
+                            int(layout::KIND_OBJECT),
+                            call(root, vec![var(carrier), int(0)]),
+                            int(1),
+                            int(0),
+                            int(0),
+                            int(0),
+                            var(frame),
+                            int(5),
+                            E::Float(0.0),
+                        ],
+                    ),
+                    line,
+                ));
+                trusted_data(
+                    &mut e,
+                    var(prototype_object),
+                    0,
+                    var(constructor_key_value),
+                    var(node),
+                    (true, false, true),
+                    &mut ok_body,
+                )?;
+                trusted_data(
+                    &mut e,
+                    var(node),
+                    2,
+                    var(prototype_key_value),
+                    var(prototype_object),
+                    (true, false, false),
+                    &mut ok_body,
+                )?;
                 ok_body.push(e.effect(h.root_leave, vec![var(carrier), var(frame)])?);
                 ok_body.push(assign(
                     out,
@@ -7813,11 +7888,13 @@ pub(crate) fn append(
                         ),
                         line,
                     ),
-                    // Three entries: the actual being converted, the managed
-                    // String it became, and the constructed node.
+                    // Six entries: the actual being converted, the managed
+                    // String it became, the name/prototype/constructor key
+                    // Strings, and the constructed node before its prototype
+                    // object is materialized.
                     assign(
                         frame,
-                        call(h.root_enter, vec![var(carrier), int(3)]),
+                        call(h.root_enter, vec![var(carrier), int(6)]),
                         line,
                     ),
                     assign(cursor, int(0), line),
