@@ -11096,11 +11096,22 @@ fn append_function_call(
     // arm. The intrinsic exceptions below are selected by exact code.
     let mut function = vec![
         assign(target, e.decoded(add(var(base), int(5))), l),
+        // Edges `0..=255` are the closed source ids and the frontend-owned
+        // foreign range is a function this realm made with `Function(…)`; both
+        // forward every argument, so `.call`/`.apply` on a constructed function
+        // behaves exactly like a source function's. Function.prototype itself
+        // (code 256) stays outside, as before.
         assign(
             source,
-            lt(
-                var(target),
-                int(super::intrinsics::SOURCE_FUNCTION_CODE_LIMIT),
+            or(
+                lt(
+                    var(target),
+                    int(super::intrinsics::SOURCE_FUNCTION_CODE_LIMIT),
+                ),
+                and(
+                    not(lt(var(target), int(super::intrinsics::FOREIGN_CODE_BASE))),
+                    lt(var(target), int(super::intrinsics::FOREIGN_CODE_LIMIT)),
+                ),
             ),
             l,
         ),
@@ -11828,11 +11839,22 @@ fn append_function_apply(
     )];
     let function = vec![
         assign(target, e.decoded(add(var(base), int(5))), l),
+        // Edges `0..=255` are the closed source ids and the frontend-owned
+        // foreign range is a function this realm made with `Function(…)`; both
+        // forward every argument, so `.call`/`.apply` on a constructed function
+        // behaves exactly like a source function's. Function.prototype itself
+        // (code 256) stays outside, as before.
         assign(
             source,
-            lt(
-                var(target),
-                int(super::intrinsics::SOURCE_FUNCTION_CODE_LIMIT),
+            or(
+                lt(
+                    var(target),
+                    int(super::intrinsics::SOURCE_FUNCTION_CODE_LIMIT),
+                ),
+                and(
+                    not(lt(var(target), int(super::intrinsics::FOREIGN_CODE_BASE))),
+                    lt(var(target), int(super::intrinsics::FOREIGN_CODE_LIMIT)),
+                ),
             ),
             l,
         ),

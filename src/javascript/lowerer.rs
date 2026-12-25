@@ -398,6 +398,20 @@ pub(super) struct Lowerer<'a> {
     pub(super) eval_indirect_host: Option<u16>,
  /// `compat_eval::load_file` host import for the pinned global `load`.
  pub(super) load_file_host: Option<u16>,
+    /// Host index of `compat_eval::function_construct`, the `Function(…)`
+    /// body compiler. Installed only when the source admits `Function`.
+    pub(super) function_construct_host: Option<u16>,
+    /// Host index of `compat_eval::foreign_arity`, the arity a construction
+    /// counted. Read once per construction site.
+    pub(super) foreign_arity_host: Option<u16>,
+    /// Host index of `compat_eval::call_foreign`, the foreign-code trampoline
+    /// behind the dispatch range arm.
+    pub(super) call_foreign_host: Option<u16>,
+    /// Host index of `compat_eval::foreign_receiver` / `foreign_args`. The
+    /// parent only emits one call site for each so the appended body fragment's
+    /// own imports resolve by name.
+    pub(super) foreign_receiver_host: Option<u16>,
+    pub(super) foreign_args_host: Option<u16>,
     /// Host index of `compat_eval::bind_realm`, the enclosing carrier handoff.
     pub(super) eval_bind_realm_host: Option<u16>,
     /// Host index of `compat_eval::realm_carrier`. The parent calls it once so
@@ -6404,6 +6418,7 @@ impl Lowerer<'_> {
                 self.lower_new_native_error(construct, None)
             }
             reference::ConstructRoute::Date => self.lower_new_date(construct),
+            reference::ConstructRoute::FunctionGlobal => self.lower_function_construct(construct),
             reference::ConstructRoute::Unsupported => self.lower_new_unsupported(construct),
             reference::ConstructRoute::Source => self.lower_source_construct(construct),
         }
@@ -6417,6 +6432,118 @@ impl Lowerer<'_> {
             props: Vec::new(),
         };
         self.lower_object_literal(&empty)
+    }
+
+    /// `new Function(…)` / `Function(…)`: one construction, one adapter.
+    ///
+    /// The callee is never evaluated: it is the exact intrinsic `Ident`, whose
+    /// read is side-effect free and would only re-produce the same
+    /// permanent-root node. Each actual is evaluated left→right under the
+    /// ordinary abrupt guards, packed into the guest Array the adapter takes,
+    /// and the adapter answers the realm function node (or a catchable
+    /// `SyntaxError`) through the normal guest-result channel. There is no
+    /// pre-`Get` source gate, no `Get(F, "prototype")` and no construct
+    /// helper: the construction result *is* the function, so an object
+    /// construction never applies.
+    fn lower_function_construct(&mut self, construct: &ast::NewExpr) -> Result<Lowered, ParseError> {
+        let span = construct.span;
+        let carrier = self.active_carrier(span)?;
+        let api = self
+            .intrinsics
+            .and_then(|intrinsics| intrinsics.function_construct_api)
+            .ok_or_else(|| {
+                self.error(
+                    span,
+                    "Function requires the compat_eval function adapter",
+                )
+            })?;
+        let normal = self.pending_normal;
+        let mut actual_groups = Vec::new();
+        let mut owned: Vec<u16> = Vec::new();
+        let mut actuals: Vec<u16> = Vec::new();
+        for arg in construct.args.iter().flatten() {
+            let actual = self.expr(&arg.expr)?;
+            owned.extend(actual.owned_roots);
+            let (slot, saved) = self.bind_temp(actual.expr, arg.span())?;
+            owned.push(slot);
+            actuals.push(slot);
+            actual_groups.push((arg.span(), saved));
+            if self.emission_known_throw() {
+                break;
+            }
+        }
+        let mut stmts: Vec<Stmt> = Vec::new();
+        // The construction result escapes the guarded region, so its
+        // destination is declared before the first `if normal`: an aborted
+        // actual still leaves a real local every later read can consume.
+        let (value, value_stmt) = self.bind_temp_bare(value::undefined(), span)?;
+        stmts.push(value_stmt);
+        let mut tail = Vec::new();
+        let (vector, saved) = self.bind_typed(
+            Self::builtin_call(BuiltinFunction::ArrayNew.call_index(), Vec::new()),
+            TypeSchema::Array(Box::new(value::schema())),
+            span,
+        )?;
+        tail.push(saved);
+        for actual in actuals {
+            tail.push(Stmt::Assign {
+                kind: vm::AssignmentKind::Set,
+                index: vector,
+                expr: Self::builtin_call(
+                    BuiltinFunction::ArrayPush.call_index(),
+                    vec![Expr::Var(vector), Expr::Var(actual)],
+                ),
+                line: self.line(span),
+            });
+        }
+        let got = self.consume_value_result(
+            Self::guest_call(api, vec![Expr::Var(carrier), Expr::Var(vector)]),
+            span,
+            &mut tail,
+        )?;
+        tail.push(Stmt::Assign {
+            kind: vm::AssignmentKind::Set,
+            index: value,
+            expr: Expr::Var(got),
+            line: self.line(span),
+        });
+        self.refresh_root(value, span, &mut tail)?;
+        match normal {
+            Some(normal) => {
+                let mut nested = tail;
+                for (arg_span, mut step) in actual_groups.into_iter().rev() {
+                    step.push(Stmt::IfElse {
+                        condition: Expr::Var(normal),
+                        then_branch: nested,
+                        else_branch: Vec::new(),
+                        line: self.line(arg_span),
+                    });
+                    nested = step;
+                }
+                stmts.push(Stmt::IfElse {
+                    condition: Expr::Var(normal),
+                    then_branch: nested,
+                    else_branch: Vec::new(),
+                    line: self.line(span),
+                });
+            }
+            None => {
+                for (_, saved) in actual_groups {
+                    stmts.extend(saved);
+                }
+                stmts.extend(tail);
+            }
+        }
+        reference::release_consumed_roots(self, &owned, value, span, &mut stmts)?;
+        Ok(Lowered {
+            expr: Expr::Block {
+                stmts,
+                expr: Box::new(Expr::Var(value)),
+            },
+            kind: Kind::Function,
+            array_length: None,
+            owned_roots: vec![value],
+        })
     }
 
     /// Upstream keeps only `new Number`/`new String`/`new Boolean` as runtime
@@ -7778,10 +7905,21 @@ std::thread_local! {
     /// emits no intrinsic bootstrap of its own.
     static PINNED_ROOTS: std::cell::RefCell<Option<crate::runtime::eval::RootLayout>> =
         const { std::cell::RefCell::new(None) };
+    /// Fragment mode only: the formals of the one `Function` body this parse
+    /// lowers. Present, the fragment's entry is that body (its formals are the
+    /// entry's own locals, seeded from `compat_eval::foreign_args`) instead of
+    /// a script statement list.
+    static FOREIGN_BODY: std::cell::RefCell<Option<crate::runtime::eval::FunctionBodyManifest>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn fragment_mode() -> bool {
     FRAGMENT_MODE.with(|mode| mode.get())
+}
+
+/// The formals a `Function` construction pinned for this fragment compile.
+pub(super) fn foreign_body() -> Option<crate::runtime::eval::FunctionBodyManifest> {
+    FOREIGN_BODY.with(|slot| slot.borrow().clone())
 }
 
 /// The pinned enclosing-realm global layout of the fragment being lowered.
@@ -7831,6 +7969,15 @@ impl Drop for PinnedRootsGuard {
     }
 }
 
+struct ForeignBodyGuard(Option<crate::runtime::eval::FunctionBodyManifest>);
+
+impl Drop for ForeignBodyGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        FOREIGN_BODY.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
 /// Fragment-mode entry: lower the source as a piece of an enclosing realm.
 ///
 /// Realm construction (carrier allocation, header/page-table bootstrap,
@@ -7863,7 +8010,164 @@ pub(super) fn lower_fragment(
         .and_then(crate::runtime::eval::root_layout_from_catalog);
     let previous_roots = PINNED_ROOTS.with(|slot| slot.replace(roots));
     let _roots_guard = PinnedRootsGuard(previous_roots);
+    let body = context
+        .host_api_catalog
+        .and_then(crate::runtime::eval::function_body_from_catalog);
+    let previous_body = FOREIGN_BODY.with(|slot| slot.replace(body));
+    let _body_guard = ForeignBodyGuard(previous_body);
     lower(script, source, source_id, base, context)
+}
+
+/// The one wrapper declaration a `Function` body source is compiled under.
+///
+/// The host builds `function __compat_es5_function_body(<formals>) {\n<body>\n}`
+/// around text the guest supplied, so the wrapper is the only thing between
+/// guest text and this fragment's entry: exactly one declaration, of exactly
+/// that name, with exactly the formals the construction counted. Parameter or
+/// body text that escapes its own wrapper either adds a statement or changes
+/// the formal list, and is refused here as a compile refusal — which the
+/// construction maps to a catchable realm `SyntaxError`, never a host abort.
+fn foreign_body_wrapper<'a>(
+    lower: &Lowerer<'_>,
+    script: &'a ast::Script,
+    manifest: &crate::runtime::eval::FunctionBodyManifest,
+    span: swc_common::Span,
+) -> Result<&'a ast::Function, ParseError> {
+    let [statement] = script.body.as_slice() else {
+        return Err(lower.error(
+            span,
+            "a Function body must compile as exactly one wrapper declaration",
+        ));
+    };
+    let ast::Stmt::Decl(ast::Decl::Fn(declaration)) = statement else {
+        return Err(lower.error(
+            span,
+            "a Function body must compile as exactly one wrapper declaration",
+        ));
+    };
+    if declaration.ident.sym.as_str() != crate::runtime::eval::FUNCTION_BODY_WRAPPER {
+        return Err(lower.error(
+            span,
+            "a Function body must compile as exactly one wrapper declaration",
+        ));
+    }
+    let function = &declaration.function;
+    let mut params = Vec::new();
+    for pattern in &function.params {
+        let ast::Pat::Ident(binding) = &pattern.pat else {
+            return Err(lower.error(span, "a Function body formal must be a plain identifier"));
+        };
+        params.push(binding.id.sym.as_str().to_owned());
+    }
+    if params != manifest.params {
+        return Err(lower.error(
+            span,
+            "a Function body formals must be exactly the ones the construction counted",
+        ));
+    }
+    if function.body.is_none() {
+        return Err(lower.error(span, "a Function body requires a body"));
+    }
+    Ok(function)
+}
+
+/// Lower one `Function` body as *the* fragment entry.
+///
+/// The entry is zero-argument and runs on the enclosing realm's carrier, so
+/// the two things a body needs from its call site arrive as host imports:
+/// `compat_eval::foreign_receiver` for `this` and `compat_eval::foreign_args`
+/// for the packed actuals. `function_this`/`function_args` are the same slots
+/// a source function's activation would have used, so `this`, formal seeding,
+/// `return`, throw and the completion channel all keep their existing
+/// lowering. The body's tail is the realm completion record, which the
+/// trampoline maps: a throw keeps its payload, a return hands back its value.
+///
+/// A name the body reads that is neither one of its own bindings nor a
+/// published global of the enclosing realm stays a lowering refusal (`x` is
+/// not a global of the enclosing realm) — which is what an enclosing function
+/// local must be: the pin answers `undefined` there, and this fragment never
+/// sees the local at all.
+fn lower_foreign_function_body(
+    lower: &mut Lowerer<'_>,
+    base_ir: &mut FrontendIr,
+    context: &SourceFrontendContext<'_>,
+    script: &ast::Script,
+    manifest: &crate::runtime::eval::FunctionBodyManifest,
+    probe_span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let function = foreign_body_wrapper(lower, script, manifest, probe_span)?;
+    let body = function
+        .body
+        .as_ref()
+        .ok_or_else(|| lower.error(probe_span, "a Function body requires a body"))?;
+    let key = (function.span.lo.0, function.span.hi.0);
+    let scope = lower
+        .graph
+        .function_scopes
+        .get(&key)
+        .copied()
+        .ok_or_else(|| lower.error(probe_span, "Function body scope was not collected"))?;
+    let line = lower.line(probe_span);
+    let receiver_host = context.install_host_function(
+        base_ir,
+        crate::runtime::eval::FOREIGN_RECEIVER_FUNCTION,
+        0,
+    )?;
+    if let Some(declaration) = base_ir
+        .functions
+        .iter_mut()
+        .find(|function| function.index == receiver_host)
+    {
+        declaration.return_schema = Some(value::schema());
+        declaration.return_type = vm::ValueType::Map;
+    }
+    let args_host =
+        context.install_host_function(base_ir, crate::runtime::eval::FOREIGN_ARGS_FUNCTION, 0)?;
+    let args_schema = TypeSchema::Array(Box::new(value::schema()));
+    if let Some(declaration) = base_ir
+        .functions
+        .iter_mut()
+        .find(|function| function.index == args_host)
+    {
+        declaration.return_schema = Some(args_schema.clone());
+        declaration.return_type = vm::ValueType::Array;
+    }
+    let receiver = lower.slot(probe_span)?;
+    out.push(Stmt::Let {
+        index: receiver,
+        declared_schema: Some(value::schema()),
+        expr: Lowerer::guest_call(receiver_host, Vec::new()),
+        line,
+    });
+    let args = lower.slot(probe_span)?;
+    out.push(Stmt::Let {
+        index: args,
+        declared_schema: Some(args_schema),
+        expr: Lowerer::guest_call(args_host, Vec::new()),
+        line,
+    });
+    let saved_this = lower.function_this.replace(receiver);
+    let saved_args = lower.function_args.replace(args);
+    let saved_scope = lower.active_scope;
+    let saved_env = (lower.global_env, lower.current_env);
+    lower.active_scope = scope;
+    if lower.closures.active() {
+        // The only environment below this body is the realm's own; a fragment
+        // has no JavaScript activation above it.
+        lower.current_env = lower.global_env;
+    }
+    let lowered = reference::lower_function_body(lower, &body.stmts, out);
+    lower.function_this = saved_this;
+    lower.function_args = saved_args;
+    lower.active_scope = saved_scope;
+    lower.global_env = saved_env.0;
+    lower.current_env = saved_env.1;
+    out.push(Stmt::Expr {
+        expr: lowered?.unwrap_or_else(value::completion_normal),
+        line: lower.line(probe_span),
+    });
+    Ok(())
 }
 
 pub(super) fn lower(
@@ -7960,6 +8264,25 @@ fn expr_needs_heap(expression: &ast::Expr) -> bool {
                 }
         }
         ast::Expr::Paren(p) => expr_needs_heap(&p.expr),
+        // A `new Function(…)` site constructs through the compat_eval host
+        // adapter and allocates a realm function node, so the program needs
+        // the ordinary realm even when nothing else in it does. Every other
+        // `new` keeps today's route decision.
+        ast::Expr::New(new_expr) => {
+            fn callee_names_function(callee: &ast::Expr) -> bool {
+                match callee {
+                    ast::Expr::Ident(ident) => ident.sym == *"Function",
+                    ast::Expr::Paren(paren) => callee_names_function(&paren.expr),
+                    _ => false,
+                }
+            }
+            callee_names_function(&new_expr.callee)
+                || new_expr
+                    .args
+                    .iter()
+                    .flatten()
+                    .any(|arg| expr_needs_heap(&arg.expr))
+        }
         ast::Expr::Update(update) => expr_needs_heap(&update.arg),
         ast::Expr::Bin(b) if bitwise::Operation::from_op(b.op).is_some() => {
             unary::operand_needs_heap(&b.left) || unary::operand_needs_heap(&b.right)
@@ -8087,6 +8410,11 @@ helper_construct: None,
         carrier_override: None,
         eval_indirect_host: None,
         load_file_host: None,
+        function_construct_host: None,
+        foreign_arity_host: None,
+        call_foreign_host: None,
+        foreign_receiver_host: None,
+        foreign_args_host: None,
         eval_bind_realm_host: None,
         eval_realm_carrier_host: None,
         eval_realm_globals_host: None,
@@ -8672,6 +9000,11 @@ helper_construct: None,
         carrier_override: None,
         eval_indirect_host: None,
         load_file_host: None,
+        function_construct_host: None,
+        foreign_arity_host: None,
+        call_foreign_host: None,
+        foreign_receiver_host: None,
+        foreign_args_host: None,
         eval_bind_realm_host: None,
         eval_realm_carrier_host: None,
         eval_realm_globals_host: None,
@@ -9129,6 +9462,121 @@ helper_construct: None,
             // registry binds the name and the appended fragment's own import
             // resolves. A source that also uses `eval` has already installed
             // both slots, and `install_host_function` returns them unchanged.
+            let bind_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::BIND_REALM_FUNCTION,
+                1,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == bind_host)
+            {
+                declaration.arg_schemas = vec![Some(carrier_schema.clone())];
+                declaration.return_type = vm::ValueType::Null;
+            }
+            lower.eval_bind_realm_host = Some(bind_host);
+            let realm_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::REALM_CARRIER_FUNCTION,
+                0,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == realm_host)
+            {
+                declaration.return_schema = Some(carrier_schema.clone());
+                declaration.return_type = vm::ValueType::Map;
+            }
+            lower.eval_realm_carrier_host = Some(realm_host);
+        }
+    }
+    // `Function` needs the same `compat_eval` module: the body compiler, the
+    // call trampoline, and the two module-state imports an appended body
+    // fragment reads its receiver/actuals through. A catalog without the
+    // module keeps the pinned metadata slice only: the guest adapter then has
+    // no host to compile with, so a `Function(…)` construction is a lowering
+    // refusal rather than a host abort at the dispatch arm.
+    if lower.function_global_used.get()
+        && let Some(catalog) = context.host_api_catalog
+    {
+        let construct = catalog.functions_named(crate::runtime::eval::FUNCTION_CONSTRUCT_FUNCTION);
+        let arity = catalog.functions_named(crate::runtime::eval::FOREIGN_ARITY_FUNCTION);
+        let call = catalog.functions_named(crate::runtime::eval::CALL_FOREIGN_FUNCTION);
+        let receiver = catalog.functions_named(crate::runtime::eval::FOREIGN_RECEIVER_FUNCTION);
+        let args = catalog.functions_named(crate::runtime::eval::FOREIGN_ARGS_FUNCTION);
+        let bind = catalog.functions_named(crate::runtime::eval::BIND_REALM_FUNCTION);
+        let realm = catalog.functions_named(crate::runtime::eval::REALM_CARRIER_FUNCTION);
+        let exact = matches!(construct.as_slice(), [c] if c.params.len() == 2
+                && matches!(c.params[0].ty, vm::HostTypeSchema::Array(_))
+                && c.params[1].ty == vm::HostTypeSchema::String)
+            && matches!(arity.as_slice(), [c] if c.params.len() == 1)
+            && matches!(call.as_slice(), [c] if c.params.len() == 3)
+            && matches!(receiver.as_slice(), [c] if c.params.is_empty())
+            && matches!(args.as_slice(), [c] if c.params.is_empty())
+            && matches!(bind.as_slice(), [c] if c.params.len() == 1)
+            && matches!(realm.as_slice(), [c] if c.params.is_empty());
+        if exact {
+            let construct_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::FUNCTION_CONSTRUCT_FUNCTION,
+                2,
+            )?;
+            lower.function_construct_host = Some(construct_host);
+            let arity_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::FOREIGN_ARITY_FUNCTION,
+                1,
+            )?;
+            lower.foreign_arity_host = Some(arity_host);
+            let call_host = context.install_host_function(
+                &mut base_ir,
+                crate::runtime::eval::CALL_FOREIGN_FUNCTION,
+                3,
+            )?;
+            if let Some(declaration) = base_ir
+                .functions
+                .iter_mut()
+                .find(|function| function.index == call_host)
+            {
+                // The body fragment's completion record crosses the seam: the
+                // catalog declares `Unknown` physically and this declaration
+                // carries the exact schema the strict typing pass needs.
+                declaration.return_schema = Some(value::completion_schema());
+                declaration.return_type = vm::ValueType::Map;
+            }
+            lower.call_foreign_host = Some(call_host);
+            // The two body-state imports. The parent never calls them for a
+            // value; the call sites the guest adapter emits exist so the
+            // appended body fragment's own imports resolve by name.
+            for (name, schema, physical) in [
+                (
+                    crate::runtime::eval::FOREIGN_RECEIVER_FUNCTION,
+                    value::schema(),
+                    vm::ValueType::Map,
+                ),
+                (
+                    crate::runtime::eval::FOREIGN_ARGS_FUNCTION,
+                    TypeSchema::Array(Box::new(value::schema())),
+                    vm::ValueType::Array,
+                ),
+            ] {
+                let host = context.install_host_function(&mut base_ir, name, 0)?;
+                if let Some(declaration) = base_ir
+                    .functions
+                    .iter_mut()
+                    .find(|function| function.index == host)
+                {
+                    declaration.return_schema = Some(schema);
+                    declaration.return_type = physical;
+                }
+                if name == crate::runtime::eval::FOREIGN_RECEIVER_FUNCTION {
+                    lower.foreign_receiver_host = Some(host);
+                } else {
+                    lower.foreign_args_host = Some(host);
+                }
+            }
             let bind_host = context.install_host_function(
                 &mut base_ir,
                 crate::runtime::eval::BIND_REALM_FUNCTION,
@@ -9839,7 +10287,18 @@ helper_construct: None,
     // above, not a recomputation: later demand gates cannot move the frame the
     // realm already built.
     let mut user_body = Vec::new();
-    reference::lower_script_statements(&mut lower, &script.body, &mut user_body)?;
+    match super::lowerer::foreign_body() {
+        Some(manifest) if super::lowerer::fragment_mode() => lower_foreign_function_body(
+            &mut lower,
+            &mut base_ir,
+            context,
+            script,
+            &manifest,
+            probe_span,
+            &mut user_body,
+        )?,
+        _ => reference::lower_script_statements(&mut lower, &script.body, &mut user_body)?,
+    }
     if let Some(host) = lower.root_layout_host.filter(|_| lower.globals.family_reference) {
         let layout = lower
             .bootstrapped_roots

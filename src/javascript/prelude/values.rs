@@ -1057,6 +1057,47 @@ pub(crate) fn append_dispatch(
             line,
         )];
     }
+    if let (Some(construct_api), Some(foreign_api)) = (
+        intrinsic.function_construct_api,
+        intrinsic.function_foreign_api,
+    ) {
+        // Pinned `Function` C function (code 378, the call form). It shares the
+        // construct form's adapter, so `Function(…)` and `new Function(…)` can
+        // never drift in conversion, compile path or failure mapping. Before
+        // this arm the code fell into the terminal `assert false` and aborted
+        // the run.
+        tail = vec![branch(
+            eq(var(code), int(super::intrinsics::FUNCTION_GLOBAL_CODE)),
+            vec![assign(
+                out,
+                call(construct_api, vec![var(carrier), var(args)]),
+                line,
+            )],
+            tail,
+            line,
+        )];
+        // Frontend-owned foreign range: a node made by `Function(…)` names its
+        // body fragment with `FOREIGN_CODE_BASE + id`. The trampoline hands the
+        // receiver and the packed actuals to that body fragment and returns its
+        // completion — a JS-level call of such a function nests one fragment
+        // entry, never a Core callable call.
+        tail = vec![branch(
+            and(
+                not(lt(var(code), int(super::intrinsics::FOREIGN_CODE_BASE))),
+                lt(var(code), int(super::intrinsics::FOREIGN_CODE_LIMIT)),
+            ),
+            vec![assign(
+                out,
+                call(
+                    foreign_api,
+                    vec![var(carrier), var(code), var(receiver), var(args)],
+                ),
+                line,
+            )],
+            tail,
+            line,
+        )];
+    }
     if let Some(gc_api) = intrinsic.gc_api {
         tail = vec![branch(
             eq(var(code), int(super::intrinsics::GC_CODE)),

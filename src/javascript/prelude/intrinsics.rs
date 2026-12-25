@@ -254,6 +254,17 @@ pub(crate) const EVAL_NAME: &str = "eval";
 /// execution stay Core seams.
 pub(crate) const LOAD_CODE: i64 = 380;
 pub(crate) const LOAD_NAME: &str = "load";
+/// First frontend-owned code of a `Function`-made function node.
+///
+/// The range sits above the closed source domain (`0..=255`) and above every
+/// private intrinsic code (`>= 257`, all below 512), so a foreign code can
+/// never be mistaken for either: the dispatch switch addresses it with one
+/// range arm, and no intrinsic assertion covers it.
+pub(crate) const FOREIGN_CODE_BASE: i64 = 1024;
+pub(crate) const FOREIGN_CODE_LIMIT: i64 = 1024 + 256;
+const _: () = assert!(FOREIGN_CODE_BASE > LOAD_CODE);
+const _: () = assert!(FOREIGN_CODE_LIMIT == 1280);
+const _: () = assert!(FOREIGN_CODE_BASE % 2 == 0);
 const _: () = assert!(FUNCTION_GLOBAL_CODE == 378);
 const _: () = assert!(EVAL_CODE == 379);
 const _: () = assert!(LOAD_CODE == 380);
@@ -907,6 +918,16 @@ pub(crate) struct Intrinsics {
     /// path's file as a same-VM fragment; without it, it refuses the call as a
     /// realm error and never reads a path.
     pub load_api: Option<u16>,
+    /// Private `Function` construction adapter behind code 378 and the
+    /// `new Function(…)` route. Reached only when the source names
+    /// `Function`; without the `compat_eval` module there is no host to
+    /// compile a body with, so the construction refuses at lowering.
+    pub function_construct_api: Option<u16>,
+    /// Private trampoline behind the frontend-owned foreign code range
+    /// (`FOREIGN_CODE_BASE..FOREIGN_CODE_LIMIT`): re-enters the body fragment
+    /// of one `Function`-made function with the dispatch receiver and packed
+    /// actuals.
+    pub function_foreign_api: Option<u16>,
     /// Private `Function.prototype.length` getter behind code 377, installed
     /// only when `Date` is demanded.
     pub function_length_get: Option<u16>,
@@ -7608,6 +7629,363 @@ pub(crate) fn append(
     } else {
         None
     };
+    let function_construct_api = if lower.function_global_used.get() {
+        match (
+            lower.function_construct_host,
+            lower.foreign_arity_host,
+            lower.foreign_receiver_host,
+            lower.foreign_args_host,
+            lower.eval_bind_realm_host,
+            lower.eval_realm_carrier_host,
+            function_name_key,
+        ) {
+            (
+                Some(construct_host),
+                Some(arity_host),
+                Some(receiver_host),
+                Some(args_host),
+                Some(bind_host),
+                Some(realm_host),
+                Some(name_key_helper),
+            ) => {
+                let managed_to_string =
+                    lower.managed_to_string_helper(ir, carrier_schema, span, stmts)?;
+                let units_helper = lower.ensure_print_managed_to_units(ir, span)?;
+                let units_to_text = vm::BuiltinFunction::CompatUnitsToText.call_index();
+                let h = lower.heap_ref(span)?.helpers;
+                let syntax_allocator = optional_errors[OptionalError::Syntax as usize];
+                let index = super::heap::fresh_index(lower, ir, span)?;
+                let carrier = lower.slot(span)?;
+                let args = lower.slot(span)?;
+                let mut e = Emit::new(lower, span, carrier)?;
+                let sp = e.lower.ir_span(span);
+                let line = e.line;
+                let argc = e.integer()?;
+                let cursor = e.integer()?;
+                let frame = e.integer()?;
+                let instance = e.boxed()?;
+                let piece = e.boxed()?;
+                let text = e.temp(T::String, E::String(String::new()))?;
+                let body_text = e.temp(T::String, E::String(String::new()))?;
+                let id = e.integer()?;
+                let arity = e.integer()?;
+                let code = e.integer()?;
+                let base = e.integer()?;
+                let alloc = e.temp(
+                    value::allocation_schema(),
+                    value::allocation(int(0), int(0), int(0)),
+                )?;
+                let node = e.boxed()?;
+                let prototype = e.boxed()?;
+                let length_key_value = e.boxed()?;
+                let name_key_value = e.boxed()?;
+                let name_value = e.boxed()?;
+                let params_text = e.temp(
+                    T::Array(Box::new(T::String)),
+                    call(vm::BuiltinFunction::ArrayNew.call_index(), vec![]),
+                )?;
+                let bound = e.temp(T::Null, E::Null)?;
+                let carrier_check = e.temp(carrier_schema.clone(), var(carrier))?;
+                let receiver_probe = e.temp(value::schema(), value::undefined())?;
+                let args_probe = e.temp(
+                    T::Array(Box::new(value::schema())),
+                    call(vm::BuiltinFunction::ArrayNew.call_index(), vec![]),
+                )?;
+                let out = e.temp(
+                    value::logical_result_schema(),
+                    value::result_ok(value::completion_normal(), sp),
+                )?;
+                let syn = e.boxed()?;
+                // `ok`: the node itself. Its code is the frontend-owned
+                // `FOREIGN_CODE_BASE + id`, its `FUNCTION_LENGTH` and `length`
+                // row are the arity the construction counted, and its own
+                // `name` row is the pinned `anonymous`. The prototype pair and
+                // the row cells mirror a source function node exactly, so every
+                // inherited read (`length`, `name`, `call`, `apply`,
+                // `toString`) resolves through the same hidden
+                // Function.prototype chain.
+                let mut ok_body: Vec<S> = Vec::new();
+                // The name String is published into its own root entry before
+                // the node reserves, so a collection during either reservation
+                // can never observe an unpublished node.
+                let name_text = string(&mut e, "anonymous", frame, 1, &mut ok_body)?;
+                ok_body.push(assign(arity, call(arity_host, vec![var(id)]), line));
+                ok_body.push(assign(code, add(int(FOREIGN_CODE_BASE), var(id)), line));
+                ok_body.push(assign(name_value, var(name_text), line));
+                ok_body.push(assign(
+                    prototype,
+                    call(root, vec![var(carrier), int(1)]),
+                    line,
+                ));
+                ok_body.push(assign(
+                    length_key_value,
+                    call(length_key, vec![var(carrier)]),
+                    line,
+                ));
+                ok_body.push(assign(
+                    name_key_value,
+                    call(name_key_helper, vec![var(carrier)]),
+                    line,
+                ));
+                let cells = layout::FUNCTION_CELLS + 2 * layout::OBJECT_CELLS_PER_PROPERTY;
+                ok_body.push(assign(
+                    alloc,
+                    call(
+                        h.node_begin,
+                        vec![var(carrier), int(cells), int(layout::KIND_FUNCTION)],
+                    ),
+                    line,
+                ));
+                ok_body.push(assign(base, field(var(alloc), "base"), line));
+                let name_row = layout::FUNCTION_CELLS + layout::OBJECT_CELLS_PER_PROPERTY;
+                for (offset, payload) in [
+                    (
+                        2i64,
+                        int(2 * layout::OBJECT_COUNT_FACTOR + layout::OBJECT_EXTENSIBLE_FLAG),
+                    ),
+                    (3, field(var(prototype), "ref_slot")),
+                    (4, field(var(prototype), "generation")),
+                    (5, var(code)),
+                    (6, int(0)),
+                    (7, int(0)),
+                    (8, int(0)),
+                    (9, num(var(arity))),
+                    (10, field(var(length_key_value), "ref_slot")),
+                    (11, field(var(length_key_value), "generation")),
+                    (12, E::Float(48.0)),
+                    (13, num(var(arity))),
+                    (14, int(0)),
+                    (15, int(0)),
+                    (16, int(0)),
+                    (name_row, field(var(name_key_value), "ref_slot")),
+                    (name_row + 1, field(var(name_key_value), "generation")),
+                    (name_row + 2, E::Float(64.0)),
+                    (name_row + 3, int(0)),
+                    (name_row + 4, int(0)),
+                    (name_row + 5, field(var(name_value), "ref_slot")),
+                    (name_row + 6, field(var(name_value), "generation")),
+                ] {
+                    ok_body.push(e.write(add(var(base), int(offset)), payload)?);
+                }
+                ok_body.push(assign(
+                    node,
+                    call(
+                        h.node_publish,
+                        vec![
+                            var(carrier),
+                            field(var(alloc), "slot"),
+                            field(var(alloc), "generation"),
+                            var(base),
+                            var(frame),
+                            int(2),
+                        ],
+                    ),
+                    line,
+                ));
+                ok_body.push(e.effect(h.root_leave, vec![var(carrier), var(frame)])?);
+                ok_body.push(assign(
+                    out,
+                    value::result_ok(value::completion_return(var(node)), sp),
+                    line,
+                ));
+                // `refused`: a construction-time `SyntaxError` when the parent
+                // already demanded the class, else the pinned realm TypeError
+                // (the same fallback eval's kind-9 mapping uses).
+                let mut refused_body = vec![e.effect(h.root_leave, vec![var(carrier), var(frame)])?];
+                match syntax_allocator {
+                    Some(allocator) => {
+                        refused_body
+                            .push(assign(syn, call(allocator, vec![var(carrier), int(0)]), line));
+                        refused_body.push(assign(out, value::result_err(var(syn), sp), line));
+                    }
+                    None => refused_body.push(assign(
+                        out,
+                        value::result_err(call(type_error, vec![var(carrier)]), sp),
+                        line,
+                    )),
+                }
+                let body = vec![
+                    assign(
+                        argc,
+                        call(
+                            vm::BuiltinFunction::Len.call_index(),
+                            vec![E::Borrow(Box::new(var(args)))],
+                        ),
+                        line,
+                    ),
+                    // Three entries: the actual being converted, the managed
+                    // String it became, and the constructed node.
+                    assign(
+                        frame,
+                        call(h.root_enter, vec![var(carrier), int(3)]),
+                        line,
+                    ),
+                    assign(cursor, int(0), line),
+                    assign(body_text, E::String(String::new()), line),
+                    assign(bound, call(bind_host, vec![var(carrier)]), line),
+                    // One real call site for each name the appended body
+                    // fragment imports: the merge and the registry bind them
+                    // from the enclosing program's own imports.
+                    assign(carrier_check, call(realm_host, Vec::new()), line),
+                    assign(receiver_probe, call(receiver_host, Vec::new()), line),
+                    assign(args_probe, call(args_host, Vec::new()), line),
+                    // Every actual is ToString'd left to right with the realm's
+                    // managed conversion. The last one is the body; the others
+                    // are the parameter texts, which the host joins with `,`
+                    // before splitting, so a comma inside one text still
+                    // creates a formal exactly like the pin.
+                    S::While {
+                        condition: lt(var(cursor), var(argc)),
+                        body: vec![
+                            assign(
+                                instance,
+                                call(
+                                    vm::BuiltinFunction::Get.call_index(),
+                                    vec![E::Borrow(Box::new(var(args))), var(cursor)],
+                                ),
+                                line,
+                            ),
+                            e.root(var(frame), int(0), var(instance))?,
+                            assign(
+                                piece,
+                                call(
+                                    managed_to_string,
+                                    vec![var(carrier), var(instance), var(frame), int(1)],
+                                ),
+                                line,
+                            ),
+                            assign(
+                                text,
+                                call(
+                                    units_to_text,
+                                    vec![call(units_helper, vec![var(carrier), var(piece)])],
+                                ),
+                                line,
+                            ),
+                            branch(
+                                lt(var(cursor), sub(var(argc), int(1))),
+                                vec![S::Assign {
+                                    kind: vm::AssignmentKind::Set,
+                                    index: params_text,
+                                    expr: call(
+                                        vm::BuiltinFunction::ArrayPush.call_index(),
+                                        vec![E::MoveVar(params_text), var(text)],
+                                    ),
+                                    line,
+                                }],
+                                vec![assign(body_text, var(text), line)],
+                                line,
+                            ),
+                            assign(cursor, add(var(cursor), int(1)), line),
+                        ],
+                        line,
+                    },
+                    assign(
+                        id,
+                        call(construct_host, vec![E::MoveVar(params_text), var(body_text)]),
+                        line,
+                    ),
+                    branch(lt(var(id), int(0)), refused_body, ok_body, line),
+                ];
+                let body = e.finish(body);
+                declare(
+                    ir,
+                    stmts,
+                    "__compat_es5_function_construct_api",
+                    index,
+                    vec![carrier, args],
+                    vec![carrier_schema.clone(), T::Array(Box::new(value::schema()))],
+                    value::logical_result_schema(),
+                    body,
+                    var(out),
+                    line,
+                );
+                Some(index)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let function_foreign_api = if lower.function_global_used.get() {
+        if let Some(call_host) = lower.call_foreign_host {
+            let index = super::heap::fresh_index(lower, ir, span)?;
+            let carrier = lower.slot(span)?;
+            let code = lower.slot(span)?;
+            let receiver = lower.slot(span)?;
+            let args = lower.slot(span)?;
+            let mut e = Emit::new(lower, span, carrier)?;
+            let sp = e.lower.ir_span(span);
+            let line = e.line;
+            let completion = e.temp(
+                value::completion_schema(),
+                value::completion_normal(),
+            )?;
+            let out = e.temp(
+                value::logical_result_schema(),
+                value::result_ok(value::completion_normal(), sp),
+            )?;
+            let body = vec![
+                assign(
+                    completion,
+                    call(call_host, vec![var(code), var(receiver), var(args)]),
+                    line,
+                ),
+                branch(
+                    eq(value::field_of(var(completion), "kind"), int(2)),
+                    vec![assign(
+                        out,
+                        value::result_err(value::field_of(var(completion), "value"), sp),
+                        line,
+                    )],
+                    vec![branch(
+                        value::field_of(var(completion), "has_value"),
+                        vec![assign(
+                            out,
+                            value::result_ok(
+                                value::completion_return(value::field_of(
+                                    var(completion),
+                                    "value",
+                                )),
+                                sp,
+                            ),
+                            line,
+                        )],
+                        vec![assign(
+                            out,
+                            value::result_ok(value::completion_normal(), sp),
+                            line,
+                        )],
+                        line,
+                    )],
+                    line,
+                ),
+            ];
+            let body = e.finish(body);
+            declare(
+                ir,
+                stmts,
+                "__compat_es5_function_foreign",
+                index,
+                vec![carrier, code, receiver, args],
+                vec![
+                    carrier_schema.clone(),
+                    T::Int,
+                    value::schema(),
+                    T::Array(Box::new(value::schema())),
+                ],
+                value::logical_result_schema(),
+                body,
+                var(out),
+                line,
+            );
+            Some(index)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let function_length_get = if function_length_accessor_selected(lower) {
         let index = super::heap::fresh_index(lower, ir, span)?;
         let carrier = lower.slot(span)?;
@@ -7684,6 +8062,8 @@ pub(crate) fn append(
         print_api,
         eval_api,
         load_api,
+        function_construct_api,
+        function_foreign_api,
         function_length_get,
         uri_error,
         array_proto,

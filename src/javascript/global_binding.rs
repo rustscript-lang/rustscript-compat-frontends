@@ -273,7 +273,7 @@ impl<'a> Scan<'a> {
     /// environment entries, never correctness, so an unresolved name pins
     /// too.
     fn note_family_reference(&mut self, name: &str, scope: ScopeId) {
-        if !matches!(name, "eval" | "load") {
+        if !matches!(name, "eval" | "load" | "Function") {
             return;
         }
         if self

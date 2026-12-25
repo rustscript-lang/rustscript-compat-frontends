@@ -73,6 +73,38 @@ pub const REALM_CARRIER_FUNCTION: &str = "compat_eval::realm_carrier";
 pub const BIND_REALM_FUNCTION: &str = "compat_eval::bind_realm";
 pub const REALM_GLOBALS_FUNCTION: &str = "compat_eval::realm_globals";
 pub const BIND_GLOBALS_FUNCTION: &str = "compat_eval::bind_globals";
+/// Compiles one `Function(…)` body as a fragment and records it in the
+/// per-VM foreign table. Answers the fresh foreign id, or `-1` when the
+/// body/param text cannot be compiled — a construction-time refusal the guest
+/// maps to a catchable realm `SyntaxError`, never a fatal run.
+pub const FUNCTION_CONSTRUCT_FUNCTION: &str = "compat_eval::function_construct";
+/// The arity the construction counted, for the node's `FUNCTION_LENGTH` and
+/// `length` row. Split from `FUNCTION_CONSTRUCT_FUNCTION` so both host
+/// answers stay plain `Int`s and the guest never re-splits the parameter text.
+pub const FOREIGN_ARITY_FUNCTION: &str = "compat_eval::foreign_arity";
+/// The receiver the current foreign-body entry was called with. Called once
+/// per body fragment entry, so `this` is the call site's receiver.
+pub const FOREIGN_RECEIVER_FUNCTION: &str = "compat_eval::foreign_receiver";
+/// The packed argument Array the current foreign-body entry was called with.
+pub const FOREIGN_ARGS_FUNCTION: &str = "compat_eval::foreign_args";
+/// Re-enters one foreign body fragment with the receiver and the packed
+/// actuals the realm dispatch received, and answers the fragment's completion
+/// record (the exact throw payload crosses unchanged).
+pub const CALL_FOREIGN_FUNCTION: &str = "compat_eval::call_foreign";
+/// Catalog-only marker naming the formals of the one `Function` body about to
+/// be compiled. Like the pinned layouts it rides in a host-function
+/// description because that is a `&'static` source plugin's only per-compile
+/// input.
+pub const FUNCTION_BODY_MANIFEST_FUNCTION: &str = "compat_eval::function_body_manifest";
+/// The wrapper function name every `Function` body source is compiled under.
+/// The fragment lowering refuses anything but exactly one declaration of this
+/// name, so a params/body text that escapes its own wrapper cannot add code.
+pub const FUNCTION_BODY_WRAPPER: &str = "__compat_es5_function_body";
+/// First frontend-owned code of a `Function`-made function node. The range
+/// sits above both the source domain (`0..=255`) and every private intrinsic
+/// code (`>= 257`) and stays inside the 1024-aligned host of no intrinsic.
+pub const FOREIGN_CODE_BASE: i64 = 1024;
+pub const FOREIGN_CODE_LIMIT: i64 = 1024 + 256;
 /// Enclosing-realm permanent-root layout handoff. The enclosing program calls
 /// it once at script entry, right before user code can reach `eval`/`load`, so
 /// a fragment compile can pin every permanent-frame index to the realm the
@@ -233,6 +265,51 @@ fn bind_root_layout_schema() -> HostFunctionSchema {
     .with_description("Publishes the enclosing realm permanent-root layout")
 }
 
+/// One `Function` body's formal parameter names, carried to the one fragment
+/// compile that lowers that body.
+///
+/// The names are what the body fragment declares as its own locals and seeds
+/// from `compat_eval::foreign_args`, and `arity` is what the construction site
+/// writes into the function node's `FUNCTION_LENGTH` cell. They are computed
+/// once, in the host, from the comma-split parameter text, so the guest never
+/// needs a second split.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FunctionBodyManifest {
+    pub arity: i64,
+    pub params: Vec<String>,
+}
+
+impl FunctionBodyManifest {
+    /// `arity|param|param`. A parameter name is a JS identifier and can hold
+    /// neither `|` nor `=`, so the encoding is unambiguous.
+    pub fn encode(&self) -> String {
+        let mut text = self.arity.to_string();
+        for param in &self.params {
+            text.push('|');
+            text.push_str(param);
+        }
+        text
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut parts = text.split('|');
+        let arity = parts.next()?.parse::<i64>().ok()?;
+        let params: Vec<String> = parts.map(str::to_owned).collect();
+        if arity != params.len() as i64 {
+            return None;
+        }
+        Some(Self { arity, params })
+    }
+}
+
+/// One `Function`-made function's call target: the appended body fragment's
+/// synthetic entry plus the arity the node's `FUNCTION_LENGTH` carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignFunction {
+    pub prototype_id: u32,
+    pub arity: i64,
+}
+
 fn bind_realm_schema() -> HostFunctionSchema {
     HostFunctionSchema::with_return(
         BIND_REALM_FUNCTION,
@@ -254,6 +331,18 @@ pub struct EvalRealmBinding {
     globals: Option<PinnedGlobals>,
     /// Permanent-root layout of the enclosing program's intrinsic frame.
     roots: Option<RootLayout>,
+    /// `Function`-made functions of this realm, keyed by the id in the node's
+    /// code cell (`FOREIGN_CODE_BASE + id`). One entry per construction, so two
+    /// `Function(…)` calls never share a target.
+    foreign: BTreeMap<i64, ForeignFunction>,
+    /// The id the next construction will take. Ids are never reused, so a
+    /// stale node can only miss the table, never address a newer body.
+    next_foreign: i64,
+    /// Receiver and packed actuals of the body fragment entry currently
+    /// running. Set by `call_foreign` right before the re-entry and restored
+    /// after it, so nested calls keep the outer values.
+    pending_receiver: Option<Value>,
+    pending_args: Option<Value>,
 }
 
 impl EvalRealmBinding {
@@ -267,6 +356,18 @@ impl EvalRealmBinding {
 
     pub fn roots(&self) -> Option<&RootLayout> {
         self.roots.as_ref()
+    }
+
+    fn foreign(&self, id: i64) -> Option<&ForeignFunction> {
+        self.foreign.get(&id)
+    }
+
+    /// Record one new body fragment and answer its fresh id.
+    fn add_foreign(&mut self, prototype_id: u32, arity: i64) -> i64 {
+        let id = self.next_foreign;
+        self.next_foreign += 1;
+        self.foreign.insert(id, ForeignFunction { prototype_id, arity });
+        id
     }
 }
 
@@ -368,6 +469,123 @@ fn bind_root_layout_descriptor() -> HostFunctionDescriptor {
     }
 }
 
+fn function_construct_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(
+        FUNCTION_CONSTRUCT_FUNCTION,
+        vec![
+            HostParamSchema::value(
+                "params",
+                HostTypeSchema::Array(Box::new(HostTypeSchema::String)),
+            ),
+            HostParamSchema::value("body", HostTypeSchema::String),
+        ],
+        HostTypeSchema::Int,
+    )
+    .with_description("Compiles one Function(...) body as a fragment of the running realm")
+}
+
+fn foreign_arity_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(
+        FOREIGN_ARITY_FUNCTION,
+        vec![HostParamSchema::value("id", HostTypeSchema::Int)],
+        HostTypeSchema::Int,
+    )
+    .with_description("Arity of one constructed foreign function")
+}
+
+fn foreign_receiver_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(FOREIGN_RECEIVER_FUNCTION, Vec::new(), HostTypeSchema::Unknown)
+        .with_description("Receiver of the foreign function body currently running")
+}
+
+fn foreign_args_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(FOREIGN_ARGS_FUNCTION, Vec::new(), HostTypeSchema::Unknown)
+        .with_description("Packed actuals of the foreign function body currently running")
+}
+
+fn call_foreign_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(
+        CALL_FOREIGN_FUNCTION,
+        vec![
+            HostParamSchema::value("code", HostTypeSchema::Int),
+            HostParamSchema::value("receiver", HostTypeSchema::Unknown),
+            HostParamSchema::value("args", HostTypeSchema::Unknown),
+        ],
+        HostTypeSchema::Unknown,
+    )
+    .with_description("Runs one Function-made function on the current VM realm")
+}
+
+fn call_foreign_descriptor() -> HostFunctionDescriptor {
+    let schema = call_foreign_schema();
+    let effects = guest_resource_effects(&schema);
+    HostFunctionDescriptor {
+        schema,
+        binding: HostBindingDescriptor {
+            kind: HostBindingKind::Static,
+        },
+        adapter: HostAdapterDescriptor::Static(call_foreign),
+        effects,
+        resource_types: Vec::new(),
+    }
+}
+
+fn function_construct_descriptor() -> HostFunctionDescriptor {
+    let schema = function_construct_schema();
+    let effects = guest_resource_effects(&schema);
+    HostFunctionDescriptor {
+        schema,
+        binding: HostBindingDescriptor {
+            kind: HostBindingKind::Static,
+        },
+        adapter: HostAdapterDescriptor::Static(function_construct),
+        effects,
+        resource_types: Vec::new(),
+    }
+}
+
+fn foreign_arity_descriptor() -> HostFunctionDescriptor {
+    let schema = foreign_arity_schema();
+    let effects = guest_resource_effects(&schema);
+    HostFunctionDescriptor {
+        schema,
+        binding: HostBindingDescriptor {
+            kind: HostBindingKind::Static,
+        },
+        adapter: HostAdapterDescriptor::Static(foreign_arity),
+        effects,
+        resource_types: Vec::new(),
+    }
+}
+
+fn foreign_receiver_descriptor() -> HostFunctionDescriptor {
+    let schema = foreign_receiver_schema();
+    let effects = guest_resource_effects(&schema);
+    HostFunctionDescriptor {
+        schema,
+        binding: HostBindingDescriptor {
+            kind: HostBindingKind::Static,
+        },
+        adapter: HostAdapterDescriptor::Static(foreign_receiver),
+        effects,
+        resource_types: Vec::new(),
+    }
+}
+
+fn foreign_args_descriptor() -> HostFunctionDescriptor {
+    let schema = foreign_args_schema();
+    let effects = guest_resource_effects(&schema);
+    HostFunctionDescriptor {
+        schema,
+        binding: HostBindingDescriptor {
+            kind: HostBindingKind::Static,
+        },
+        adapter: HostAdapterDescriptor::Static(foreign_args),
+        effects,
+        resource_types: Vec::new(),
+    }
+}
+
 const EVAL_FUNCTIONS: &[fn() -> HostFunctionDescriptor] = &[
     eval_indirect_descriptor,
     load_file_descriptor,
@@ -376,6 +594,11 @@ const EVAL_FUNCTIONS: &[fn() -> HostFunctionDescriptor] = &[
     realm_globals_descriptor,
     bind_globals_descriptor,
     bind_root_layout_descriptor,
+    function_construct_descriptor,
+    foreign_arity_descriptor,
+    foreign_receiver_descriptor,
+    foreign_args_descriptor,
+    call_foreign_descriptor,
 ];
 
 /// `compat_eval` host module: the same-VM fragment eval seam.
@@ -429,8 +652,22 @@ pub fn fragment_compile_options_with_layout(
     pinned: Option<&PinnedGlobals>,
     roots: Option<&RootLayout>,
 ) -> Result<CompileSourceFileOptions, vm::HostApiCatalogError> {
+    fragment_compile_options_for_body(pinned, roots, None)
+}
+
+/// [`fragment_compile_options_with_layout`] plus the formal list of the one
+/// `Function` body this compile lowers. The marker tells the fragment plugin
+/// to lower the verified wrapper declaration's body as the entry (its formals
+/// become the entry's own locals, seeded from the packed actuals the host
+/// hands back), and it carries the exact names and arity the construction
+/// site counted.
+pub fn fragment_compile_options_for_body(
+    pinned: Option<&PinnedGlobals>,
+    roots: Option<&RootLayout>,
+    body: Option<&FunctionBodyManifest>,
+) -> Result<CompileSourceFileOptions, vm::HostApiCatalogError> {
     let base = extend_catalog(&crate::runtime::cli::reference_array_cli_effective_catalog());
-    if pinned.is_none() && roots.is_none() {
+    if pinned.is_none() && roots.is_none() && body.is_none() {
         return Ok(javascript_es5_fragment_compile_options().with_host_api_catalog(base));
     }
     let mut builder = vm::HostApiCatalog::builder();
@@ -451,6 +688,16 @@ pub fn fragment_compile_options_with_layout(
                 HostTypeSchema::Null,
             )
             .with_description(roots.encode()),
+        );
+    }
+    if let Some(body) = body {
+        builder.function(
+            HostFunctionSchema::with_return(
+                FUNCTION_BODY_MANIFEST_FUNCTION,
+                Vec::new(),
+                HostTypeSchema::Null,
+            )
+            .with_description(body.encode()),
         );
     }
     if let Some(globals) = pinned {
@@ -493,6 +740,17 @@ pub fn pinned_globals_from_catalog(catalog: &vm::HostApiCatalog) -> Option<Pinne
         return None;
     };
     PinnedGlobals::decode(&manifest.description)
+}
+
+/// Reads the formals a `Function` construction handed to this fragment
+/// compile. `None` means the fragment is an ordinary script fragment (`eval`,
+/// `load`), never a function body.
+pub fn function_body_from_catalog(catalog: &vm::HostApiCatalog) -> Option<FunctionBodyManifest> {
+    let candidates = catalog.functions_named(FUNCTION_BODY_MANIFEST_FUNCTION);
+    let [manifest] = candidates.as_slice() else {
+        return None;
+    };
+    FunctionBodyManifest::decode(&manifest.description)
 }
 
 fn map_field(key: &str) -> Value {
@@ -845,6 +1103,246 @@ fn bind_root_layout(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
     binding.roots = Some(roots);
     vm.host_context().set_module_state(binding);
     Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
+}
+
+/// The comma split of the pinned `Function` parameter text: each part is
+/// trimmed and an empty part is dropped, so `Function("a,b","…").length` is
+/// 2 and `Function("","…")` has no formals at all.
+fn split_params(params: &str) -> Vec<String> {
+    params
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// One `Function(…)` construction result: the foreign id (`-1` = refused).
+fn string_actual(args: &[Value], index: usize, what: &str) -> vm::VmResult<String> {
+    args.get(index)
+        .and_then(|value| match value {
+            Value::String(text) => Some(text.to_string()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            vm::VmError::HostError(format!(
+                "compat_eval::function_construct requires a string {what} actual"
+            ))
+        })
+}
+
+/// `compat_eval::function_construct`: compile one `Function` body as an
+/// appended fragment of the running realm.
+///
+/// The guest converts every actual with the realm's managed ToString in
+/// pinned left-to-right order, splits the list at the last element (the body)
+/// and hands the parameter texts over as one String Array. The host joins
+/// them with `,`, then splits/trims/drops-empty exactly like the pin, so a
+/// comma *inside* one actual's text still creates a formal — the same list
+/// the pin's join-then-split produces. The body is compiled as a *function
+/// body* under a wrapper whose parameter list is that formal list, and the
+/// catalog marker names those formals so the fragment lowering can declare
+/// them and seed them from `compat_eval::foreign_args`.
+///
+/// A compile or append refusal answers `-1` — a construction-time
+/// `SyntaxError` for the guest, never a fatal run — because a `Function` body
+/// is source text the guest supplied, exactly like `eval` source.
+fn function_construct(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+    let params_text = args
+        .first()
+        .and_then(|value| match value {
+            Value::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::String(text) => Some(text.to_string()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<String>>>(),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            vm::VmError::HostError(
+                "compat_eval::function_construct requires the parameter text array".to_owned(),
+            )
+        })?;
+    let body = string_actual(args, 1, "body")?;
+    let formals = split_params(&params_text.join(","));
+    let manifest = FunctionBodyManifest {
+        arity: formals.len() as i64,
+        params: formals.clone(),
+    };
+    let source = format!(
+        "function {FUNCTION_BODY_WRAPPER}({}) {{\n{}\n}}",
+        formals.join(", "),
+        body
+    );
+    let binding = vm
+        .host_context()
+        .module_state::<EvalRealmBinding>()
+        .cloned()
+        .unwrap_or_default();
+    let refused = || Ok(CallOutcome::Return(CallReturn::one(Value::Int(-1))));
+    let Ok(options) = fragment_compile_options_for_body(
+        binding.globals(),
+        binding.roots(),
+        Some(&manifest),
+    ) else {
+        return refused();
+    };
+    let entry = match vm.append_source_fragment(
+        &source,
+        javascript_es5_fragment_flavor(),
+        &options,
+        Some("Function"),
+    ) {
+        Ok(entry) => entry,
+        Err(FragmentError::Compile(_)) | Err(FragmentError::Append(_)) => return refused(),
+        Err(FragmentError::Frame(error)) => return Err(error),
+    };
+    let mut binding = vm
+        .host_context()
+        .module_state::<EvalRealmBinding>()
+        .cloned()
+        .unwrap_or_default();
+    let id = binding.add_foreign(entry.prototype_id, manifest.arity);
+    vm.host_context().set_module_state(binding);
+    Ok(CallOutcome::Return(CallReturn::one(Value::Int(id))))
+}
+
+/// `compat_eval::foreign_arity`: the arity the construction counted. It is
+/// answered from the table rather than carried in the node, so the node's
+/// `FUNCTION_LENGTH` and `length` row can never disagree with the formals the
+/// body fragment actually declares.
+fn foreign_arity(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+    let id = args.first().and_then(|value| match value {
+        Value::Int(id) => Some(*id),
+        _ => None,
+    });
+    let Some(id) = id else {
+        return Err(vm::VmError::HostError(
+            "compat_eval::foreign_arity requires the foreign id".to_owned(),
+        ));
+    };
+    let arity = {
+        let context = vm.host_context();
+        context
+            .module_state::<EvalRealmBinding>()
+            .and_then(|binding| binding.foreign(id))
+            .map(|entry| entry.arity)
+    };
+    let Some(arity) = arity else {
+        return Err(vm::VmError::HostError(format!(
+            "compat_eval::foreign_arity received an unknown foreign id: {id}"
+        )));
+    };
+    Ok(CallOutcome::Return(CallReturn::one(Value::Int(arity))))
+}
+
+/// `compat_eval::foreign_receiver`: the receiver of the body entry that is
+/// running right now.
+fn foreign_receiver(vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+    let receiver = {
+        let context = vm.host_context();
+        context
+            .module_state::<EvalRealmBinding>()
+            .and_then(|binding| binding.pending_receiver.clone())
+    };
+    // Outside a body the answer is the realm `undefined` value: the
+    // construction adapter emits one registered call site for this name (the
+    // appended body fragment resolves its import through it) and never reads
+    // the value.
+    Ok(CallOutcome::Return(CallReturn::one(
+        receiver.unwrap_or_else(undefined_record),
+    )))
+}
+
+/// `compat_eval::foreign_args`: the packed actuals of the body entry that is
+/// running right now. It is the realm's own Array, so an index read or a
+/// `length` read uses the ordinary Array machinery.
+fn foreign_args(vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+    let args = {
+        let context = vm.host_context();
+        context
+            .module_state::<EvalRealmBinding>()
+            .and_then(|binding| binding.pending_args.clone())
+    };
+    // Same registry-binding call site as `foreign_receiver`; outside a body
+    // the answer is an empty Array so the declared Array return type holds.
+    Ok(CallOutcome::Return(CallReturn::one(
+        args.unwrap_or_else(|| Value::Array(Arc::new(Vec::new())).into()),
+    )))
+}
+
+/// `compat_eval::call_foreign`: run one `Function`-made function.
+///
+/// The realm's dispatch reached a node whose code is `FOREIGN_CODE_BASE + id`
+/// and hands over the receiver and the packed actuals it received. The body
+/// fragment entry is zero-argument (each JS call nests one fragment entry), so
+/// the receiver and the actuals travel through module state and the fragment
+/// reads them back with `foreign_receiver`/`foreign_args`. The answer is the
+/// fragment's completion record, exactly like `eval_indirect`: a throw keeps
+/// its payload identity, and a normal or returning body hands back its value.
+fn call_foreign(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+    let code = args.first().and_then(|value| match value {
+        Value::Int(code) => Some(*code),
+        _ => None,
+    });
+    let Some(code) = code else {
+        return Err(vm::VmError::HostError(
+            "compat_eval::call_foreign requires the callee code".to_owned(),
+        ));
+    };
+    let id = code - FOREIGN_CODE_BASE;
+    if !(0..FOREIGN_CODE_LIMIT - FOREIGN_CODE_BASE).contains(&id) {
+        return Err(vm::VmError::HostError(format!(
+            "compat_eval::call_foreign received a code outside the foreign range: {code}"
+        )));
+    }
+    let receiver = args.get(1).cloned().unwrap_or_else(undefined_record);
+    let actuals = args.get(2).cloned().unwrap_or_else(undefined_record);
+    let (prototype_id, previous_receiver, previous_args) = {
+        let context = vm.host_context();
+        let Some(binding) = context.module_state::<EvalRealmBinding>() else {
+            return Err(vm::VmError::HostError(
+                "compat_eval::call_foreign without a bound realm".to_owned(),
+            ));
+        };
+        let Some(entry) = binding.foreign(id) else {
+            return Err(vm::VmError::HostError(format!(
+                "compat_eval::call_foreign received an unknown foreign id: {id}"
+            )));
+        };
+        (
+            entry.prototype_id,
+            binding.pending_receiver.clone(),
+            binding.pending_args.clone(),
+        )
+    };
+    {
+        let mut binding = vm
+            .host_context()
+            .module_state::<EvalRealmBinding>()
+            .cloned()
+            .unwrap_or_default();
+        binding.pending_receiver = Some(receiver);
+        binding.pending_args = Some(actuals);
+        vm.host_context().set_module_state(binding);
+    }
+    let result = vm.call_fragment_entry(prototype_id, &[]);
+    {
+        // Restore the outer call's values before anything else runs: a nested
+        // call returns here and the outer body keeps its own receiver/args.
+        let mut binding = vm
+            .host_context()
+            .module_state::<EvalRealmBinding>()
+            .cloned()
+            .unwrap_or_default();
+        binding.pending_receiver = previous_receiver;
+        binding.pending_args = previous_args;
+        vm.host_context().set_module_state(binding);
+    }
+    let value = result?;
+    Ok(CallOutcome::Return(CallReturn::one(completion_of(value))))
 }
 
 /// Install the eval realm binding consumed by `realm_carrier`.

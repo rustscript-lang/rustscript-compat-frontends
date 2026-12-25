@@ -18,7 +18,7 @@ const TIMER_NAMES: [&str; 2] = ["setTimeout", "clearTimeout"];
 /// missed name would compile against a catalog that cannot lower the call at
 /// all. `load` needs the same `compat_eval` module as `eval`; `Function`
 /// joins this list in its own slice (its construction is still a Core seam).
-const EVAL_NAMES: [&str; 2] = ["eval", "load"];
+const EVAL_NAMES: [&str; 3] = ["eval", "load", "Function"];
 
 /// Core CLI flags that consume the following argument as their value. This
 /// mirrors the value-taking arms of `vm::cli::parse_cli_args`; a new flag

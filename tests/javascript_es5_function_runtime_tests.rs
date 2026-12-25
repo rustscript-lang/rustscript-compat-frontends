@@ -1,0 +1,182 @@
+//! `Function(…)` construction and call on the delivered eval-fragment seam.
+//!
+//! Both entry forms share one guest adapter: `Function(p…)` reaches a dispatch
+//! arm for the private code 378, `new Function(p…)` reaches
+//! `ConstructRoute::FunctionGlobal`, and both end in
+//! `compat_eval::function_construct`. Every actual is ToString'd with the realm's
+//! managed conversion, the host splits/trims the joined parameter text, and
+//! the body is compiled as an appended fragment whose entry *is* the function
+//! body. A JS-level call of the result re-enters that fragment through
+//! `compat_eval::call_foreign`, so the receiver and the packed actuals arrive
+//! through module state and `this`/formal seeding keep their existing
+//! lowering.
+//!
+//! Recorded gaps this suite deliberately does not assert:
+//!
+//! * no own `prototype` row and no `constructor` back-link (F2 stage), so
+//!   `hasOwnProperty('prototype')` is still false;
+//! * `Object.keys` enumerability cannot be expressed at all (no attribute bit);
+//! * `new f()` on a `Function`-made function is the documented guest `TypeError`
+//!   (fail-closed until a foreign construct arm exists);
+//! * `arguments` inside a body keeps the frontend's existing limited reads.
+
+use pd_vm_compat_frontends::javascript::cli::compile_javascript_es5_eval_source;
+use vm::{Value, Vm, VmStatus};
+
+fn execute(source: &str) -> Value {
+    let source = source.to_owned();
+    std::thread::Builder::new()
+        .stack_size(33_554_432)
+        .spawn(move || {
+            let mut machine: Vm = compile_javascript_es5_eval_source(&source)
+                .unwrap_or_else(|error| panic!("source must compile: {source}\n{error:?}"));
+            machine.set_jit_config(vm::JitConfig {
+                enabled: false,
+                ..*machine.jit_config()
+            });
+            machine.set_fuel(80_000_000);
+            let status = machine.run().unwrap_or_else(|error| {
+                panic!("guest execution: {error:?}; stack={:?}", machine.stack())
+            });
+            assert_eq!(status, VmStatus::Halted, "{source}");
+            machine.stack().last().expect("completion value").clone()
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn assert_guest_bool(source: &str, expected: bool) {
+    let result = execute(source);
+    let Value::Map(ref fields) = result else {
+        panic!("boxed Boolean result: {result:?}");
+    };
+    assert_eq!(
+        fields.get(&Value::string("tag")),
+        Some(&Value::Int(2)),
+        "{source} => {result:?}"
+    );
+    assert_eq!(
+        fields.get(&Value::string("flag")),
+        Some(&Value::Bool(expected)),
+        "{source}"
+    );
+}
+
+/// F1: the call form answers the body's value with the actual bound to its
+/// formal.
+#[test]
+fn function_constructor_call_returns_the_body_value() {
+    assert_guest_bool("(Function('a','return a')(7))===7", true);
+}
+
+/// F1b: the construct form reaches construction. The construction result is
+/// the function itself (an object is returned as-is, never an instance).
+#[test]
+fn function_constructor_new_form_constructs() {
+    assert_guest_bool("(new Function('return 2')())===2", true);
+    assert_guest_bool("typeof new Function('this.k=1;')==='function'", true);
+}
+
+/// F2: a construction-time syntax error is a *catchable* realm error, never a
+/// fatal run — the mirror of `load`, whose compile refusal stays fatal.
+#[test]
+fn function_constructor_syntax_error_is_catchable() {
+    assert_guest_bool("var e=false;try{Function('return )');}catch(x){e=true;}e", true);
+    // An invalid formal name is refused by the same compile path: the number
+    // is ToString'd to `3` and then refused as a formal.
+    assert_guest_bool("var e=false;try{Function(3,'return 7');}catch(x){e=true;}e", true);
+}
+
+/// A body that reads an enclosing *function local* is refused at construction:
+/// the fragment runs on the realm and never sees the local, which is exactly
+/// the pin's answer for `typeof`, and a catchable refusal for a plain read
+/// (the failing name is not a global of the enclosing realm).
+#[test]
+fn function_body_sees_globals_not_enclosing_locals() {
+    assert_guest_bool("var g=9;(Function('return g')())===9", true);
+    assert_guest_bool(
+        "function h(){var loc=5; return Function('return typeof loc');} (h()())==='undefined'",
+        true,
+    );
+    assert_guest_bool(
+        "var refused=false;function h(){var loc=5; return Function('return loc');}\
+         try{h();}catch(x){refused=true;}refused",
+        true,
+    );
+}
+
+/// F3: identity, `length` from the comma-split formals, `name` `anonymous`.
+#[test]
+fn function_constructor_identity_and_metadata() {
+    assert_guest_bool(
+        "var f=Function('a','return a'),g=f;\
+         (f===g)&&(f!==Function('a','return a'))&&(f.length===1)&&(f.name==='anonymous')",
+        true,
+    );
+    assert_guest_bool("Function('a,b','return a+b').length===2", true);
+    assert_guest_bool("Function('').length===0", true);
+    assert_guest_bool("Function('').name==='anonymous'", true);
+}
+
+/// F4: variadic actuals, `this` from the receiver, and `.call`/`.apply`
+/// forwarding every argument to a constructed function.
+#[test]
+fn function_constructor_this_and_call_apply() {
+    assert_guest_bool("var f=Function('return this');(f.call(42))===42", true);
+    assert_guest_bool("var f=Function('a','return a');(f.call(null,4))===4", true);
+    assert_guest_bool("var f=Function('a,b','return a+b');(f(1,2,3))===3", true);
+    // A missing actual is `undefined`, not a refusal; extra ones are ignored.
+    assert_guest_bool("var f=Function('a','return a');(f())===undefined", true);
+}
+
+/// F7: precedence is binding *and* spelling — a shadowed `Function` is an
+/// ordinary source function, so calling it answers `undefined` instead of
+/// producing a constructed function, and `new F()`/`new f()`/`new g()` stay
+/// source constructions (no guest `TypeError`).
+#[test]
+fn function_construct_precedence_is_binding_and_spelling() {
+    assert_guest_bool(
+        "var Function=function(){};(Function('a','return a'))===undefined",
+        true,
+    );
+    assert_guest_bool(
+        "function F(){var q=1;}var o=new F();(typeof o)==='object'",
+        true,
+    );
+    assert_guest_bool(
+        "function f(){var z=3;}var g=function(){var w=4;};\
+         (typeof new f())==='object'&&(typeof new g())==='object'",
+        true,
+    );
+}
+
+/// F10 (F4 stage): `new` on a `Function`-made function is the documented
+/// fail-closed guest `TypeError`, not a host abort. The construction gate
+/// keeps its exact `0..=255` domain until a foreign construct arm exists.
+///
+/// The callee here must be a formal parameter: a `new` site over any other
+/// non-source value is already a *parse-time* refusal in this frontend, so the
+/// runtime gate is only reachable through the dynamic-formal slice.
+#[test]
+fn new_on_a_constructed_function_is_the_documented_type_error() {
+    assert_guest_bool(
+        "function ctor(f){var t=false;try{new f();}catch(x){t=true;}return t;}\
+         ctor(Function('this.x=1;'))",
+        true,
+    );
+}
+
+/// F4/F2: a throw inside the body is catchable with the exact payload identity,
+/// and the same constructed function can be called repeatedly.
+#[test]
+fn function_constructor_body_throw_is_catchable_and_exact() {
+    assert_guest_bool(
+        "var o={code:7},f=Function('throw o'),t=false;try{f();}catch(x){t=(x===o);}t",
+        true,
+    );
+    assert_guest_bool(
+        "var f=Function('a','return a'),n=0;n=n+f(1);n=n+f(2);n===3",
+        true,
+    );
+}

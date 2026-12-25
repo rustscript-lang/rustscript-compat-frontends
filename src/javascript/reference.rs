@@ -8726,6 +8726,11 @@ pub(super) enum ConstructRoute {
     OptionalError(OptionalError),
     /// `new Date(number)`.
     Date,
+    /// `new Function(…)`: the realm's `Function` global is a constructor, but
+    /// it is not a *source* function — its node carries the private code 378
+    /// and only its own adapter can construct, so it never reaches the
+    /// `0..=255` source-construction gate.
+    FunctionGlobal,
     /// `new Number/String/Boolean(...)`: the one upstream runtime TypeError.
     Unsupported,
     /// `new F(...)` over a source construction.
@@ -8752,6 +8757,7 @@ impl ConstructRoute {
                 | Self::TypeErrorOne { .. }
                 | Self::RangeErrorOne { .. }
                 | Self::SyntaxErrorOne { .. }
+                | Self::FunctionGlobal
                 | Self::Unsupported
                 | Self::Source
         )
@@ -8796,6 +8802,9 @@ impl ConstructRoute {
             | Self::NativeError { .. }
             | Self::OptionalError(_)
             | Self::Date => true,
+            // A construction refusal depends on the ToString'd text, so no
+            // literal shape can close the guest `Err` channel.
+            Self::FunctionGlobal => false,
             Self::Unsupported | Self::Source => false,
         }
     }
@@ -9268,6 +9277,27 @@ pub(super) fn construct_route_in_scope(
     if builtin_date {
         return ConstructRoute::Date;
     }
+    // `new Function(…)`: only the exact, unshadowed intrinsic spelling. Both
+    // conditions are load-bearing. The *spelling* keeps `new F()`/`new f()`
+    // source constructions (the pin constructs them), and the
+    // `NameHit::BuiltinFunction` resolution keeps a `var`/parameter/catch/alias
+    // binding of the same name on the ordinary source route, exactly like the
+    // call form. A source construction whose callee node is the intrinsic
+    // `Function` node would fail the private `0..=255` gate anyway, so
+    // misclassifying a shadow here would be a wrong *answer*, not just a
+    // different path.
+    let builtin_function = matches!(
+        unwrap_parens(&construct.callee),
+        ast::Expr::Ident(ident)
+            if ident.sym == *"Function"
+                && matches!(
+                    resolve_at(lower, "Function", scope),
+                    NameHit::BuiltinFunction
+                )
+    );
+    if builtin_function {
+        return ConstructRoute::FunctionGlobal;
+    }
     ConstructRoute::Source
 }
 
@@ -9435,6 +9465,24 @@ fn validate_new_expr(
             Ok(ProfileFact::scalar(Kind::Object))
         }
         ConstructRoute::Date => validate_new_date(lower, construct, facts),
+        // `new Function(…)`: the adapter compiles the ToString'd actuals as a
+        // body fragment and answers the realm function node, so the results is
+        // a function value (kind Function) and the ordinary realm (heap) is
+        // required. The callee is the exact intrinsic `Ident`, whose read has
+        // no side effects, so only the actuals are validated.
+        ConstructRoute::FunctionGlobal => {
+            for arg in construct.args.iter().flatten() {
+                if arg.spread.is_some() {
+                    return Err(lower.error(
+                        arg.span(),
+                        "unsupported JavaScript ES5 P0 primitive expression",
+                    ));
+                }
+                validate_expr(lower, &arg.expr, facts)?;
+            }
+            lower.needs_ordinary_realm.set(true);
+            Ok(ProfileFact::scalar(Kind::Function))
+        }
         ConstructRoute::Source => validate_source_construct(lower, construct, facts),
     }
 }
