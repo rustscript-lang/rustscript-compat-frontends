@@ -21,7 +21,11 @@
 //! * own `this` reads/writes inside a body are a P0 admission refusal for every
 //!   non-strict source function, so the pin's receiver row and its
 //!   `new Function('this.k=1;')` shape are `#[ignore]`d with the measured
-//!   reason; the refusal itself is still witnessed as catchable.
+//!   reason; the refusal itself is still witnessed as catchable;
+//! * the inherited `Function.prototype.prototype` accessor never sees a
+//!   `Function`-made receiver any more: the own row answers every read and is
+//!   non-configurable, so no `delete` can reach the accessor's foreign-node
+//!   `undefined` answer, and that answer stays unasserted.
 //!
 //! The own `prototype` row, its `constructor` back-link, the per-construction
 //! identity and the ES5 `writable/non-enumerable/non-configurable` attribute
