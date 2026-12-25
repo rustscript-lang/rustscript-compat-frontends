@@ -6496,18 +6496,65 @@ impl Lowerer<'_> {
                 line: self.line(span),
             });
         }
-        let got = self.consume_value_result(
+        // The adapter answers the realm's private `Result<Completion, JsValue>`
+        // exactly like a call site's dispatch: the Ok arm is always a return
+        // completion whose value is the constructed node, and the Err arm is
+        // the construction refusal (a catchable guest error), so it takes the
+        // same `ResultMatch` and pending-throw path `lower_call_expr` uses.
+        let line = self.line(span);
+        let (raw, saved) = self.bind_typed(
             Self::guest_call(api, vec![Expr::Var(carrier), Expr::Var(vector)]),
+            value::logical_result_schema(),
             span,
-            &mut tail,
         )?;
+        tail.push(saved);
+        let ok = self.slot(span)?;
+        let error = self.slot(span)?;
+        tail.push(Stmt::Let {
+            index: ok,
+            declared_schema: Some(value::completion_schema()),
+            expr: value::completion_normal(),
+            line,
+        });
+        tail.push(Stmt::Let {
+            index: error,
+            declared_schema: Some(value::schema()),
+            expr: value::undefined(),
+            line,
+        });
+        let mut ok_arm = vec![Stmt::Assign {
+            kind: vm::AssignmentKind::Set,
+            index: value,
+            expr: value::field(ok, "value"),
+            line,
+        }];
+        self.refresh_root(value, span, &mut ok_arm)?;
+        let mut error_arm = Vec::new();
+        self.refresh_root(error, span, &mut error_arm)?;
+        self.publish_callee_throw(error, span, &mut error_arm)?;
+        self.clear_root(error, span, &mut error_arm)?;
         tail.push(Stmt::Assign {
             kind: vm::AssignmentKind::Set,
             index: value,
-            expr: Expr::Var(got),
-            line: self.line(span),
+            expr: Expr::ResultMatch {
+                value: Box::new(Expr::Var(raw)),
+                value_slot: raw,
+                ok_binding: Some(ok),
+                err_binding: Some(error),
+                ok_expr: Box::new(Expr::Block {
+                    stmts: ok_arm,
+                    expr: Box::new(Expr::Var(value)),
+                }),
+                err_expr: Box::new(Expr::Block {
+                    stmts: error_arm,
+                    expr: Box::new(value::undefined()),
+                }),
+                scrutinee_schema: value::logical_result_schema(),
+                span: self.ir_span(span),
+                semantic_id: None,
+            },
+            line,
         });
-        self.refresh_root(value, span, &mut tail)?;
         match normal {
             Some(normal) => {
                 let mut nested = tail;
