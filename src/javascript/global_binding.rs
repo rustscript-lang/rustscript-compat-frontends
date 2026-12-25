@@ -62,6 +62,11 @@ pub(super) struct Plan {
     /// reachable when its value lives in the environment node rather than in
     /// a script-frame local slot.
     pub eval_pinned: bool,
+    /// The source references `eval` or `load`, independent of whether it
+    /// publishes any script binding. The enclosing realm's permanent-root
+    /// layout is published for every such source: a fragment reads roots
+    /// whether or not the parent also published an environment.
+    pub family_reference: bool,
     /// Fragment mode only: the enclosing program's environment layout, pinned
     /// at eval-compile time. The fragment emits helpers with exactly this
     /// entry count and reads/writes entries of this node; it allocates no
@@ -268,7 +273,7 @@ impl<'a> Scan<'a> {
     /// environment entries, never correctness, so an unresolved name pins
     /// too.
     fn note_family_reference(&mut self, name: &str, scope: ScopeId) {
-        if !matches!(name, "eval" | "load") || self.plan.eval_pinned {
+        if !matches!(name, "eval" | "load") {
             return;
         }
         if self
@@ -277,6 +282,7 @@ impl<'a> Scan<'a> {
         {
             return;
         }
+        self.plan.family_reference = true;
         self.plan.eval_pinned = true;
     }
 

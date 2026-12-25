@@ -42,7 +42,7 @@ impl Element {
         Self::Uint16, Self::Int32, Self::Uint32, Self::Float32, Self::Float64,
     ];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Uint8 => "Uint8Array",
             Self::Int8 => "Int8Array",

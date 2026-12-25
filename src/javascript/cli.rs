@@ -187,6 +187,7 @@ pub fn compile_javascript_es5_eval_source(source: &str) -> Result<vm::Vm, Box<dy
     crate::runtime::eval::eval_host_module().install_from_catalog(&mut registry, &catalog)?;
     registry.bind_vm_cached(&mut machine)?;
     initialize(&mut machine)?;
+    install_es5_fragment_budget(&mut machine);
     Ok(machine)
 }
 
@@ -281,6 +282,27 @@ fn timer_source_catalog() -> Arc<vm::HostApiCatalog> {
     crate::runtime::timer::extend_catalog(&default_source_catalog())
 }
 
+/// Fragment-budget policy for the ES5 eval/`load` route.
+///
+/// Every fragment this route appends carries the ES5 realm helper prelude the
+/// frontend emits, so a fragment is generated code on the order of hundreds of
+/// kilobytes, not a hand-written script. Core's default
+/// `max_appended_code_bytes` is 1 MiB and counts the new fragment *plus every
+/// already-appended entry*: the measured second nested `load` append requested
+/// 1,330,926 bytes against the default 1,048,576 limit and was refused before
+/// the nesting bound could be reached. The route allows Core's default
+/// fragment call depth (8), so the budget is sized for that chain (8 generated
+/// fragments) with margin; depth itself stays Core's typed bound, never the
+/// budget.
+fn install_es5_fragment_budget(machine: &mut vm::Vm) {
+    machine.set_fragment_budget(vm::FragmentBudget {
+        max_entries: 256,
+        max_appended_code_bytes: 16 * 1024 * 1024,
+        max_appended_prototypes: 16 * 1024,
+        max_appended_constants: 1024 * 1024,
+    });
+}
+
 /// The eval file route's catalog: the default source catalog plus the same-VM
 /// fragment `eval` host surface.
 fn eval_source_catalog() -> Arc<vm::HostApiCatalog> {
@@ -313,6 +335,7 @@ pub fn run_javascript_es5_eval_file(
     let mut machine = issued.into_vm()?;
     eval_source_registry(&catalog)?.bind_vm_cached(&mut machine)?;
     initialize(&mut machine)?;
+    install_es5_fragment_budget(&mut machine);
     if let Some(fuel) = fuel {
         machine.set_fuel(fuel);
     }

@@ -21,11 +21,18 @@
 //! `intrinsics::print_root` sits after `function_name_empty_root`, which the
 //! names `eval`/`load`/`Function` reserve). A loaded file therefore has to
 //! select the same demand-gated globals as the enclosing program, or its root
-//! read lands on the neighbouring entry and trips the root-kind assert. That
-//! is why every fixture file below also spells the same globals its parent
-//! spells — `load;` is a bare reference, not a call. Widening this (a
-//! parent-sided root-layout manifest in the fragment compile) is a follow-up,
-//! recorded with this slice rather than assumed away.
+//! read lands on the neighbouring entry and trips the root-kind assert.
+//!
+//! The enclosing program publishes the root indices its intrinsic bootstrap
+//! actually used (`compat_eval::bind_root_layout`, called once at script
+//! entry) and the load host hands that layout to the fragment compile through
+//! the catalog, beside the pinned globals manifest. Fragment lowering then
+//! reads every root accessor from that layout instead of recomputing it, so a
+//! loaded file that prints, reads `load`, or touches the environment lands on
+//! the parent realm's exact entries even when its own demand set differs.
+//! A heap-using fragment also leaves its script root frame before returning:
+//! the enclosing program keeps running, so its own root frames must stay the
+//! top of the LIFO stack a later `root_leave` expects.
 
 use std::process::Command;
 
@@ -133,7 +140,6 @@ fn load_runs_the_file_and_returns_undefined() {
 
 /// L1 (output): the loaded file's own output is visible on the enclosing realm.
 #[test]
-#[ignore = "known gap: same permanent-root parity contract as the module note"]
 fn loaded_file_output_is_visible() {
     let outcome = run_route(
         "l1-output",
@@ -165,7 +171,6 @@ fn load_missing_file_is_fatal_with_exit_one() {
 /// L2: a throw inside the file is an ordinary catchable exception with the
 /// exact thrown payload.
 #[test]
-#[ignore = "known gap: same permanent-root parity contract as load_runs_the_file_returns_undefined"]
 fn load_throw_is_catchable_with_the_exact_payload() {
     let outcome = run_route(
         "l2",
@@ -182,7 +187,6 @@ fn load_throw_is_catchable_with_the_exact_payload() {
 
 /// L2b: the loaded file reads a binding the enclosing script published.
 #[test]
-#[ignore = "known gap: same permanent-root parity contract as load_runs_the_file_returns_undefined"]
 fn load_file_observes_the_enclosing_global() {
     let outcome = run_route(
         "l2b",
@@ -328,7 +332,6 @@ fn load_compile_failure_is_fatal_not_a_guest_error() {
 /// L5b: the one surviving globals direction — a bare assignment to a name
 /// that is already an enclosing global writes that realm entry.
 #[test]
-#[ignore = "known gap: same permanent-root parity contract as load_runs_the_file_returns_undefined"]
 fn load_assignment_writes_the_enclosing_global() {
     let outcome = run_route(
         "l5b",
@@ -345,7 +348,6 @@ fn load_assignment_writes_the_enclosing_global() {
 
 /// L6: a loaded file may load another one, three levels deep.
 #[test]
-#[ignore = "known gap: a second append is refused once the first fragment merged the eval imports"]
 fn nested_load_runs_three_levels() {
     let outcome = run_route(
         "l6-chain",
@@ -365,9 +367,10 @@ fn nested_load_runs_three_levels() {
 }
 
 /// L6 (bound): self-recursion fails closed as a typed depth error rather than
-/// an abort.
+/// an abort. Core's fragment nesting bound (8) is the typed limit; the route's
+/// append budget is sized for that chain, so recursion reaches it instead of
+/// stopping early at the 1 MiB default budget.
 #[test]
-#[ignore = "known gap: same second-append refusal; the depth bound is not reached"]
 fn self_loading_file_fails_closed_typed() {
     let outcome = run_route(
         "l6-self",

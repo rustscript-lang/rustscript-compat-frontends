@@ -65,9 +65,16 @@ pub(in crate::javascript) fn manifest(mask: u8) -> (u64, u64) {
     )
 }
 pub(in crate::javascript) fn prototype_root(lower: &Lowerer<'_>) -> i64 {
+    if let Some(index) = super::pinned_root_index("uri_prototype") {
+        return index;
+    }
     5 + i64::from(lower.math_used.get()) + i64::from(lower.numeric_globals.get().count_ones())
 }
 pub(in crate::javascript) fn function_root(lower: &Lowerer<'_>, kind: u8) -> i64 {
+    let name = format!("uri_function:{kind}");
+    if let Some(index) = super::pinned_root_index(&name) {
+        return index;
+    }
     prototype_root(lower) + 1 + i64::from((lower.uri_used.get() & ((1 << kind) - 1)).count_ones())
 }
 impl Lowerer<'_> {

@@ -140,6 +140,10 @@ pub(crate) fn number_parse_static_request(globals: u8) -> (u64, u64) {
     (cells, nodes)
 }
 pub(crate) fn global_root(lower: &Lowerer<'_>, i: u8) -> i64 {
+    let name = format!("numeric:{i}");
+    if let Some(index) = super::super::lowerer::pinned_root_index(&name) {
+        return index;
+    }
     5 + i64::from(lower.math_used.get())
         + i64::from((lower.numeric_globals.get() & ((1 << i) - 1)).count_ones())
 }

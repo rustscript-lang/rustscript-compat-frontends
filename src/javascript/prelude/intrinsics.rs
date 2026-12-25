@@ -8,6 +8,115 @@ use super::super::{
 use super::object::*;
 use vm::{Expr as E, FrontendIr, ParseError, Stmt as S, TypeSchema as T};
 
+/// A permanent-root index of the fragment being lowered, pinned to the
+/// enclosing realm's actual layout.
+///
+/// A fragment emits no intrinsic bootstrap: it runs on the realm its parent
+/// built, so every permanent entry it reads must be the parent's index.
+/// Deriving the index from the fragment's own demand set points at the
+/// neighbouring entry and the root-kind assert refuses the read.
+fn pinned_root(_lower: &Lowerer<'_>, name: &'static str, computed: impl FnOnce() -> i64) -> i64 {
+    if let Some(index) = super::super::lowerer::pinned_root_index(name) {
+        return index;
+    }
+    computed()
+}
+
+/// Snapshot the complete permanent-root layout of the enclosing program.
+///
+/// The enclosing program calls this right after its intrinsic bootstrap (the
+/// point the frame was actually built at) and publishes it through
+/// `compat_eval::bind_root_layout`; a fragment compile then receives it
+/// through the host catalog. Each key is the exact semantic root a fragment
+/// can address, so a fragment never recomputes an index from its own gates.
+pub(crate) fn root_layout(lower: &Lowerer<'_>) -> crate::runtime::eval::RootLayout {
+    use crate::runtime::eval::RootLayout;
+    let mut entries = std::collections::BTreeMap::new();
+    let mut put = |name: String, index: i64| {
+        entries.insert(name, index);
+    };
+    put("math".to_owned(), 5);
+    for (position, i) in (0u8..4).enumerate() {
+        put(
+            format!("numeric:{position}"),
+            super::super::prelude::math::global_root(lower, i),
+        );
+    }
+    for kind in 0..uri_calls::KIND_COUNT {
+        put(
+            format!("uri_function:{kind}"),
+            uri_calls::function_root(lower, kind),
+        );
+    }
+    put("uri_prototype".to_owned(), uri_calls::prototype_root(lower));
+    put("array_prototype".to_owned(), array_prototype_root(lower));
+    put("string_prototype".to_owned(), string_prototype_root(lower));
+    put("number_prototype".to_owned(), number_prototype_root(lower));
+    put("boolean_prototype".to_owned(), boolean_prototype_root(lower));
+    put("json".to_owned(), json_root(lower));
+    put(
+        "type_error_constructor".to_owned(),
+        type_error_constructor_root(lower),
+    );
+    put("array_method_table".to_owned(), array_method_table_root(lower));
+    put("number_namespace".to_owned(), number_namespace_root(lower));
+    put("boolean_constructor".to_owned(), boolean_constructor_root(lower));
+    put(
+        "range_error_constructor".to_owned(),
+        range_error_constructor_root(lower),
+    );
+    put("string_namespace".to_owned(), string_namespace_root(lower));
+    put("array_namespace".to_owned(), array_namespace_root(lower));
+    put(
+        "array_buffer_constructor".to_owned(),
+        array_buffer_constructor_root(lower),
+    );
+    put("typed_array_start".to_owned(), typed_array_root_start(lower));
+    put("typed_array_end".to_owned(), typed_array_root_end(lower));
+    for element in super::typed_array::Element::ALL {
+        put(
+            format!("typed_array:{}", element.name()),
+            typed_array_constructor_root(lower, element),
+        );
+    }
+    for error in OptionalError::ALL {
+        put(
+            format!("error:{}", error.name()),
+            error.constructor_root(lower),
+        );
+    }
+    put(
+        "function_name_empty".to_owned(),
+        function_name_empty_root(lower),
+    );
+    put("gc".to_owned(), gc_root(lower));
+    put("print".to_owned(), print_root(lower));
+    put("console".to_owned(), console_root(lower));
+    put("date_now".to_owned(), date_now_root(lower));
+    put("date_proto".to_owned(), date_proto_root(lower));
+    put("performance".to_owned(), performance_root(lower));
+    put("global_this".to_owned(), global_this_root(lower));
+    put(
+        "split_proto".to_owned(),
+        split_fallback_proto_root(lower),
+    );
+    put(
+        "split_constructor".to_owned(),
+        split_fallback_constructor_root(lower),
+    );
+    put(
+        "split_template".to_owned(),
+        split_fallback_template_root(lower),
+    );
+    put("function_global".to_owned(), function_global_root(lower));
+    put("eval".to_owned(), eval_root(lower));
+    put("load".to_owned(), load_root(lower));
+    RootLayout {
+        capacity: selected_root_capacity(lower),
+        entries,
+    }
+}
+
 pub(crate) const ROOT_NAME: &str = "__compat_es5_intrinsic_root";
 pub(crate) const ALLOC_NAME: &str = "__compat_es5_object_allocate";
 pub(crate) const BOOTSTRAP_NAME: &str = "__compat_es5_intrinsic_bootstrap";
@@ -469,6 +578,10 @@ impl OptionalError {
     }
 
     pub(crate) fn constructor_root(self, lower: &Lowerer<'_>) -> i64 {
+        let name = format!("error:{}", self.name());
+        if let Some(index) = super::super::lowerer::pinned_root_index(&name) {
+            return index;
+        }
         typed_array_root_end(lower)
             + i64::from((lower.optional_errors_used.get() & (self.bit() - 1)).count_ones())
     }
@@ -573,11 +686,13 @@ const PRIMITIVE_CARRIER_STAGE_SLOT: i64 = 7;
 /// the three private primitive prototypes, so no earlier root index moves and
 /// a source that never names `JSON` keeps the exact previous frame layout.
 pub(crate) fn json_root(lower: &Lowerer<'_>) -> i64 {
-    boolean_prototype_root(lower) + 1
+    pinned_root(lower, "json", || boolean_prototype_root(lower) + 1)
 }
 /// The public constructor follows optional JSON without moving existing roots.
 pub(crate) fn type_error_constructor_root(lower: &Lowerer<'_>) -> i64 {
-    json_root(lower) + i64::from(lower.json_used.get())
+    pinned_root(lower, "type_error_constructor", || {
+        json_root(lower) + i64::from(lower.json_used.get())
+    })
 }
 /// Cells and allocation sites of the optional `JSON` object manifest: one
 /// two-row object node (3 + 5 + 14), two one-row function nodes
@@ -1441,7 +1556,9 @@ pub(crate) fn string(
 /// root, including optional Number, so no earlier index moves. A distinct
 /// function cannot share an occupied entry: each permanent root holds one node.
 pub(crate) fn boolean_constructor_root(lower: &Lowerer<'_>) -> i64 {
-    number_namespace_root(lower) + i64::from(lower.number_namespace_used.get())
+    pinned_root(lower, "boolean_constructor", || {
+        number_namespace_root(lower) + i64::from(lower.number_namespace_used.get())
+    })
 }
 
 pub(crate) fn range_error_realm_used(lower: &Lowerer<'_>) -> bool {
@@ -1456,47 +1573,64 @@ fn range_error_base_root(lower: &Lowerer<'_>) -> i64 {
 /// In that case the RangeError function follows Array; its prototype is
 /// retained by the function's data row, without a second permanent root.
 pub(crate) fn range_error_constructor_root(lower: &Lowerer<'_>) -> i64 {
-    if lower.range_error_used.get() {
-        range_error_base_root(lower)
-    } else {
-        array_namespace_root(lower) + i64::from(lower.array_namespace_used.get())
-    }
+    pinned_root(lower, "range_error_constructor", || {
+        if lower.range_error_used.get() {
+            range_error_base_root(lower)
+        } else {
+            array_namespace_root(lower) + i64::from(lower.array_namespace_used.get())
+        }
+    })
 }
 
 /// Permanent root of the optional `String` function. It follows RangeError so
 /// no earlier index moves. Methods are property rows on this one carrier;
 /// the prototype is not a second root.
 pub(crate) fn string_namespace_root(lower: &Lowerer<'_>) -> i64 {
-    range_error_base_root(lower) + i64::from(lower.range_error_used.get())
+    pinned_root(lower, "string_namespace", || {
+        range_error_base_root(lower) + i64::from(lower.range_error_used.get())
+    })
 }
 
 /// Permanent root of the optional `Array` carrier, after all earlier roots.
 pub(crate) fn array_namespace_root(lower: &Lowerer<'_>) -> i64 {
-    string_namespace_root(lower) + i64::from(lower.string_namespace_used.get())
+    pinned_root(lower, "array_namespace", || {
+        string_namespace_root(lower) + i64::from(lower.string_namespace_used.get())
+    })
 }
 
 /// Exact fresh raw requests for the fixed bootstrap manifest and its two
 /// root frames. Reused unsplittable tails remain a runtime quota obligation.
 pub(crate) fn array_buffer_constructor_root(lower: &Lowerer<'_>) -> i64 {
-    array_namespace_root(lower)
-        + i64::from(lower.array_namespace_used.get())
-        + i64::from(range_error_realm_used(lower) && !lower.range_error_used.get())
+    pinned_root(lower, "array_buffer_constructor", || {
+        array_namespace_root(lower)
+            + i64::from(lower.array_namespace_used.get())
+            + i64::from(range_error_realm_used(lower) && !lower.range_error_used.get())
+    })
 }
 
 fn typed_array_root_start(lower: &Lowerer<'_>) -> i64 {
-    array_buffer_constructor_root(lower) + i64::from(lower.array_buffer_used.get())
+    pinned_root(lower, "typed_array_start", || {
+        array_buffer_constructor_root(lower) + i64::from(lower.array_buffer_used.get())
+    })
 }
 
 pub(crate) fn typed_array_constructor_root(
     lower: &Lowerer<'_>,
     element: super::typed_array::Element,
 ) -> i64 {
+    let name = format!("typed_array:{}", element.name());
+    if let Some(index) = super::super::lowerer::pinned_root_index(&name) {
+        return index;
+    }
     let earlier = lower.typed_array_elements.get() & (element.bit() - 1);
     typed_array_root_start(lower) + i64::from(earlier.count_ones())
 }
 
 fn typed_array_root_end(lower: &Lowerer<'_>) -> i64 {
-    typed_array_root_start(lower) + i64::from(lower.typed_array_elements.get().count_ones())
+    pinned_root(lower, "typed_array_end", || {
+        typed_array_root_start(lower)
+            + i64::from(lower.typed_array_elements.get().count_ones())
+    })
 }
 
 /// First free permanent root entry. It follows every public realm root and
@@ -1511,11 +1645,13 @@ fn base_root_capacity(lower: &Lowerer<'_>) -> i64 {
 /// it, so guest writes or deletes on `Error.prototype.message` can neither
 /// change nor unpublish it.
 pub(crate) fn function_name_empty_root(lower: &Lowerer<'_>) -> i64 {
-    if lower.function_name_used.get() || lower.function_to_string_used.get() {
-        base_root_capacity(lower)
-    } else {
-        -1
-    }
+    pinned_root(lower, "function_name_empty", || {
+        if lower.function_name_used.get() || lower.function_to_string_used.get() {
+            base_root_capacity(lower)
+        } else {
+            -1
+        }
+    })
 }
 
 fn function_name_root_live(lower: &Lowerer<'_>) -> bool {
@@ -1523,49 +1659,62 @@ fn function_name_root_live(lower: &Lowerer<'_>) -> bool {
 }
 
 pub(crate) fn gc_root(lower: &Lowerer<'_>) -> i64 {
-    base_root_capacity(lower) + i64::from(function_name_root_live(lower))
+    pinned_root(lower, "gc", || {
+        base_root_capacity(lower) + i64::from(function_name_root_live(lower))
+    })
 }
 
 /// Permanent root for global `print`. Placed after `function_name_empty_root`
 /// and `gc_root` so neither can collide with it.
 pub(crate) fn print_root(lower: &Lowerer<'_>) -> i64 {
-    gc_root(lower) + i64::from(super::super::global_binding::gc_requested(&lower.globals))
+    pinned_root(lower, "print", || {
+        gc_root(lower) + i64::from(super::super::global_binding::gc_requested(&lower.globals))
+    })
 }
 
 /// Permanent root for the `console` object. Placed after `print_root` so
 /// neither `function_name_empty_root`, `gc_root`, nor `print_root` can collide
 /// with it.
 pub(crate) fn console_root(lower: &Lowerer<'_>) -> i64 {
-    print_root(lower) + i64::from(super::super::global_binding::print_requested(&lower.globals))
+    pinned_root(lower, "console", || {
+        print_root(lower)
+            + i64::from(super::super::global_binding::print_requested(&lower.globals))
+    })
 }
 
 /// Permanent root of the demand-gated `Date` function. It follows
 /// `console_root`, so a source that never mentions `Date` keeps every
 /// earlier index and the previous frame capacity.
 pub(crate) fn date_now_root(lower: &Lowerer<'_>) -> i64 {
-    console_root(lower)
-        + i64::from(super::super::global_binding::console_requested(
-            &lower.globals,
-        ))
+    pinned_root(lower, "date_now", || {
+        console_root(lower)
+            + i64::from(super::super::global_binding::console_requested(
+                &lower.globals,
+            ))
+    })
 }
 
 /// Permanent root of the shared `Date.prototype` object when `Date` is
 /// demanded. Both `new Date(n)` and `Date(n)` inherit from this root.
 pub(crate) fn date_proto_root(lower: &Lowerer<'_>) -> i64 {
-    date_now_root(lower) + 1
+    pinned_root(lower, "date_proto", || date_now_root(lower) + 1)
 }
 
 /// Permanent root for the `performance` object. Placed after `date_now_root`
 /// and `date_proto_root`, so a source that never mentions `performance` keeps
 /// every earlier index and the previous frame capacity.
 pub(crate) fn performance_root(lower: &Lowerer<'_>) -> i64 {
-    date_now_root(lower) + 2 * i64::from(lower.date_now_used.get())
+    pinned_root(lower, "performance", || {
+        date_now_root(lower) + 2 * i64::from(lower.date_now_used.get())
+    })
 }
 
 /// Permanent root of the demand-gated globalThis object, after every prior
 /// intrinsic root.
 pub(crate) fn global_this_root(lower: &Lowerer<'_>) -> i64 {
-    performance_root(lower) + i64::from(lower.performance_used.get())
+    pinned_root(lower, "global_this", || {
+        performance_root(lower) + i64::from(lower.performance_used.get())
+    })
 }
 
 /// The split capacity-refusal path uses one pre-built InternalError template
@@ -1584,35 +1733,44 @@ pub(crate) fn split_fallback_private_proto_live(lower: &Lowerer<'_>) -> bool {
 }
 
 pub(crate) fn split_fallback_proto_root(lower: &Lowerer<'_>) -> i64 {
-    if split_fallback_private_proto_live(lower) {
-        global_this_root(lower) + i64::from(lower.global_this_used.get())
-    } else {
-        -1
-    }
+    pinned_root(lower, "split_proto", || {
+        if split_fallback_private_proto_live(lower) {
+            global_this_root(lower) + i64::from(lower.global_this_used.get())
+        } else {
+            -1
+        }
+    })
 }
 
 pub(crate) fn split_fallback_constructor_root(lower: &Lowerer<'_>) -> i64 {
-    if split_fallback_private_proto_live(lower) {
-        split_fallback_proto_root(lower) + 1
-    } else {
-        -1
-    }
+    pinned_root(lower, "split_constructor", || {
+        if split_fallback_private_proto_live(lower) {
+            split_fallback_proto_root(lower) + 1
+        } else {
+            -1
+        }
+    })
 }
 
 pub(crate) fn split_fallback_template_root(lower: &Lowerer<'_>) -> i64 {
-    if !lower.string_split_used.get() {
-        return -1;
-    }
-    global_this_root(lower)
-        + i64::from(lower.global_this_used.get())
-        + if split_fallback_private_proto_live(lower) {
-            2
-        } else {
-            0
+    pinned_root(lower, "split_template", || {
+        if !lower.string_split_used.get() {
+            return -1;
         }
+        global_this_root(lower)
+            + i64::from(lower.global_this_used.get())
+            + if split_fallback_private_proto_live(lower) {
+                2
+            } else {
+                0
+            }
+    })
 }
 
 pub(crate) fn selected_root_capacity(lower: &Lowerer<'_>) -> i64 {
+    if let Some(capacity) = super::super::lowerer::pinned_root_capacity() {
+        return capacity;
+    }
     public_root_capacity(lower) + timer_pin_reserve(lower)
 }
 
@@ -1641,21 +1799,27 @@ fn split_public_root_end(lower: &Lowerer<'_>) -> i64 {
 
 /// Permanent root for the demand-gated global `Function`.
 pub(crate) fn function_global_root(lower: &Lowerer<'_>) -> i64 {
-    if lower.function_global_used.get() {
-        split_public_root_end(lower)
-    } else {
-        -1
-    }
+    pinned_root(lower, "function_global", || {
+        if lower.function_global_used.get() {
+            split_public_root_end(lower)
+        } else {
+            -1
+        }
+    })
 }
 
 /// Permanent root for the demand-gated global `eval`.
 pub(crate) fn eval_root(lower: &Lowerer<'_>) -> i64 {
-    split_public_root_end(lower) + i64::from(lower.function_global_used.get())
+    pinned_root(lower, "eval", || {
+        split_public_root_end(lower) + i64::from(lower.function_global_used.get())
+    })
 }
 
 /// Permanent root for the demand-gated global `load`.
 pub(crate) fn load_root(lower: &Lowerer<'_>) -> i64 {
-    eval_root(lower) + i64::from(lower.eval_used.get())
+    pinned_root(lower, "load", || {
+        eval_root(lower) + i64::from(lower.eval_used.get())
+    })
 }
 
 fn metadata_root_end(lower: &Lowerer<'_>) -> i64 {
@@ -1796,21 +1960,25 @@ pub(crate) fn performance_now_request_nodes(lower: &Lowerer<'_>) -> u64 {
 /// Ordinary five-row method table rooted after every public realm root. The
 /// packed Array prototype retains its eight-cell header and real prototype link.
 pub(crate) fn array_method_table_root(lower: &Lowerer<'_>) -> i64 {
-    type_error_constructor_root(lower) + 1
+    pinned_root(lower, "array_method_table", || {
+        type_error_constructor_root(lower) + 1
+    })
 }
 
 /// Append Number after all existing roots, including the Array method table.
 pub(crate) fn number_namespace_root(lower: &Lowerer<'_>) -> i64 {
-    array_method_table_root(lower) + 1
+    pinned_root(lower, "number_namespace", || array_method_table_root(lower) + 1)
 }
 
 /// The private empty packed Array prototype owns the tail of the permanent
 /// root frame, after every accepted Math/URI entry, so no earlier root index
 /// moves.
 pub(crate) fn array_prototype_root(lower: &Lowerer<'_>) -> i64 {
-    uri_calls::prototype_root(lower)
-        + i64::from(uri_calls::prototype_used(lower))
-        + i64::from(lower.uri_used.get().count_ones())
+    pinned_root(lower, "array_prototype", || {
+        uri_calls::prototype_root(lower)
+            + i64::from(uri_calls::prototype_used(lower))
+            + i64::from(lower.uri_used.get().count_ones())
+    })
 }
 
 /// The three private primitive prototypes follow the Array prototype. String
@@ -1822,15 +1990,15 @@ pub(crate) fn array_prototype_root(lower: &Lowerer<'_>) -> i64 {
 /// and the method functions/key Strings are retained by the String prototype
 /// rows rather than a new permanent root entry.
 pub(crate) fn string_prototype_root(lower: &Lowerer<'_>) -> i64 {
-    array_prototype_root(lower) + 1
+    pinned_root(lower, "string_prototype", || array_prototype_root(lower) + 1)
 }
 
 pub(crate) fn number_prototype_root(lower: &Lowerer<'_>) -> i64 {
-    string_prototype_root(lower) + 1
+    pinned_root(lower, "number_prototype", || string_prototype_root(lower) + 1)
 }
 
 pub(crate) fn boolean_prototype_root(lower: &Lowerer<'_>) -> i64 {
-    number_prototype_root(lower) + 1
+    pinned_root(lower, "boolean_prototype", || number_prototype_root(lower) + 1)
 }
 
 // The String carrier publishes the existing prototype even when only a

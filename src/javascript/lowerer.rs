@@ -411,6 +411,13 @@ pub(super) struct Lowerer<'a> {
     /// Host index of `compat_eval::bind_globals`: publishes the handle and the
     /// name→entry layout of the environment the enclosing script just created.
     pub(super) eval_bind_globals_host: Option<u16>,
+    /// Host index of `compat_eval::bind_root_layout`: publishes the enclosing
+    /// program's permanent-root layout so a fragment compile can pin every
+    /// intrinsic root index to the realm the fragment runs on.
+    pub(super) root_layout_host: Option<u16>,
+    /// The permanent-root layout the intrinsic bootstrap actually built,
+    /// captured right after it ran. The script publishes this before user code.
+    pub(super) bootstrapped_roots: Option<crate::runtime::eval::RootLayout>,
     /// Active root-frame override inside function bodies (the frame base
     /// slot reserved for the activation). Mirrors the carrier override.
     frame_override: Option<u16>,
@@ -7766,6 +7773,11 @@ std::thread_local! {
     /// read out of the eval host's catalog for exactly this parse.
     static PINNED_GLOBALS: std::cell::RefCell<Option<crate::runtime::eval::PinnedGlobals>> =
         const { std::cell::RefCell::new(None) };
+    /// Fragment mode only: the enclosing realm's permanent-root layout. Every
+    /// root index the fragment reads is pinned to this, because the fragment
+    /// emits no intrinsic bootstrap of its own.
+    static PINNED_ROOTS: std::cell::RefCell<Option<crate::runtime::eval::RootLayout>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn fragment_mode() -> bool {
@@ -7775,6 +7787,22 @@ pub(super) fn fragment_mode() -> bool {
 /// The pinned enclosing-realm global layout of the fragment being lowered.
 pub(super) fn pinned_globals() -> Option<crate::runtime::eval::PinnedGlobals> {
     PINNED_GLOBALS.with(|slot| slot.borrow().clone())
+}
+
+/// One pinned permanent-root index. This is the hot accessor used by every
+/// root computation during fragment lowering; it borrows the layout instead of
+/// cloning it.
+pub(super) fn pinned_root_index(name: &str) -> Option<i64> {
+    PINNED_ROOTS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|layout| layout.entries.get(name).copied())
+    })
+}
+
+/// The enclosing realm's permanent-frame capacity, pinned for a fragment.
+pub(super) fn pinned_root_capacity() -> Option<i64> {
+    PINNED_ROOTS.with(|slot| slot.borrow().as_ref().map(|layout| layout.capacity))
 }
 
 struct FragmentModeGuard(bool);
@@ -7791,6 +7819,15 @@ impl Drop for PinnedGlobalsGuard {
     fn drop(&mut self) {
         let previous = self.0.take();
         PINNED_GLOBALS.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+struct PinnedRootsGuard(Option<crate::runtime::eval::RootLayout>);
+
+impl Drop for PinnedRootsGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        PINNED_ROOTS.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -7821,6 +7858,11 @@ pub(super) fn lower_fragment(
         .and_then(crate::runtime::eval::pinned_globals_from_catalog);
     let previous_pinned = PINNED_GLOBALS.with(|slot| slot.replace(pinned));
     let _pinned_guard = PinnedGlobalsGuard(previous_pinned);
+    let roots = context
+        .host_api_catalog
+        .and_then(crate::runtime::eval::root_layout_from_catalog);
+    let previous_roots = PINNED_ROOTS.with(|slot| slot.replace(roots));
+    let _roots_guard = PinnedRootsGuard(previous_roots);
     lower(script, source, source_id, base, context)
 }
 
@@ -8049,6 +8091,8 @@ helper_construct: None,
         eval_realm_carrier_host: None,
         eval_realm_globals_host: None,
         eval_bind_globals_host: None,
+        root_layout_host: None,
+        bootstrapped_roots: None,
         frame_override: None,
         root_scope: None,
         timer_pin_base: None,
@@ -8632,6 +8676,8 @@ helper_construct: None,
         eval_realm_carrier_host: None,
         eval_realm_globals_host: None,
         eval_bind_globals_host: None,
+        root_layout_host: None,
+        bootstrapped_roots: None,
         frame_override: None,
         root_scope: None,
         timer_pin_base: None,
@@ -9173,6 +9219,35 @@ helper_construct: None,
         }
         lower.eval_bind_globals_host = Some(bind_globals_host);
     }
+    // The root layout is a compile-time fact of the enclosing program. Publish
+    // it before any helper pool reserves an index, and only on the enclosing
+    // program: a fragment adopts the realm's layout and publishes nothing.
+    if lower.globals.family_reference
+        && !fragment_mode()
+        && let Some(catalog) = context.host_api_catalog
+        && matches!(
+            catalog
+                .functions_named(crate::runtime::eval::BIND_ROOT_LAYOUT_FUNCTION)
+                .as_slice(),
+            [candidate] if candidate.params.len() == 1
+                && candidate.params[0].ty == vm::HostTypeSchema::String
+        )
+    {
+        let host = context.install_host_function(
+            &mut base_ir,
+            crate::runtime::eval::BIND_ROOT_LAYOUT_FUNCTION,
+            1,
+        )?;
+        if let Some(declaration) = base_ir
+            .functions
+            .iter_mut()
+            .find(|function| function.index == host)
+        {
+            declaration.arg_schemas = vec![Some(TypeSchema::String)];
+            declaration.return_type = vm::ValueType::Null;
+        }
+        lower.root_layout_host = Some(host);
+    }
     // Only append the object/function helpers when some source shape needs
     // them; pure numeric-array/string sources keep the accepted program
     // without dead native code.
@@ -9319,6 +9394,13 @@ helper_construct: None,
             probe_span,
             &mut statements,
         )?);
+        // Snapshot the permanent-root layout exactly as the intrinsic
+        // bootstrap just built it. Demand gates finalized while the body is
+        // emitted later cannot move this frame, so a fragment must pin the
+        // bootstrapped entries, not a post-body recomputation.
+        if lower.globals.family_reference && !fragment_mode() {
+            lower.bootstrapped_roots = Some(super::prelude::intrinsics::root_layout(&lower));
+        }
         if super::prelude::intrinsics::timer_pin_reserve(&lower) != 0 {
             // The permanent frame was just created with the timer pin reserve;
             // capture the first pin entry so registration/cancellation sites
@@ -9751,7 +9833,70 @@ helper_construct: None,
             });
         }
     }
-    reference::lower_script_statements(&mut lower, &script.body, &mut body)?;
+    // Lower the user body into its own buffer so the entry prologue (which
+    // must include the root-layout publication before any user statement) can
+    // be assembled in order. The published layout is the bootstrap snapshot
+    // above, not a recomputation: later demand gates cannot move the frame the
+    // realm already built.
+    let mut user_body = Vec::new();
+    reference::lower_script_statements(&mut lower, &script.body, &mut user_body)?;
+    if let Some(host) = lower.root_layout_host.filter(|_| lower.globals.family_reference) {
+        let layout = lower
+            .bootstrapped_roots
+            .clone()
+            .ok_or_else(|| lower.error(probe_span, "bootstrapped root layout is missing"))?;
+        body.push(Stmt::Expr {
+            expr: Lowerer::guest_call(host, vec![Expr::String(layout.encode())]),
+            line: lower.line(probe_span),
+        });
+    }
+    body.extend(user_body);
+    if super::lowerer::fragment_mode() {
+        // A fragment runs on the enclosing realm and must leave the script
+        // root frame before it returns. That frame is pushed by `root_enter`
+        // below; the top-level script keeps it open until VM teardown, but
+        // the enclosing program keeps running and its own root frames
+        // (`load`'s path frame, a second `load`) stay below it. Leaving one
+        // frame after the fragment is the LIFO discipline every later
+        // `root_leave` relies on. Bind the tail value first so it survives
+        // the nonallocating, noncollecting leave and is still the entry's
+        // completion value.
+        let result = lower.slot(probe_span)?;
+        let line = lower.line(probe_span);
+        match body.pop() {
+            Some(Stmt::Expr { expr, line: tail_line }) => body.push(Stmt::Let {
+                index: result,
+                declared_schema: None,
+                expr,
+                line: tail_line,
+            }),
+            other => {
+                if let Some(statement) = other {
+                    body.push(statement);
+                }
+                body.push(Stmt::Let {
+                    index: result,
+                    declared_schema: Some(value::schema()),
+                    expr: value::undefined(),
+                    line,
+                });
+            }
+        }
+        let leave = lower.slot(probe_span)?;
+        body.push(Stmt::Let {
+            index: leave,
+            declared_schema: Some(TypeSchema::Int),
+            expr: Lowerer::guest_call(
+                helpers.root_leave,
+                vec![Expr::Var(carrier), Expr::Var(frame_slot)],
+            ),
+            line,
+        });
+        body.push(Stmt::Expr {
+            expr: Expr::Var(result),
+            line,
+        });
+    }
     // Prefix the script frame entry with the full capacity now known, then
     // the lowered body. The frame stays active through the final result and
     // any appended in-realm observations; teardown owns its release.

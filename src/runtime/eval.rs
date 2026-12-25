@@ -73,6 +73,15 @@ pub const REALM_CARRIER_FUNCTION: &str = "compat_eval::realm_carrier";
 pub const BIND_REALM_FUNCTION: &str = "compat_eval::bind_realm";
 pub const REALM_GLOBALS_FUNCTION: &str = "compat_eval::realm_globals";
 pub const BIND_GLOBALS_FUNCTION: &str = "compat_eval::bind_globals";
+/// Enclosing-realm permanent-root layout handoff. The enclosing program calls
+/// it once at script entry, right before user code can reach `eval`/`load`, so
+/// a fragment compile can pin every permanent-frame index to the realm the
+/// fragment actually runs on.
+pub const BIND_ROOT_LAYOUT_FUNCTION: &str = "compat_eval::bind_root_layout";
+/// Catalog-only marker: carries the enclosing realm's permanent-root layout to
+/// the one fragment compile the eval/load host starts. Never imported or
+/// called; the catalog is a `&'static` source plugin's only per-compile input.
+pub const ROOT_LAYOUT_MANIFEST_FUNCTION: &str = "compat_eval::eval_root_layout_manifest";
 /// Catalog-only marker: carries the enclosing realm's global-environment
 /// layout to the one fragment compile the eval host starts. It is never
 /// imported, never installed, and never called; it exists because a
@@ -169,6 +178,61 @@ impl PinnedGlobals {
     }
 }
 
+/// The enclosing realm's permanent-root layout, pinned for one fragment
+/// compile.
+///
+/// Every index is the exact value the enclosing program's intrinsic bootstrap
+/// used for that root entry, and `capacity` is the capacity the frame was
+/// created with. A fragment emits no bootstrap of its own, so its reads must
+/// land on the realm's actual entries; deriving them from the fragment's own
+/// demand set points at the neighbouring entry and trips the root-kind assert.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RootLayout {
+    pub capacity: i64,
+    pub entries: BTreeMap<String, i64>,
+}
+
+impl RootLayout {
+    /// `capacity|name=index|name=index`. Slot names are fixed ASCII keys, so
+    /// the encoding is unambiguous and round-trips exactly.
+    pub fn encode(&self) -> String {
+        let mut text = self.capacity.to_string();
+        for (name, index) in &self.entries {
+            text.push('|');
+            text.push_str(name);
+            text.push('=');
+            text.push_str(&index.to_string());
+        }
+        text
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut parts = text.split('|');
+        let capacity = parts.next()?.parse::<i64>().ok()?;
+        let mut entries = BTreeMap::new();
+        for part in parts {
+            let (name, index) = part.split_once('=')?;
+            if name.is_empty()
+                || entries
+                    .insert(name.to_owned(), index.parse::<i64>().ok()?)
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        Some(Self { capacity, entries })
+    }
+}
+
+fn bind_root_layout_schema() -> HostFunctionSchema {
+    HostFunctionSchema::with_return(
+        BIND_ROOT_LAYOUT_FUNCTION,
+        vec![HostParamSchema::value("layout", HostTypeSchema::String)],
+        HostTypeSchema::Null,
+    )
+    .with_description("Publishes the enclosing realm permanent-root layout")
+}
+
 fn bind_realm_schema() -> HostFunctionSchema {
     HostFunctionSchema::with_return(
         BIND_REALM_FUNCTION,
@@ -188,6 +252,8 @@ pub struct EvalRealmBinding {
     /// Packed guest reference of the enclosing program's environment node.
     environment: Option<i64>,
     globals: Option<PinnedGlobals>,
+    /// Permanent-root layout of the enclosing program's intrinsic frame.
+    roots: Option<RootLayout>,
 }
 
 impl EvalRealmBinding {
@@ -197,6 +263,10 @@ impl EvalRealmBinding {
 
     pub fn globals(&self) -> Option<&PinnedGlobals> {
         self.globals.as_ref()
+    }
+
+    pub fn roots(&self) -> Option<&RootLayout> {
+        self.roots.as_ref()
     }
 }
 
@@ -284,6 +354,20 @@ fn bind_globals_descriptor() -> HostFunctionDescriptor {
     }
 }
 
+fn bind_root_layout_descriptor() -> HostFunctionDescriptor {
+    let schema = bind_root_layout_schema();
+    let effects = guest_resource_effects(&schema);
+    HostFunctionDescriptor {
+        schema,
+        binding: HostBindingDescriptor {
+            kind: HostBindingKind::Static,
+        },
+        adapter: HostAdapterDescriptor::Static(bind_root_layout),
+        effects,
+        resource_types: Vec::new(),
+    }
+}
+
 const EVAL_FUNCTIONS: &[fn() -> HostFunctionDescriptor] = &[
     eval_indirect_descriptor,
     load_file_descriptor,
@@ -291,6 +375,7 @@ const EVAL_FUNCTIONS: &[fn() -> HostFunctionDescriptor] = &[
     bind_realm_descriptor,
     realm_globals_descriptor,
     bind_globals_descriptor,
+    bind_root_layout_descriptor,
 ];
 
 /// `compat_eval` host module: the same-VM fragment eval seam.
@@ -325,45 +410,78 @@ pub fn extend_catalog(base: &vm::HostApiCatalog) -> Arc<vm::HostApiCatalog> {
     )
 }
 
-/// Compile options for one eval fragment: the fragment plugin plus the
+/// Compile options for one eval/load fragment: the fragment plugin plus the
 /// host surface the fragment helper layer imports, and — when the enclosing
-/// realm published a shared global environment — the pinned layout of that
-/// environment, carried in the one per-compile channel a `&'static` plugin
-/// can read (the host catalog).
+/// realm published them — the pinned permanent-root layout and the shared
+/// global-environment layout, both carried in the one per-compile channel a
+/// `&'static` plugin can read (the host catalog).
 pub fn fragment_compile_options(
     pinned: Option<&PinnedGlobals>,
 ) -> Result<CompileSourceFileOptions, vm::HostApiCatalogError> {
+    fragment_compile_options_with_layout(pinned, None)
+}
+
+/// [`fragment_compile_options`] plus the enclosing realm's permanent-root
+/// layout. A fragment emits no intrinsic bootstrap, so every permanent-frame
+/// index it reads has to be the one the enclosing program bootstrapped; the
+/// layout travels beside the globals manifest through the same catalog.
+pub fn fragment_compile_options_with_layout(
+    pinned: Option<&PinnedGlobals>,
+    roots: Option<&RootLayout>,
+) -> Result<CompileSourceFileOptions, vm::HostApiCatalogError> {
     let base = extend_catalog(&crate::runtime::cli::reference_array_cli_effective_catalog());
-    let catalog = match pinned {
-        None => base,
-        Some(globals) => {
-            let mut builder = vm::HostApiCatalog::builder();
-            for resource in base.resources() {
-                builder.resource(resource.clone());
-            }
-            for schema in base.structs() {
-                builder.named_struct(schema.clone());
-            }
-            for function in base.functions() {
-                builder.function(function.clone());
-            }
-            builder.function(
-                HostFunctionSchema::with_return(
-                    GLOBALS_MANIFEST_FUNCTION,
-                    Vec::new(),
-                    HostTypeSchema::Null,
-                )
-                .with_description(globals.encode()),
-            );
-            // The manifest rides in a host-function description, which the
-            // catalog caps at `MAX_HOST_DESCRIPTION_LEN` (4096 bytes). A realm
-            // whose layout outgrows that cap is a guest-visible compile
-            // refusal, never a host panic: the caller maps the error to the
-            // fragment compile-failure completion.
-            Arc::new(builder.build()?)
-        }
+    if pinned.is_none() && roots.is_none() {
+        return Ok(javascript_es5_fragment_compile_options().with_host_api_catalog(base));
+    }
+    let mut builder = vm::HostApiCatalog::builder();
+    for resource in base.resources() {
+        builder.resource(resource.clone());
+    }
+    for schema in base.structs() {
+        builder.named_struct(schema.clone());
+    }
+    for function in base.functions() {
+        builder.function(function.clone());
+    }
+    if let Some(roots) = roots {
+        builder.function(
+            HostFunctionSchema::with_return(
+                ROOT_LAYOUT_MANIFEST_FUNCTION,
+                Vec::new(),
+                HostTypeSchema::Null,
+            )
+            .with_description(roots.encode()),
+        );
+    }
+    if let Some(globals) = pinned {
+        builder.function(
+            HostFunctionSchema::with_return(
+                GLOBALS_MANIFEST_FUNCTION,
+                Vec::new(),
+                HostTypeSchema::Null,
+            )
+            .with_description(globals.encode()),
+        );
+    }
+    // The manifests ride in host-function descriptions, which the catalog
+    // caps at `MAX_HOST_DESCRIPTION_LEN` (4096 bytes). A realm whose layout
+    // outgrows that cap is a guest-visible compile refusal, never a host
+    // panic: the caller maps the error to the fragment compile-failure
+    // completion.
+    Ok(javascript_es5_fragment_compile_options().with_host_api_catalog(Arc::new(
+        builder.build()?,
+    )))
+}
+
+/// Reads the permanent-root layout an enclosing realm handed to a fragment
+/// compile. `None` means the fragment was compiled without the realm layout,
+/// so its own demand-derived indices are the only ones available.
+pub fn root_layout_from_catalog(catalog: &vm::HostApiCatalog) -> Option<RootLayout> {
+    let candidates = catalog.functions_named(ROOT_LAYOUT_MANIFEST_FUNCTION);
+    let [manifest] = candidates.as_slice() else {
+        return None;
     };
-    Ok(javascript_es5_fragment_compile_options().with_host_api_catalog(catalog))
+    RootLayout::decode(&manifest.description)
 }
 
 /// Reads the pinned global layout an enclosing realm handed to a fragment
@@ -439,7 +557,12 @@ fn eval_indirect(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
         .module_state::<EvalRealmBinding>()
         .and_then(EvalRealmBinding::globals)
         .cloned();
-    let Ok(options) = fragment_compile_options(pinned.as_ref()) else {
+    let roots = vm
+        .host_context()
+        .module_state::<EvalRealmBinding>()
+        .and_then(EvalRealmBinding::roots)
+        .cloned();
+    let Ok(options) = fragment_compile_options_with_layout(pinned.as_ref(), roots.as_ref()) else {
         // A pinned layout too large for the catalog is a compile refusal, the
         // same guest-visible completion as an unparseable fragment.
         return Ok(CallOutcome::Return(CallReturn::one(
@@ -585,7 +708,12 @@ fn load_file(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
         .module_state::<EvalRealmBinding>()
         .and_then(EvalRealmBinding::globals)
         .cloned();
-    let options = fragment_compile_options(pinned.as_ref())
+    let roots = vm
+        .host_context()
+        .module_state::<EvalRealmBinding>()
+        .and_then(EvalRealmBinding::roots)
+        .cloned();
+    let options = fragment_compile_options_with_layout(pinned.as_ref(), roots.as_ref())
         .map_err(|_| fatal(&path, "global layout exceeds the catalog description cap"))?;
     let entry = vm
         .append_source_fragment(
@@ -683,6 +811,38 @@ fn bind_globals(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
         .unwrap_or_default();
     binding.environment = Some(environment);
     binding.globals = Some(globals);
+    vm.host_context().set_module_state(binding);
+    Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
+}
+
+/// Publishes the enclosing program's permanent-root layout.
+///
+/// The enclosing script calls this once before user code can reach
+/// `eval`/`load`: the fragment emits no intrinsic bootstrap, so every
+/// permanent-frame index it reads must be the realm's actual entry, and the
+/// layout is a compile-time fact of the enclosing program, not a state a
+/// fragment can derive from its own demand set.
+fn bind_root_layout(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+    let layout = args.first().and_then(|value| match value {
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    });
+    let Some(layout) = layout else {
+        return Err(vm::VmError::HostError(
+            "compat_eval::bind_root_layout requires the layout text".to_owned(),
+        ));
+    };
+    let Some(roots) = RootLayout::decode(&layout) else {
+        return Err(vm::VmError::HostError(
+            "compat_eval::bind_root_layout received a malformed root layout".to_owned(),
+        ));
+    };
+    let mut binding = vm
+        .host_context()
+        .module_state::<EvalRealmBinding>()
+        .cloned()
+        .unwrap_or_default();
+    binding.roots = Some(roots);
     vm.host_context().set_module_state(binding);
     Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
 }

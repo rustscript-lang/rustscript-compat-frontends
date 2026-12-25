@@ -25,8 +25,9 @@ use std::collections::BTreeMap;
 
 use pd_vm_compat_frontends::javascript::{JAVASCRIPT_ES5_FRAGMENT_PLUGIN, JAVASCRIPT_ES5_PLUGIN};
 use pd_vm_compat_frontends::runtime::eval::{
-    extend_catalog, fragment_compile_options, PinnedGlobals, BIND_GLOBALS_FUNCTION,
-    EVAL_INDIRECT_FUNCTION, REALM_CARRIER_FUNCTION, REALM_GLOBALS_FUNCTION,
+    extend_catalog, fragment_compile_options, PinnedGlobals, RootLayout, BIND_GLOBALS_FUNCTION,
+    BIND_ROOT_LAYOUT_FUNCTION, EVAL_INDIRECT_FUNCTION, REALM_CARRIER_FUNCTION,
+    REALM_GLOBALS_FUNCTION,
 };
 
 fn eval_catalog() -> std::sync::Arc<vm::HostApiCatalog> {
@@ -114,6 +115,77 @@ fn manifest_for(entries: &[(&str, i64)], count: i64) -> PinnedGlobals {
             .map(|(name, entry)| ((*name).to_owned(), *entry))
             .collect::<BTreeMap<_, _>>(),
     }
+}
+
+/// The layout string a parent hands to `compat_eval::bind_root_layout`.
+fn published_root_layout(ir: &vm::FrontendIr) -> Option<RootLayout> {
+    let bind = function_index(ir, BIND_ROOT_LAYOUT_FUNCTION)?;
+    for statement in &ir.stmts {
+        let vm::Stmt::Expr { expr, .. } = statement else {
+            continue;
+        };
+        let vm::Expr::Call(index, _, args, _, _) = expr else {
+            continue;
+        };
+        if *index != bind {
+            continue;
+        }
+        let [vm::Expr::String(layout)] = args.as_slice() else {
+            return None;
+        };
+        return RootLayout::decode(layout);
+    }
+    None
+}
+
+#[test]
+fn parent_publishes_the_root_layout_a_fragment_must_pin() {
+    let ir = parent_ir("var x=1;load('a.js');print(x)");
+    assert!(
+        has_function(&ir, BIND_ROOT_LAYOUT_FUNCTION),
+        "the enclosing program must import the root-layout handoff"
+    );
+    let layout = published_root_layout(&ir).expect("the script publishes its root layout");
+    let print = *layout
+        .entries
+        .get("print")
+        .expect("global print has a permanent root");
+    let load = *layout
+        .entries
+        .get("load")
+        .expect("global load has a permanent root");
+    assert!(print >= 0 && load >= 0, "both roots are allocated");
+    assert!(
+        layout.capacity > print && layout.capacity > load,
+        "every root entry lies inside the published frame capacity: {layout:?}"
+    );
+}
+
+#[test]
+fn root_layout_encoding_round_trips() {
+    let layout = RootLayout {
+        capacity: 7,
+        entries: [("print".to_owned(), 5), ("load".to_owned(), 6)]
+            .into_iter()
+            .collect(),
+    };
+    let encoded = layout.encode();
+    assert_eq!(encoded, "7|load=6|print=5");
+    assert_eq!(RootLayout::decode(&encoded), Some(layout));
+    assert_eq!(
+        RootLayout::decode("7"),
+        Some(RootLayout {
+            capacity: 7,
+            entries: Default::default(),
+        })
+    );
+    assert_eq!(RootLayout::decode(""), None);
+    assert_eq!(
+        RootLayout::decode("7|a=1|a=2"),
+        None,
+        "duplicate keys fail closed"
+    );
+    assert_eq!(RootLayout::decode("x|a=1"), None);
 }
 
 #[test]
