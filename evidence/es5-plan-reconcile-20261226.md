@@ -105,3 +105,17 @@ fatal/ToString/BOM/undefined/throw/nested 语义按 pinned。保留差异：文�
   `209+23+1+5=238` → `210+23+1+4=238`；`209+22+1+5=237` → `210+22+1+4=237`。
 - 实现锚点：`src/javascript/date_clock.rs`、`lowerer.rs:9405-9417`、dispatch 码 371、
   `prelude/values.rs:1145`。
+
+## 7. 追加（2026-12-26）：`LANG:closures` M→限定 P
+
+- 实测：`cargo test --test javascript_es5_closure_capture_tests --offline
+  --locked -- --test-threads=4` → **12 passed / 0 failed / 0 ignored**，
+  1197.87s，RC=0；日志 `tmp/es5-closures-20261226/closures.log`。
+- 覆盖：script `var` 捕获、计数器闭包改外层、循环 `var` 共享绑定（3/3/3）、
+  `for(let)` 编译拒绝、传递嵌套捕获、兄弟闭包共享、内写外见、形参捕获、
+  未初始化捕获 `typeof`、提升函数捕获后声明、多层嵌套复合赋值、
+  非捕获程序不生成 env helper。
+- 未覆盖：强制 GC 跨代后捕获 cell 的独立断言、与固定 Micro 逐例本轮重放、
+  `arguments`/direct eval 的 enclosing 捕获、普通 TS 对等。
+- 计数：P211→212，M3→2；核心 P208→209、M3→2；
+  `211+23+1+3=238` → `212+23+1+2=238`；`211+22+1+3=237` → `212+22+1+2=237`。
