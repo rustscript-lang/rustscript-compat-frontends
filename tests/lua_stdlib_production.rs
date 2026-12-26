@@ -476,6 +476,241 @@ fn table_lib_family_matches_luajit_oracle() {
 }
 
 #[test]
+fn table_sort_original_record_comparison_budget() {
+    let actual = values(
+        "count.lua",
+        include_str!("fixtures/lua-cpu-profile/count/run.lua"),
+    );
+    let [Value::Float(count)] = actual.as_slice() else {
+        panic!("expected a comparison count, got {actual:?}");
+    };
+    println!("I1 original records n=200 comparisons={count} budget=4000");
+    assert!(
+        (1.0..=4000.0).contains(count),
+        "200 original records took {count} comparisons (budget 4000)"
+    );
+}
+
+#[test]
+fn table_sort_record_identity_order_and_comparison_growth() {
+    let mut over_budget = Vec::new();
+    for n in [100_usize, 200, 400] {
+        for order in ["original", "ascending", "descending", "duplicates"] {
+            let mut ids: Vec<_> = (1..=n).collect();
+            if matches!(order, "ascending" | "descending") {
+                ids.sort_unstable_by_key(|&i| (std::cmp::Reverse(i % 17), i * 7919 % 1000));
+                if order == "descending" {
+                    ids.reverse();
+                }
+            }
+            let ids: String = ids.iter().map(|i| format!("{i:03}")).collect();
+            let source = r#"
+local n, ids, duplicates = @N@, "@IDS@", @DUPLICATES@
+local records, live = { outside = 713 }, {}
+for i = 1, n do
+    local id = tonumber(string.sub(ids, i * 3 - 2, i * 3))
+    local weight, value = (id % 17) + 1, (id * 7919) % 1000
+    if duplicates then weight, value = id % 5, 0 end
+    local record = { id = id, weight = weight, value = value }
+    live[id] = record
+    records[i] = record
+end
+local count = 0
+local function less(a, b)
+    count = count + 1
+    if a.weight == b.weight then return a.value < b.value end
+    return a.weight > b.weight
+end
+local alias = records
+table.sort(records, less)
+local permutation = #alias == n and alias.outside == 713
+local ordered = true
+for i = 1, n do
+    local r = alias[i]
+    permutation = permutation and rawequal(r, live[r.id])
+    live[r.id] = nil
+    if i > 1 then
+        local prev = alias[i - 1]
+        if prev.weight < r.weight or (prev.weight == r.weight and prev.value > r.value) then
+            ordered = false
+        end
+    end
+end
+return permutation and next(live) == nil, ordered, count
+"#
+            .replace("@N@", &n.to_string())
+            .replace("@IDS@", &ids)
+            .replace("@DUPLICATES@", &(order == "duplicates").to_string());
+            let actual = values("record_sort.lua", &source);
+            let [Value::Bool(true), Value::Bool(true), Value::Float(count)] = actual.as_slice()
+            else {
+                panic!("{order} n={n}: expected ordered record identities, got {actual:?}");
+            };
+            // At most two comparisons per level of a sift, at most n sifts plus
+            // a linear bottom-up heap build. A loose structural bound, not a clock.
+            let budget = n * (2 * n.ilog2() as usize + 2);
+            println!("I1 {order} n={n} comparisons={count} budget={budget}");
+            if !(1.0..=budget as f64).contains(count) {
+                over_budget.push((order, n, *count, budget));
+            }
+        }
+    }
+    assert!(
+        over_budget.is_empty(),
+        "comparison budgets exceeded (order, n, actual, budget): {over_budget:?}"
+    );
+}
+
+#[test]
+fn table_sort_default_and_explicit_nil_use_guest_lt() {
+    let actual = assert_matches_oracle(
+        "sort-default-nil.lua",
+        r#"
+local lt_calls = 0
+local mt = { __lt = function(a, b)
+    lt_calls = lt_calls + 1
+    return a.k < b.k
+end }
+local a = setmetatable({k=1}, mt)
+local b = setmetatable({k=2}, mt)
+local c = setmetatable({k=3}, mt)
+local src = {c, a, b}
+local alias = src
+local zero_results = select('#', table.sort(src)) == 0
+local default_ok = lt_calls > 0 and rawequal(alias[1], a)
+    and rawequal(alias[2], b) and rawequal(alias[3], c)
+lt_calls = 0
+src = {b, c, a}
+table.sort(src, nil)
+local nil_ok = lt_calls > 0 and rawequal(src[1], a)
+    and rawequal(src[2], b) and rawequal(src[3], c)
+return zero_results, default_ok, nil_ok
+"#,
+    );
+    assert_eq!(actual, vec![Value::Bool(true); 3]);
+}
+
+#[test]
+fn table_sort_empty_singleton_and_invalid_comparators() {
+    let actual = assert_matches_oracle(
+        "sort-small-invalid.lua",
+        r#"
+local function unexpected() error('comparison on short sequence') end
+local rec = {}
+local single = {rec}
+local empty = {}
+table.sort(empty, unexpected)
+table.sort(single, unexpected)
+local bad_empty, empty_err = pcall(table.sort, empty, false)
+local bad_single, single_err = pcall(table.sort, single, 42)
+local bad_pair, pair_err = pcall(table.sort, {2, 1}, {})
+return next(empty) == nil, #single == 1 and rawequal(single[1], rec),
+    not bad_empty and type(empty_err) == 'string',
+    not bad_single and type(single_err) == 'string',
+    not bad_pair and type(pair_err) == 'string'
+"#,
+    );
+    assert_eq!(actual, vec![Value::Bool(true); 5]);
+}
+
+#[test]
+fn table_sort_uses_first_result_and_lua_truthiness_from_closures() {
+    let actual = assert_matches_oracle(
+        "sort-truthiness.lua",
+        r#"
+local function trial(yes, no)
+    local calls = 0
+    local function cmp(a, b, extra)
+        assert(extra == nil)
+        calls = calls + 1
+        if a > b then return yes, false end
+        return no, true
+    end
+    local t = {1, 4, 3, 6, 2, 5}
+    table.sort(t, cmp)
+    return calls > 0 and table.concat(t, ',') == '6,5,4,3,2,1'
+end
+return trial(0, nil), trial('', false), trial({}, nil)
+"#,
+    );
+    assert_eq!(actual, vec![Value::Bool(true); 3]);
+}
+
+#[test]
+fn table_sort_error_identity_and_cleanup_survive_nested_sort_and_gc() {
+    let actual = assert_matches_oracle(
+        "sort-reenter-gc.lua",
+        r#"
+local sentinel, inner_sentinel = {}, {}
+local calls = 0
+local function cmp(a, b)
+    calls = calls + 1
+    collectgarbage('collect')
+    if calls == 1 then
+        local ok, err = pcall(table.sort, {1, 2, 3}, function()
+            collectgarbage('collect')
+            error(inner_sentinel, 0)
+        end)
+        assert(not ok and rawequal(err, inner_sentinel))
+        local nested = {4, 1, 3, 2}
+        table.sort(nested)
+        assert(table.concat(nested, ',') == '1,2,3,4')
+    end
+    if calls == 4 then error(sentinel, 0) end
+    return a.k < b.k
+end
+local t = {{k=5}, {k=4}, {k=3}, {k=2}, {k=1}}
+local ok, err = pcall(table.sort, t, cmp)
+local stopped = calls == 4
+collectgarbage('collect')
+local a, b, c = {k=1}, {k=2}, {k=3}
+local subsequent = {c, a, b}
+table.sort(subsequent, cmp)
+return not ok, rawequal(err, sentinel), stopped,
+    rawequal(subsequent[1], a) and rawequal(subsequent[2], b) and rawequal(subsequent[3], c)
+"#,
+    );
+    assert_eq!(actual, vec![Value::Bool(true); 4]);
+}
+
+#[test]
+fn table_sort_inconsistent_comparator_has_bounded_access() {
+    // There is no sorted-order contract for a comparator that forms a cycle.
+    // Check termination, the range and the permutation without pinning an order.
+    let actual = values(
+        "sort-inconsistent.lua",
+        r#"
+local t = {2, 3, 1, 2, 1, 3, 2, 1, 3, outside = 37}
+local calls = 0
+local function cyclic(a, b)
+    assert(a and b and a >= 1 and a <= 3 and b >= 1 and b <= 3)
+    calls = calls + 1
+    assert(calls <= 64)
+    return a % 3 + 1 == b
+end
+table.sort(t, cyclic)
+local counts = {0, 0, 0}
+for i = 1, #t do counts[t[i]] = counts[t[i]] + 1 end
+return #t, t.outside, t[0], t[10], counts[1], counts[2], counts[3]
+"#,
+    );
+    assert_eq!(
+        actual,
+        [9.0, 37.0]
+            .map(Value::Float)
+            .into_iter()
+            .chain([
+                Value::Null,
+                Value::Null,
+                Value::Float(3.0),
+                Value::Float(3.0),
+                Value::Float(3.0)
+            ])
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn table_sort_default_propagates_lt_callback_errors() {
     // Every element's default-order callback fails, so any comparison raises the
     // original guest error object and stops the sort. Product-only because the
