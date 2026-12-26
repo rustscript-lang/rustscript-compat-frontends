@@ -610,6 +610,8 @@ fn build_function_catalog(
 
 fn register_values(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
     let catalog = value_catalog()?;
+    // Prepare only immutable nominal keys. Resource handles are still checked per call.
+    value_carrier::LuaValueCarrier::key_ref();
     for function in value_carrier::specs() {
         let name = function.name.clone();
         let schema = HostImportSchema::from_function(&catalog, &function);
@@ -719,6 +721,7 @@ pub(crate) fn call_catalog() -> Result<Arc<HostApiCatalog>, VmError> {
 
 fn register_calls(registry: &mut HostFunctionRegistry) -> Result<(), VmError> {
     let catalog = call_catalog()?;
+    call_runtime::prepare_key_refs();
     for function in call_runtime::specs() {
         let name = function.name.clone();
         let schema = HostImportSchema::from_function(&catalog, &function);
@@ -740,14 +743,14 @@ fn project_product_value(vm: &mut Vm, value: &Value) -> Result<Value, VmError> {
         return Err(fault("strict lua product is not a live lua.value carrier"));
     }
     let handle = ResourceHandle::from_raw(*raw as u64).map_err(|error| fault(error.to_string()))?;
-    let key = value_carrier::LuaValueCarrier::key();
+    let key = value_carrier::LuaValueCarrier::key_ref();
     vm.execution_scope()
         .resources()
-        .validate_resource_type_key(handle, &key)
+        .validate_resource_type_key(handle, key)
         .map_err(|error| fault(format!("strict lua product rejected: {error}")))?;
     let host = vm.host_context();
     let borrowed = host
-        .borrow_resource_with_key::<value_carrier::LuaValueCarrier>(handle, &key)
+        .borrow_resource_with_key::<value_carrier::LuaValueCarrier>(handle, key)
         .map_err(|error| fault(error.to_string()))?;
     Ok(value_carrier::project_payload(borrowed.get().payload()))
 }

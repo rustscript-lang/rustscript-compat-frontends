@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use vm::resource::HostResource;
 use vm::{
@@ -120,6 +120,11 @@ impl PackCarrier {
         ResourceTypeKey::new(PACK_KEY).expect("lua.pack is a valid resource key")
     }
 
+    fn key_ref() -> &'static ResourceTypeKey {
+        static KEY: LazyLock<ResourceTypeKey> = LazyLock::new(PackCarrier::key);
+        &KEY
+    }
+
     fn schema() -> HostTypeSchema {
         HostTypeSchema::Resource(Self::key())
     }
@@ -134,6 +139,11 @@ impl HostResource for PackCarrier {
 impl CompletionCarrier {
     fn key() -> ResourceTypeKey {
         ResourceTypeKey::new(COMPLETION_KEY).expect("lua.completion is a valid resource key")
+    }
+
+    fn key_ref() -> &'static ResourceTypeKey {
+        static KEY: LazyLock<ResourceTypeKey> = LazyLock::new(CompletionCarrier::key);
+        &KEY
     }
 
     fn schema() -> HostTypeSchema {
@@ -156,6 +166,11 @@ impl EnvCarrier {
         ResourceTypeKey::new(ENV_KEY).expect("lua.env is a valid resource key")
     }
 
+    fn key_ref() -> &'static ResourceTypeKey {
+        static KEY: LazyLock<ResourceTypeKey> = LazyLock::new(EnvCarrier::key);
+        &KEY
+    }
+
     fn schema() -> HostTypeSchema {
         HostTypeSchema::Resource(Self::key())
     }
@@ -169,6 +184,12 @@ impl HostResource for EnvCarrier {
     fn resource_type_key() -> Option<ResourceTypeKey> {
         Some(Self::key())
     }
+}
+
+pub(super) fn prepare_key_refs() {
+    PackCarrier::key_ref();
+    CompletionCarrier::key_ref();
+    EnvCarrier::key_ref();
 }
 
 pub(crate) fn pack_key() -> ResourceTypeKey {
@@ -884,7 +905,7 @@ fn push_receiver(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
     let pack = handle_arg(call, 0)?;
     let target_ok = {
         let host = call.vm().host_context();
-        host.borrow_resource_with_key::<PackCarrier>(pack, &PackCarrier::key())
+        host.borrow_resource_with_key::<PackCarrier>(pack, PackCarrier::key_ref())
             .is_ok()
     };
     if !target_ok {
@@ -908,7 +929,7 @@ fn push_receiver(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
     }
     let pushed = {
         let host = call.vm().host_context();
-        match host.borrow_resource_with_key::<PackCarrier>(pack, &PackCarrier::key()) {
+        match host.borrow_resource_with_key::<PackCarrier>(pack, PackCarrier::key_ref()) {
             Ok(borrowed) => {
                 if let Some(hold) = hold {
                     borrowed.get().holds.borrow_mut().push(hold);
@@ -932,7 +953,7 @@ fn pack_push(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
     let pack = handle_arg(call, 0)?;
     let target_ok = {
         let host = call.vm().host_context();
-        host.borrow_resource_with_key::<PackCarrier>(pack, &PackCarrier::key())
+        host.borrow_resource_with_key::<PackCarrier>(pack, PackCarrier::key_ref())
             .is_ok()
     };
     if !target_ok {
@@ -941,7 +962,7 @@ fn pack_push(call: &mut OwnedHostCall<'_>) -> Result<(), VmError> {
     let (payload, hold) = owned_payload(call, 1)?;
     let pushed = {
         let host = call.vm().host_context();
-        match host.borrow_resource_with_key::<PackCarrier>(pack, &PackCarrier::key()) {
+        match host.borrow_resource_with_key::<PackCarrier>(pack, PackCarrier::key_ref()) {
             Ok(borrowed) => {
                 if let Some(hold) = hold {
                     borrowed.get().holds.borrow_mut().push(hold);
@@ -970,7 +991,7 @@ fn pack_get(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let payload = {
         let host = call.vm().host_context();
         let borrowed = host
-            .borrow_resource_with_key::<PackCarrier>(pack, &PackCarrier::key())
+            .borrow_resource_with_key::<PackCarrier>(pack, PackCarrier::key_ref())
             .map_err(|error| super::fault(error.to_string()))?;
         borrowed.get().values.borrow().get(index).cloned()
     };
@@ -1063,7 +1084,7 @@ fn completion_kind(call: &mut OwnedHostCall<'_>, index: usize) -> Result<Complet
     let handle = handle_arg(call, index)?;
     let host = call.vm().host_context();
     let borrowed = host
-        .borrow_resource_with_key::<CompletionCarrier>(handle, &CompletionCarrier::key())
+        .borrow_resource_with_key::<CompletionCarrier>(handle, CompletionCarrier::key_ref())
         .map_err(|error| super::fault(error.to_string()))?;
     Ok(borrowed.get().kind.borrow().clone())
 }
@@ -1380,7 +1401,7 @@ fn env_table(call: &mut OwnedHostCall<'_>, index: usize) -> Result<heap::TableRe
     let handle = handle_arg(call, index)?;
     let host = call.vm().host_context();
     let borrowed = host
-        .borrow_resource_with_key::<EnvCarrier>(handle, &EnvCarrier::key())
+        .borrow_resource_with_key::<EnvCarrier>(handle, EnvCarrier::key_ref())
         .map_err(|error| super::fault(error.to_string()))?;
     Ok(borrowed.get().table())
 }
@@ -1559,7 +1580,7 @@ fn cloned_pack(call: &mut OwnedHostCall<'_>, index: usize) -> Result<Vec<Payload
     let handle = handle_arg(call, index)?;
     let host = call.vm().host_context();
     let borrowed = host
-        .borrow_resource_with_key::<PackCarrier>(handle, &PackCarrier::key())
+        .borrow_resource_with_key::<PackCarrier>(handle, PackCarrier::key_ref())
         .map_err(|error| super::fault(error.to_string()))?;
     Ok(borrowed.get().values.borrow().clone())
 }
@@ -1596,7 +1617,7 @@ fn extend_dest_pack(
 ) -> Result<(), String> {
     let host = call.vm().host_context();
     let borrowed = host
-        .borrow_resource_with_key::<PackCarrier>(dest, &PackCarrier::key())
+        .borrow_resource_with_key::<PackCarrier>(dest, PackCarrier::key_ref())
         .map_err(|error| error.to_string())?;
     borrowed
         .get()
@@ -1912,10 +1933,10 @@ fn guest_set(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
 
 fn completion_len(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let handle = handle_arg(call, 0)?;
-    let key = CompletionCarrier::key();
+    let key = CompletionCarrier::key_ref();
     let host = call.vm().host_context();
     let borrowed = host
-        .borrow_resource_with_key::<CompletionCarrier>(handle, &key)
+        .borrow_resource_with_key::<CompletionCarrier>(handle, key)
         .map_err(|error| super::fault(error.to_string()))?;
     let len = match &*borrowed.get().kind.borrow() {
         CompletionKind::Ok(values) => values.len() as i64,
@@ -1927,11 +1948,11 @@ fn completion_len(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
 fn completion_at(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
     let handle = handle_arg(call, 0)?;
     let index = wide_int(call, 1)?;
-    let key = CompletionCarrier::key();
+    let key = CompletionCarrier::key_ref();
     let payload = {
         let host = call.vm().host_context();
         let borrowed = host
-            .borrow_resource_with_key::<CompletionCarrier>(handle, &key)
+            .borrow_resource_with_key::<CompletionCarrier>(handle, key)
             .map_err(|error| super::fault(error.to_string()))?;
         match &*borrowed.get().kind.borrow() {
             CompletionKind::Ok(values) if index >= 0 => {
@@ -2256,11 +2277,11 @@ fn builtin_get(call: &mut OwnedHostCall<'_>) -> Result<i64, VmError> {
             .and_then(|cache| cache.installed[id])
             .ok_or_else(|| super::fault("lua builtin is not installed"))?
     };
-    let key = value_carrier::LuaValueCarrier::key();
+    let key = value_carrier::LuaValueCarrier::key_ref();
     let payload = {
         let host = call.vm().host_context();
         let borrowed = host
-            .borrow_resource_with_key::<value_carrier::LuaValueCarrier>(handle, &key)
+            .borrow_resource_with_key::<value_carrier::LuaValueCarrier>(handle, key)
             .map_err(|error| super::fault(error.to_string()))?;
         borrowed.get().payload().clone()
     };
@@ -2296,18 +2317,18 @@ pub(crate) fn expand_root(vm: &mut Vm, value: &Value) -> Result<Option<Vec<Paylo
     let Ok(handle) = ResourceHandle::from_raw(*raw as u64) else {
         return Ok(None);
     };
-    let key = CompletionCarrier::key();
+    let key = CompletionCarrier::key_ref();
     if vm
         .execution_scope()
         .resources()
-        .validate_resource_type_key(handle, &key)
+        .validate_resource_type_key(handle, key)
         .is_err()
     {
         return Ok(None);
     }
     let host = vm.host_context();
     let borrowed = host
-        .borrow_resource_with_key::<CompletionCarrier>(handle, &key)
+        .borrow_resource_with_key::<CompletionCarrier>(handle, key)
         .map_err(|error| super::fault(error.to_string()))?;
     match &*borrowed.get().kind.borrow() {
         CompletionKind::Ok(values) => Ok(Some(values.clone())),

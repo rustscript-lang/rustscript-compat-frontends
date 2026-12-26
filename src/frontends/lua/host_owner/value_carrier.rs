@@ -5,6 +5,7 @@
 //! a guest value kind. A table or closure reference, when present, is an
 //! existing LuaHeap handle; the shell is not a GC root.
 
+use std::sync::LazyLock;
 use vm::resource::HostResource;
 use vm::{
     CallOutcome, CallReturn, HostFunctionSchema, HostOwnedFunction, HostParamPassing,
@@ -73,6 +74,11 @@ pub(crate) struct LuaValueCarrier {
 impl LuaValueCarrier {
     pub(crate) fn key() -> ResourceTypeKey {
         ResourceTypeKey::new(KEY).expect("lua.value is a valid resource key")
+    }
+
+    pub(super) fn key_ref() -> &'static ResourceTypeKey {
+        static KEY: LazyLock<ResourceTypeKey> = LazyLock::new(LuaValueCarrier::key);
+        &KEY
     }
 
     pub(crate) fn payload(&self) -> &Payload {
@@ -571,7 +577,7 @@ pub(crate) fn borrow_payload(
     let handle = vm::ResourceHandle::from_raw(raw).map_err(|error| error.to_string())?;
     let host = call.vm().host_context();
     let borrowed = host
-        .borrow_resource_with_key::<LuaValueCarrier>(handle, &LuaValueCarrier::key())
+        .borrow_resource_with_key::<LuaValueCarrier>(handle, LuaValueCarrier::key_ref())
         .map_err(|error| error.to_string())?;
     Ok(borrowed.get().payload.clone())
 }
@@ -711,7 +717,7 @@ enum ObjectHold {
 fn release_table_lease(vm: &mut Vm, handle: ResourceHandle) -> Result<(), VmError> {
     let hold = vm
         .host_context()
-        .borrow_resource_with_key::<LuaValueCarrier>(handle, &LuaValueCarrier::key())
+        .borrow_resource_with_key::<LuaValueCarrier>(handle, LuaValueCarrier::key_ref())
         .ok()
         .and_then(|borrowed| match borrowed.get().payload {
             Payload::Table { table, .. } => Some(ObjectHold::Table(table)),

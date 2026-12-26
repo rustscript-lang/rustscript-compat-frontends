@@ -398,6 +398,9 @@ fn close_vm_lifecycle_and_second_vm_isolation() {
     );
     let out1 = LuaCollection::product_values(&mut vm1).expect("values1");
     LuaCollection::close_vm(&mut vm1).expect("close_vm1");
+    assert_eq!(vm1.execution_scope().resources().len(), 0);
+    LuaCollection::close_vm(&mut vm1).expect("close_vm1 again");
+    assert_eq!(vm1.execution_scope().resources().len(), 0);
 
     // Second VM bound to the same compiled Program runs independently after vm1 close.
     let mut vm2 = Vm::new(compiled.program);
