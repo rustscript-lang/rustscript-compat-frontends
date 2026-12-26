@@ -6453,7 +6453,7 @@ impl<'a> Lowerer<'a> {
         outcome: LocalSlot,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        // Both paths run the ordinary insertion sort through `table_sort_custom_body`.
+        // Both paths share the same in-place heap sort.
         // The default path uses the shared `<` closure stored in this builtin's
         // environment cell 0, so applicable `__lt` callbacks are ordinary guest
         // calls with the original error identity; an explicit comparator uses the
@@ -6484,6 +6484,57 @@ impl<'a> Lowerer<'a> {
         out.extend(self.close_value_stmt(discard, chosen, line)?);
         out.extend(self.close_value_stmt(discard, comp, line)?);
         Ok(out)
+    }
+
+    fn table_sort_load_pair(
+        &mut self,
+        list: LocalSlot,
+        pair_name: &str,
+        [lhs, rhs]: [CoreExpr; 2],
+        out: &mut Vec<CoreStmt>,
+        line: u32,
+    ) -> Result<[(LocalSlot, LocalSlot); 2], ParseError> {
+        let mut load = |side, index| {
+            let key = self.alloc(&format!("${pair_name}_{side}_key"))?;
+            let value = self.alloc(&format!("${pair_name}_{side}_value"))?;
+            let key_expr = self.host_call(
+                call_runtime::INT_VALUE,
+                vec![index],
+                &[TypeSchema::Int],
+                line,
+            )?;
+            let value_expr = self.host_call(
+                table_runtime::GET,
+                vec![var(list), var(key)],
+                &[value_schema(), value_schema()],
+                line,
+            )?;
+            out.push(self.let_typed(key, value_schema(), key_expr, line));
+            out.push(self.let_typed(value, value_schema(), value_expr, line));
+            Ok((key, value))
+        };
+        Ok([load("lhs", lhs)?, load("rhs", rhs)?])
+    }
+
+    fn table_sort_swap_pair(
+        &mut self,
+        list: LocalSlot,
+        [(left, lhs), (right, rhs)]: [(LocalSlot, LocalSlot); 2],
+        discard: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        [(left, rhs), (right, lhs)]
+            .into_iter()
+            .map(|(key, value)| {
+                let write = self.host_call(
+                    table_runtime::SET,
+                    vec![var(list), var(key), var(value)],
+                    &[value_schema(), value_schema(), value_schema()],
+                    line,
+                )?;
+                Ok(assign(discard, write, line))
+            })
+            .collect()
     }
 
     fn table_sort_custom_body(
@@ -6565,84 +6616,140 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         run_sort.push(self.let_typed(call_env, call_runtime::env_type(), env_expr, line));
-        // i = 2; while i <= len do j = i; while j > 1 do ... end; i = i + 1 end
-        let i_slot = self.alloc("$sort_i")?;
-        let j_slot = self.alloc("$sort_j")?;
-        let done_slot = self.alloc("$sort_done")?;
-        let failed_slot = self.alloc("$sort_failed")?;
+        // Bottom-up heap construction followed by root extraction. Each sift
+        // advances at most one level per two comparisons. A comparator's order
+        // need not match LuaJIT's, and ties and partial order on error are unspecified.
+        let end = self.alloc("$sort_end")?;
+        let build = self.alloc("$sort_build")?;
+        let last_parent = self.alloc("$sort_last_parent")?;
+        let root = self.alloc("$sort_root")?;
+        let child = self.alloc("$sort_child")?;
+        let fresh_level = self.alloc("$sort_fresh_level")?;
+        let compare_children = self.alloc("$sort_compare_children")?;
+        let done = self.alloc("$sort_done")?;
+        let failed = self.alloc("$sort_failed")?;
         let n_int = self.host_call(
             call_runtime::AS_INT,
             vec![var(len_val)],
             &[value_schema()],
             line,
         )?;
-        let n_slot = self.alloc("$sort_n")?;
-        run_sort.push(CoreStmt::Let {
-            index: n_slot,
+        let int_local = |index, expr| CoreStmt::Let {
+            index,
             declared_schema: Some(TypeSchema::Int),
-            expr: n_int,
+            expr,
             line,
-        });
-        run_sort.push(let_int(i_slot, 2));
-        run_sort.push(let_int(failed_slot, 0));
+        };
+        let bool_local = |index, expr| CoreStmt::Let {
+            index,
+            declared_schema: Some(TypeSchema::Bool),
+            expr,
+            line,
+        };
+        let half_end = || CoreExpr::Div(Box::new(var(end)), Box::new(int(2)));
+        let has_parent = || CoreExpr::Gt(Box::new(var(build)), Box::new(int(0)));
+        run_sort.extend([
+            int_local(end, n_int),
+            int_local(last_parent, half_end()),
+            int_local(build, var(last_parent)),
+            bool_local(failed, CoreExpr::Bool(false)),
+        ]);
+
+        let mut extract = Vec::new();
+        let ends = self.table_sort_load_pair(
+            list,
+            "sort_extract",
+            [int(1), var(end)],
+            &mut extract,
+            line,
+        )?;
+        extract.extend(self.table_sort_swap_pair(list, ends, discard, line)?);
+        for (key, value) in ends.into_iter().rev() {
+            extract.extend(self.close_value_stmt(discard, value, line)?);
+            extract.extend(self.close_value_stmt(discard, key, line)?);
+        }
+        extract.push(assign(
+            end,
+            CoreExpr::Sub(Box::new(var(end)), Box::new(int(1))),
+            line,
+        ));
+        extract.push(assign(last_parent, half_end(), line));
         let mut outer_body = vec![
-            CoreStmt::Let {
-                index: j_slot,
-                declared_schema: Some(TypeSchema::Int),
-                expr: var(i_slot),
+            int_local(root, int(1)),
+            CoreStmt::IfElse {
+                condition: has_parent(),
+                then_branch: vec![
+                    assign(root, var(build), line),
+                    assign(
+                        build,
+                        CoreExpr::Sub(Box::new(var(build)), Box::new(int(1))),
+                        line,
+                    ),
+                ],
+                else_branch: extract,
                 line,
             },
-            let_int(done_slot, 0),
+            int_local(child, int(0)),
+            bool_local(fresh_level, CoreExpr::Bool(true)),
+            bool_local(done, CoreExpr::Bool(false)),
         ];
-        let key_j = self.alloc("$sort_kj")?;
-        let key_jm1 = self.alloc("$sort_kjm1")?;
-        let val_j = self.alloc("$sort_vj")?;
-        let val_jm1 = self.alloc("$sort_vjm1")?;
+
+        // On each level, choose the later of the two children if both exist,
+        // then compare the parent with that child at the same guest call site.
+        // The parent guard precedes doubling, so both indices stay within the heap.
+        let right_child = || CoreExpr::Add(Box::new(var(child)), Box::new(int(1)));
+        let mut inner_body = vec![
+            CoreStmt::IfElse {
+                condition: var(fresh_level),
+                then_branch: vec![assign(
+                    child,
+                    CoreExpr::Mul(Box::new(var(root)), Box::new(int(2))),
+                    line,
+                )],
+                else_branch: Vec::new(),
+                line,
+            },
+            bool_local(
+                compare_children,
+                and(
+                    var(fresh_level),
+                    CoreExpr::Lt(Box::new(var(child)), Box::new(var(end))),
+                ),
+            ),
+        ];
+        let select_index = |then_expr, else_expr| CoreExpr::IfElse {
+            condition: Box::new(var(compare_children)),
+            then_expr: Box::new(then_expr),
+            else_expr: Box::new(else_expr),
+        };
+        let pair = self.table_sort_load_pair(
+            list,
+            "sort_sift",
+            [
+                select_index(var(child), var(root)),
+                select_index(right_child(), var(child)),
+            ],
+            &mut inner_body,
+            line,
+        )?;
+        let [(_, lhs), (_, rhs)] = pair;
         let cmp_pack = self.alloc("$sort_cpack")?;
         let cmp_c = self.alloc("$sort_cc")?;
         let cmp_res = self.alloc("$sort_cres")?;
-        let kj_expr = self.host_call(
-            call_runtime::INT_VALUE,
-            vec![var(j_slot)],
-            &[TypeSchema::Int],
-            line,
-        )?;
-        let kjm1_expr = self.host_call(
-            call_runtime::INT_VALUE,
-            vec![CoreExpr::Sub(Box::new(var(j_slot)), Box::new(int(1)))],
-            &[TypeSchema::Int],
-            line,
-        )?;
-        let mut inner_body = vec![
-            self.let_typed(key_j, value_schema(), kj_expr, line),
-            self.let_typed(key_jm1, value_schema(), kjm1_expr, line),
-        ];
-        let get_j = self.host_call(
-            table_runtime::GET,
-            vec![var(list), var(key_j)],
-            &[value_schema(), value_schema()],
-            line,
-        )?;
-        let get_jm1 = self.host_call(
-            table_runtime::GET,
-            vec![var(list), var(key_jm1)],
-            &[value_schema(), value_schema()],
-            line,
-        )?;
-        inner_body.push(self.let_typed(val_j, value_schema(), get_j, line));
-        inner_body.push(self.let_typed(val_jm1, value_schema(), get_jm1, line));
+        // The two carriers retain the values across calls (including GC and
+        // nested sort). Table access itself never borrows the heap across a call.
         let new_cp = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
         inner_body.push(self.let_typed(cmp_pack, call_runtime::pack_type(), new_cp, line));
         let push_a = self.host_call(
             call_runtime::PACK_PUSH,
-            vec![var(cmp_pack), var(val_j)],
+            vec![var(cmp_pack), var(lhs)],
             &[call_runtime::pack_type(), value_schema()],
             line,
         )?;
         inner_body.push(assign(discard, push_a, line));
         let push_b = self.host_call(
             call_runtime::PACK_PUSH,
-            vec![var(cmp_pack), var(val_jm1)],
+            vec![var(cmp_pack), var(rhs)],
             &[call_runtime::pack_type(), value_schema()],
             line,
         )?;
@@ -6681,65 +6788,59 @@ impl<'a> Lowerer<'a> {
             &[value_schema()],
             line,
         )?;
-        let set_j = self.host_call(
-            table_runtime::SET,
-            vec![var(list), var(key_j), var(val_jm1)],
-            &[value_schema(), value_schema(), value_schema()],
-            line,
-        )?;
-        let set_jm1 = self.host_call(
-            table_runtime::SET,
-            vec![var(list), var(key_jm1), var(val_j)],
-            &[value_schema(), value_schema(), value_schema()],
-            line,
-        )?;
-        let swap_branch = vec![
-            assign(discard, set_j, line),
-            assign(discard, set_jm1, line),
-            assign(
-                j_slot,
-                CoreExpr::Sub(Box::new(var(j_slot)), Box::new(int(1))),
-                line,
-            ),
-        ];
-        let stop_branch = vec![assign(done_slot, int(1), line)];
+        let mut advance = self.table_sort_swap_pair(list, pair, discard, line)?;
+        advance.push(assign(root, var(child), line));
+        advance.push(assign(fresh_level, CoreExpr::Bool(true), line));
+        let truth = self.alloc("$sort_truth")?;
+        cmp_good.push(bool_local(truth, is_less));
+        cmp_good.extend(self.close_value_stmt(discard, cmp_res, line)?);
         cmp_good.push(CoreStmt::IfElse {
-            condition: is_less,
-            then_branch: swap_branch,
-            else_branch: stop_branch,
+            condition: var(compare_children),
+            then_branch: vec![
+                CoreStmt::IfElse {
+                    condition: var(truth),
+                    then_branch: vec![assign(child, right_child(), line)],
+                    else_branch: Vec::new(),
+                    line,
+                },
+                assign(fresh_level, CoreExpr::Bool(false), line),
+            ],
+            else_branch: vec![CoreStmt::IfElse {
+                condition: var(truth),
+                then_branch: advance,
+                else_branch: vec![assign(done, CoreExpr::Bool(true), line)],
+                line,
+            }],
             line,
         });
-        cmp_good.extend(self.close_value_stmt(discard, cmp_res, line)?);
         let mut cmp_bad = self.swap_completion(discard, outcome, var(cmp_c), line)?;
-        cmp_bad.push(assign(failed_slot, int(1), line));
-        cmp_bad.push(assign(done_slot, int(1), line));
+        cmp_bad.push(assign(failed, CoreExpr::Bool(true), line));
+        cmp_bad.push(assign(done, CoreExpr::Bool(true), line));
         inner_body.push(CoreStmt::IfElse {
             condition: cmp_ok,
             then_branch: cmp_good,
             else_branch: cmp_bad,
             line,
         });
-        inner_body.extend(self.close_value_stmt(discard, val_jm1, line)?);
-        inner_body.extend(self.close_value_stmt(discard, val_j, line)?);
-        inner_body.extend(self.close_value_stmt(discard, key_jm1, line)?);
-        inner_body.extend(self.close_value_stmt(discard, key_j, line)?);
+        for (key, value) in pair.into_iter().rev() {
+            inner_body.extend(self.close_value_stmt(discard, value, line)?);
+            inner_body.extend(self.close_value_stmt(discard, key, line)?);
+        }
         outer_body.push(CoreStmt::While {
             condition: and(
-                CoreExpr::Gt(Box::new(var(j_slot)), Box::new(int(1))),
-                eq(var(done_slot), int(0)),
+                not(CoreExpr::Gt(
+                    Box::new(var(root)),
+                    Box::new(var(last_parent)),
+                )),
+                not(var(done)),
             ),
             body: inner_body,
             line,
         });
-        outer_body.push(assign(
-            i_slot,
-            CoreExpr::Add(Box::new(var(i_slot)), Box::new(int(1))),
-            line,
-        ));
         run_sort.push(CoreStmt::While {
             condition: and(
-                not(CoreExpr::Gt(Box::new(var(i_slot)), Box::new(var(n_slot)))),
-                eq(var(failed_slot), int(0)),
+                CoreExpr::Gt(Box::new(var(end)), Box::new(int(1))),
+                not(var(failed)),
             ),
             body: outer_body,
             line,
