@@ -7,9 +7,9 @@ use super::analysis::{self, AnalysisError, AnalyzedLuaUnit};
 use super::ast::{self, AssignTarget, BinOp, Block, Chunk, Expr, Span, Stmt, UnOp};
 use super::resolve::{self, Resolution};
 use super::runtime::host_owner::{
-    self, call_runtime, stdlib_runtime, table_runtime, value_carrier,
+    self, call_runtime, numeric_for_payload, stdlib_runtime, table_runtime, value_carrier,
 };
-use super::scalar::{self, NumberPlan};
+use super::scalar::{self, ForIndex, NumberPlan};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -304,6 +304,7 @@ struct ModuleScope<'a> {
 /// alias the caller.
 #[derive(Clone, Default)]
 struct FrameScratch {
+    for_controls: u16,
     float_bindings: BTreeMap<usize, FloatSlot>,
     floats_free: Vec<FloatSlot>,
     floats_created: u16,
@@ -344,6 +345,11 @@ enum FrameRoleSlot {
     CodeDiscard,
     CodeOutcome,
     CodeFrameEnv,
+    ForCounter(u16),
+    ForLimit(u16),
+    ForStep(u16),
+    ForAdmitted(u16),
+    ForPositive(u16),
     FrameFloatBinding(u16),
     FrameFloatScratch(u16),
     FrameValue(u16),
@@ -365,6 +371,11 @@ impl FrameRoleSlot {
             Self::CodeDiscard => "$lua_discard".to_string(),
             Self::CodeOutcome => "$lua_outcome".to_string(),
             Self::CodeFrameEnv => "$lua_code_frame_env".to_string(),
+            Self::ForCounter(depth) => format!("$lua_for_counter_{depth}"),
+            Self::ForLimit(depth) => format!("$lua_for_limit_{depth}"),
+            Self::ForStep(depth) => format!("$lua_for_step_{depth}"),
+            Self::ForAdmitted(depth) => format!("$lua_for_admitted_{depth}"),
+            Self::ForPositive(depth) => format!("$lua_for_positive_{depth}"),
             Self::FrameFloatBinding(index) => format!("$lua_float_binding_{index}"),
             Self::FrameFloatScratch(index) => format!("$lua_float_scratch_{index}"),
             Self::FrameValue(index) => format!("$lua_frame_value_{index}"),
@@ -918,34 +929,198 @@ impl<'a> Lowerer<'a> {
         out.extend(self.release(start_place, line)?);
         out.extend(self.release(limit_place, line)?);
         out.extend(self.release(step_place, line)?);
-        let binding = self.binding_of_decl(name.span)?;
-        let index = self.place_for(binding)?;
-        let flag = self.fresh_int(0)?;
-        let holds = self.host_call(
+        let binding = self
+            .numbers
+            .for_binding(name.span)
+            .map_or_else(|| self.binding_of_decl(name.span), Ok)?;
+        let controls = [counter, limit_n, step_n];
+        if let Some(index) = self.numbers.for_index(binding) {
+            let index = match index {
+                ForIndex::Dead => None,
+                ForIndex::Float => Some(self.new_float_binding(binding)?),
+            };
+            self.emit_float_for(&mut out, controls, index, step.is_none(), body, line)?;
+        } else {
+            out.push(self.emit_boxed_for(controls, binding, body, line)?);
+        }
+        out.extend(self.release(counter, line)?);
+        out.extend(self.release(limit_n, line)?);
+        out.extend(self.release(step_n, line)?);
+        Ok(out)
+    }
+
+    fn for_holds(
+        &mut self,
+        [counter, limit, step]: [Place; 3],
+        line: u32,
+    ) -> Result<CoreExpr, ParseError> {
+        self.host_call(
             value_carrier::HOLDS,
-            vec![var(counter.slot), var(limit_n.slot), var(step_n.slot)],
+            vec![var(counter.slot), var(limit.slot), var(step.slot)],
             &[value_schema(), value_schema(), value_schema()],
             line,
-        )?;
+        )
+    }
+
+    fn emit_boxed_for(
+        &mut self,
+        controls @ [counter, _, step]: [Place; 3],
+        binding: usize,
+        body: &Block,
+        line: u32,
+    ) -> Result<CoreStmt, ParseError> {
+        let index = self.place_for(binding)?;
+        let flag = self.fresh_int(0)?;
+        let holds = self.for_holds(controls, line)?;
         let mut loop_body = vec![assign(flag, int(0), line)];
         if let Some((env, cell)) = self.cell_access(binding) {
             loop_body.extend(self.renew_cell(env, cell, &counter, line)?);
         } else {
             loop_body.extend(self.copy(&counter, &index, line)?);
         }
-        let inner = self.with_loop(flag, |this| this.emit_sequence(body))?;
-        loop_body.push(once(inner, line));
-        loop_body.push(self.leave_loop(flag, line));
-        loop_body.extend(self.apply_binary(BinOp::Add, &counter, &step_n, &counter, line)?);
-        out.push(CoreStmt::While {
+        self.emit_for_body(&mut loop_body, flag, body, line)?;
+        loop_body.extend(self.apply_binary(BinOp::Add, &counter, &step, &counter, line)?);
+        Ok(CoreStmt::While {
             condition: and(holds, self.running()),
             body: loop_body,
             line,
+        })
+    }
+
+    fn emit_for_body(
+        &mut self,
+        loop_body: &mut Vec<CoreStmt>,
+        flag: LocalSlot,
+        body: &Block,
+        line: u32,
+    ) -> Result<(), ParseError> {
+        let inner = self.with_loop(flag, |this| this.emit_sequence(body))?;
+        loop_body.push(once(inner, line));
+        loop_body.push(self.leave_loop(flag, line));
+        Ok(())
+    }
+
+    fn emit_float_for(
+        &mut self,
+        out: &mut Vec<CoreStmt>,
+        controls @ [counter, limit, step]: [Place; 3],
+        index: Option<FloatSlot>,
+        default_step: bool,
+        body: &Block,
+        line: u32,
+    ) -> Result<(), ParseError> {
+        let depth = self.scratch.for_controls;
+        self.scratch.for_controls = depth.checked_add(1).ok_or_else(|| {
+            ParseError::at_line(line as usize, "too many active numeric for loops")
+        })?;
+        let c = self.alloc_float(FrameRoleSlot::ForCounter(depth))?.0;
+        let l = self.alloc_float(FrameRoleSlot::ForLimit(depth))?.0;
+        let s = self.alloc_float(FrameRoleSlot::ForStep(depth))?.0;
+        let admitted = self.alloc_for_bool(FrameRoleSlot::ForAdmitted(depth))?;
+        let admit = self.host_call(
+            numeric_for_payload::ADMITTED,
+            vec![var(counter.slot), var(limit.slot), var(step.slot)],
+            &[value_schema(), value_schema(), value_schema()],
+            line,
+        )?;
+        out.push(assign(admitted, admit, line));
+        let mut init = Vec::new();
+        for (dest, shell) in [(c, counter), (l, limit), (s, step)] {
+            init.push(assign(dest, self.read_for_number(shell, line)?, line));
+        }
+        let asc = or(
+            CoreExpr::Lt(Box::new(var(c)), Box::new(var(l))),
+            eq(var(c), var(l)),
+        );
+        let within = if default_step {
+            asc
+        } else {
+            let positive = self.alloc_for_bool(FrameRoleSlot::ForPositive(depth))?;
+            init.push(assign(
+                positive,
+                CoreExpr::Gt(Box::new(var(s)), Box::new(float(0.0))),
+                line,
+            ));
+            CoreExpr::IfElse {
+                condition: Box::new(var(positive)),
+                then_expr: Box::new(asc),
+                else_expr: Box::new(or(
+                    CoreExpr::Gt(Box::new(var(c)), Box::new(var(l))),
+                    eq(var(c), var(l)),
+                )),
+            }
+        };
+        out.push(CoreStmt::IfElse {
+            condition: var(admitted),
+            then_branch: init,
+            else_branch: Vec::new(),
+            line,
         });
-        out.extend(self.release(counter, line)?);
-        out.extend(self.release(limit_n, line)?);
-        out.extend(self.release(step_n, line)?);
-        Ok(out)
+
+        let flag = self.fresh_int(0)?;
+        let stop_unless = |condition| CoreStmt::IfElse {
+            condition: not(condition),
+            then_branch: vec![CoreStmt::Break { line }],
+            else_branch: Vec::new(),
+            line,
+        };
+        let mut fast = vec![stop_unless(within)];
+        let mut fallback = vec![stop_unless(self.for_holds(controls, line)?)];
+        if let Some(index) = index {
+            fast.push(assign(index.0, var(c), line));
+            fallback.push(assign(index.0, self.read_for_number(counter, line)?, line));
+        }
+        let mut loop_body = vec![
+            assign(flag, int(0), line),
+            CoreStmt::IfElse {
+                condition: var(admitted),
+                then_branch: fast,
+                else_branch: fallback,
+                line,
+            },
+        ];
+        let inner = self.with_loop(flag, |this| this.emit_sequence(body))?;
+        loop_body.push(once(inner, line));
+        // Make normal completion the fallthrough. A taken exit must not be
+        // recorded as the hot path (it reaches resource cleanup, not the backedge).
+        loop_body.push(CoreStmt::IfElse {
+            condition: and(not(eq(var(flag), int(LOOP_BREAK))), self.running()),
+            then_branch: Vec::new(),
+            else_branch: vec![CoreStmt::Break { line }],
+            line,
+        });
+        loop_body.push(CoreStmt::IfElse {
+            condition: var(admitted),
+            then_branch: vec![assign(
+                c,
+                float_arithmetic(BinOp::Add, var(c), var(s)),
+                line,
+            )],
+            else_branch: self.apply_binary(BinOp::Add, &counter, &step, &counter, line)?,
+            line,
+        });
+        out.push(CoreStmt::While {
+            condition: self.running(),
+            body: loop_body,
+            line,
+        });
+        self.scratch.for_controls = depth;
+        Ok(())
+    }
+
+    fn alloc_for_bool(&mut self, role: FrameRoleSlot) -> Result<LocalSlot, ParseError> {
+        let slot = self.alloc_role(role)?;
+        self.note_let(self.let_typed(slot, TypeSchema::Bool, CoreExpr::Bool(false), 1));
+        Ok(slot)
+    }
+
+    fn read_for_number(&mut self, shell: Place, line: u32) -> Result<CoreExpr, ParseError> {
+        self.host_call(
+            numeric_for_payload::READ,
+            vec![var(shell.slot)],
+            &[value_schema()],
+            line,
+        )
     }
 
     fn emit_generic_for(
@@ -1968,7 +2143,7 @@ impl<'a> Lowerer<'a> {
             return Ok(resolved.clone());
         }
         let resolved = {
-            let catalog = self.catalog_for(name);
+            let catalog = self.catalog_for(name, line)?;
             HostCallResolver::new(catalog)
                 .resolve(name, schemas)
                 .map_err(|error| ParseError::at_line(line as usize, error.to_string()))?
@@ -1978,13 +2153,15 @@ impl<'a> Lowerer<'a> {
         Ok(resolved)
     }
 
-    fn catalog_for(&self, name: &str) -> &HostApiCatalog {
-        if name.starts_with("lua_table::") {
-            self.table_catalog.as_ref()
-        } else if name.starts_with("lua_call::") {
-            self.call_catalog.as_ref()
-        } else {
-            self.catalog.as_ref()
+    fn catalog_for(&self, name: &str, line: u32) -> Result<&HostApiCatalog, ParseError> {
+        match name {
+            numeric_for_payload::ADMITTED | numeric_for_payload::READ => {
+                numeric_for_payload::catalog()
+                    .map_err(|error| ParseError::at_line(line as usize, error.to_string()))
+            }
+            _ if name.starts_with("lua_table::") => Ok(self.table_catalog.as_ref()),
+            _ if name.starts_with("lua_call::") => Ok(self.call_catalog.as_ref()),
+            _ => Ok(self.catalog.as_ref()),
         }
     }
 
@@ -2681,7 +2858,7 @@ impl<'a> Lowerer<'a> {
         let line = self.line(name.span);
         match self.binding_of_use_opt(name.span)? {
             Some(binding) => {
-                if self.numbers.binding(binding) {
+                if self.numbers.float_binding(binding) {
                     let src = self.float_binding(binding, name.span)?;
                     return self.store_number_expr(dest, var(src.0), line);
                 }
@@ -3849,7 +4026,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn place_for(&mut self, binding: usize) -> Result<Place, ParseError> {
-        if self.numbers.binding(binding) {
+        if self.numbers.float_binding(binding) {
             return Err(self.fail(
                 self.resolution.bindings[binding].span,
                 "Number binding requested as a resource",

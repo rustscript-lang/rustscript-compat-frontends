@@ -21,18 +21,22 @@ fn compile(source: &str) -> Program {
 }
 
 fn bind(program: Program, enabled: bool) -> Vm {
-    let mut registry = HostFunctionRegistry::empty();
-    register_lua_hosts(&mut registry).unwrap();
-    let plan = registry
-        .prepare_shared_plan_with_schemas(&program.imports, program.host_import_schemas())
-        .unwrap();
-    let mut vm = Vm::new_with_jit_config(
+    bind_config(
         program,
         JitConfig {
             enabled,
             ..Default::default()
         },
-    );
+    )
+}
+
+fn bind_config(program: Program, config: JitConfig) -> Vm {
+    let mut registry = HostFunctionRegistry::empty();
+    register_lua_hosts(&mut registry).unwrap();
+    let plan = registry
+        .prepare_shared_plan_with_schemas(&program.imports, program.host_import_schemas())
+        .unwrap();
+    let mut vm = Vm::new_with_jit_config(program, config);
     registry.bind_vm_with_plan(&mut vm, &plan).unwrap();
     vm
 }
@@ -120,7 +124,77 @@ fn proved_local_arithmetic_and_branch_avoid_guest_completion() {
 }
 
 #[test]
-fn numeric_for_body_is_scalar_with_boxed_control_and_real_live_out() {
+#[ignore = "requires the accepted J5/J6 Core for native numeric-for admission"]
+fn original_numeric_for_executes_a_complete_native_loop() {
+    let original = include_str!("fixtures/lua-cpu-profile/arith/run.lua");
+    assert_eq!(original.len(), 276);
+    let program = compile(original);
+    let want = [Value::Float(65_375_500.5)];
+    assert_eq!(execute(&program), want);
+    let mut observe = bind_config(
+        program.clone(),
+        JitConfig {
+            hot_loop_threshold: 100_000_000,
+            ..JitConfig::default()
+        },
+    );
+    assert_eq!(
+        LuaCollection::run_vm(&mut observe, None).unwrap(),
+        VmStatus::Halted
+    );
+    assert_eq!(LuaCollection::product_values(&mut observe).unwrap(), want);
+    assert_eq!(observe.jit_native_exec_count(), 0);
+    let mut vm = bind(program, true);
+    assert_eq!(
+        LuaCollection::run_vm(&mut vm, None).unwrap(),
+        VmStatus::Halted
+    );
+    assert_eq!(LuaCollection::product_values(&mut vm).unwrap(), want);
+    let snapshot = vm.jit_snapshot();
+    let trace = snapshot.traces.iter().find(|trace| {
+        trace.terminal == vm::JitTraceTerminal::LoopBack
+            && trace.start_line == Some(6)
+            && trace.executions > 0
+    });
+    let trace = trace.unwrap_or_else(|| {
+        panic!(
+            "no executed numeric-for LoopBack:\n{}",
+            vm.dump_jit_info_with_machine_code(false)
+        )
+    });
+    assert!(snapshot.metrics.native_loop_back_count > 0);
+    assert!(!trace.has_call);
+    let ssa = trace.ssa_text();
+    assert!(ssa.contains("fcmp_lt") && ssa.contains("fadd"), "{ssa}");
+    println!(
+        "numeric-for trace {} at {}: executions={} loopbacks={}\n{ssa}",
+        trace.id, trace.root_ip, trace.executions, snapshot.metrics.native_loop_back_count
+    );
+    let (id, executions) = (trace.id, trace.executions);
+    vm.reset_for_reuse().unwrap();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        vm.poll_reset_for_reuse(&mut cx),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert_eq!(vm.execution_scope().resources().len(), 0);
+    assert_eq!(
+        LuaCollection::run_vm(&mut vm, None).unwrap(),
+        VmStatus::Halted
+    );
+    assert_eq!(LuaCollection::product_values(&mut vm).unwrap(), want);
+    let reset = vm.jit_snapshot();
+    assert!(reset.metrics.native_trace_exec_count > snapshot.metrics.native_trace_exec_count);
+    assert!(
+        reset
+            .traces
+            .iter()
+            .any(|trace| trace.id == id && trace.executions > executions)
+    );
+}
+
+#[test]
+fn numeric_for_keeps_scalar_body_and_real_live_out() {
     let original = include_str!("fixtures/lua-cpu-profile/arith/run.lua");
     let short = original
         .replace("work(10000)", "work(19)")
@@ -133,6 +207,13 @@ fn numeric_for_body_is_scalar_with_boxed_control_and_real_live_out() {
     // Expected values independently observed with the pinned LuaJIT -joff oracle.
     for (source, expected) in [
         (original, 65_375_500.5),
+        (&original.replace("work(10000)", "work(0)"), 6.0),
+        (&original.replace("work(10000)", "work(1)"), 6.25),
+        (&original.replace("work(10000)", "work(8)"), 82.505_859_375),
+        (
+            &original.replace("work(10000)", "work(32)"),
+            904.500_000_000_349_2,
+        ),
         (short.as_str(), 352.000_002_861_022_95),
         (adjacent.as_str(), 65_389_505.5),
     ] {
@@ -152,6 +233,8 @@ fn numeric_for_body_is_scalar_with_boxed_control_and_real_live_out() {
         let control = instructions(&program, 6..=6);
         for host in [
             "lua_value::coerce",
+            "lua_internal::numeric_for_payload_admitted",
+            "lua_internal::read_number_payload",
             "lua_value::holds",
             "lua_call::guest_bin",
         ] {
@@ -168,6 +251,188 @@ fn numeric_for_body_is_scalar_with_boxed_control_and_real_live_out() {
             1
         );
     }
+}
+
+#[test]
+fn numeric_for_headers_and_visible_indices_are_independent() {
+    let program = compile(
+        r#"
+local log = 0
+local function header(tag, value)
+  log = log * 10 + tag
+  return value
+end
+local total = 0
+for i = header(1, "5"), header(2, "1"), header(3, "-2") do
+  for j = 1, 2 do
+    total = total + i * j
+    j = 100
+  end
+  i = i + 100
+  i = i + 1
+  total = total + i
+end
+return log, total
+"#,
+    );
+    assert_eq!(
+        execute(&program),
+        [Value::Float(123.0), Value::Float(339.0)]
+    );
+    let control = instructions(&program, 8..=8);
+    assert_eq!(
+        control
+            .iter()
+            .filter(|(_, host)| *host == Some("lua_internal::numeric_for_payload_admitted"))
+            .count(),
+        1
+    );
+    for line in [11, 13, 14] {
+        assert!(
+            instructions(&program, line..=line)
+                .iter()
+                .all(|(op, _)| *op != OpCode::Call),
+            "line {line}"
+        );
+    }
+}
+
+#[test]
+fn numeric_for_rejected_indices_retain_boxed_control_and_fresh_capture() {
+    for (body, result) in [
+        (
+            "local f = function() return i end; saved[i] = f; i = i + 10",
+            36.0,
+        ),
+        (
+            "local j = i; i = 'changed'; saved[j] = function() return 12 end",
+            36.0,
+        ),
+        (
+            "local j = i; i, total = 7, 8; saved[j] = function() return 12 end",
+            36.0,
+        ),
+    ] {
+        let program = compile(&format!(
+            "local saved = {{}}; local total = 0\nfor i = 1, 3 do {body} end\nreturn saved[1]() + saved[2]() + saved[3]()"
+        ));
+        assert_eq!(execute(&program), [Value::Float(result)], "{body}");
+        assert!(
+            !program.imports.iter().any(|imp| imp
+                .name
+                .starts_with("lua_internal::numeric_for_payload")
+                || imp.name == "lua_internal::read_number_payload"),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn numeric_for_private_reader_preserves_payload_and_borrow() {
+    // Obtain the real exact import schemas from a production loop. This small
+    // caller exercises invalid resources that Lua's coerce gate cannot pass.
+    let compiled = compile("for i = '1', 2 do break end; return 0");
+    let build = |issue: &str, arg: Option<Value>, close_first: bool| {
+        let names = [
+            issue,
+            "lua_internal::read_number_payload",
+            "lua_value::close",
+        ];
+        let schemas = names.map(|name| {
+            compiled
+                .host_import_schemas()
+                .iter()
+                .flatten()
+                .find(|item| item.name == name)
+                .unwrap()
+                .clone()
+        });
+        let mut code = vm::BytecodeBuilder::new();
+        if arg.is_some() {
+            code.ldc(0);
+        }
+        code.call(0, u8::from(arg.is_some()));
+        code.stloc(0);
+        if close_first {
+            code.ldloc(0);
+            code.call(2, 1);
+            code.pop();
+        }
+        for _ in 0..2 {
+            code.ldloc(0);
+            code.call(1, 1);
+            code.stloc(1);
+        }
+        code.ldloc(0);
+        code.call(2, 1);
+        code.pop();
+        code.ldloc(1);
+        code.ret();
+        let mut program = Program::new(arg.into_iter().collect(), code.finish());
+        program.imports = names
+            .into_iter()
+            .map(|name| {
+                compiled
+                    .imports
+                    .iter()
+                    .find(|item| item.name == name)
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        bind(
+            program.with_host_import_schemas(schemas.into()).unwrap(),
+            false,
+        )
+    };
+    for bits in [(-0.0_f64).to_bits(), 0x7ff8_0000_0000_1234] {
+        let mut vm = build(
+            "lua_value::number",
+            Some(Value::Float(f64::from_bits(bits))),
+            false,
+        );
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        let [Value::Float(actual)] = vm.stack() else {
+            panic!("{:?}", vm.stack())
+        };
+        assert_eq!(actual.to_bits(), bits);
+        assert_eq!(vm.execution_scope().resources().len(), 0);
+    }
+    let mut nil = build("lua_value::nil", None, false);
+    assert!(
+        matches!(nil.run(), Err(vm::VmError::HostError(message)) if message.contains("payload is not a Number"))
+    );
+    let mut string = build("lua_value::bytes", Some(Value::bytes(b"1".to_vec())), false);
+    assert!(
+        matches!(string.run(), Err(vm::VmError::HostError(message)) if message.contains("payload is not a Number"))
+    );
+    let mut stale = build("lua_value::number", Some(Value::Float(1.0)), true);
+    assert!(stale.run().is_err());
+}
+
+#[test]
+fn numeric_for_runtime_fallback_preserves_inclusive_bounds_and_zero_step() {
+    let program = compile(
+        r#"
+local function step(start, limit, increment)
+  local count = 0
+  local last = -1
+  for i = start, limit, increment do
+    count = count + 1
+    last = i
+    if count == 3 then break end
+  end
+  return count * 10 + last
+end
+local inf = 1e308 * 1e308
+local nan = inf - inf
+return step(3, 3, 0.0), step(3, 3, -0.0), step(3, 2, nan),
+       step(3, 3, inf), step(3, 3, -inf), step(nan, 3, 1),
+       step(3, nan, 1), step("1", "3", "2"), step(5, 1, -2)
+"#,
+    );
+    let want = [33.0, 33.0, 13.0, 13.0, 13.0, -1.0, -1.0, 23.0, 31.0].map(Value::Float);
+    assert_eq!(execute(&program), want);
 }
 
 #[test]
@@ -267,14 +532,14 @@ fn float_frames_survive_calls_epoch_and_single_fuel_step_then_reset() {
         "  return inner() + total\n",
         "end\n",
         "local i = 1\n",
-        "while i < 7 do\n",
+        "for unused = 1, 6 do\n",
         "  total = total + i\n",
         "  i = i + 1\n",
         "end\n",
         "return f(4), total\n",
     ));
     let want = [Value::Float(25.0), Value::Float(121.0)];
-    let mut vm = bind(program, false);
+    let mut vm = bind(program, true);
     pd_vm_compat_frontends::install_lua_runtime(&mut vm, LuaCollection::Enabled).unwrap();
     vm.set_fuel_check_interval(1).unwrap();
     vm.set_epoch_check_interval(1).unwrap();
@@ -293,14 +558,20 @@ fn float_frames_survive_calls_epoch_and_single_fuel_step_then_reset() {
         {
             vm.clear_fuel();
             vm.set_epoch_deadline(0).unwrap();
-            assert_eq!(vm.run().unwrap(), VmStatus::Yielded);
+            assert_eq!(
+                LuaCollection::run_vm(&mut vm, None).unwrap(),
+                VmStatus::Yielded
+            );
             assert_eq!(vm.last_yield_reason(), Some(vm::VmYieldReason::Epoch));
             vm.clear_epoch_deadline();
             epoch_seen = true;
         }
         vm.set_fuel(1);
-        match vm.run().unwrap() {
-            VmStatus::Yielded => yielded += 1,
+        match LuaCollection::run_vm(&mut vm, None).unwrap() {
+            VmStatus::Yielded => {
+                assert_eq!(vm.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+                yielded += 1;
+            }
             VmStatus::Halted => {
                 halted = true;
                 break;
@@ -309,6 +580,8 @@ fn float_frames_survive_calls_epoch_and_single_fuel_step_then_reset() {
         }
     }
     assert!(halted && epoch_seen && yielded > 1);
+    assert!(vm.jit_config().enabled);
+    assert_eq!(vm.jit_native_exec_count(), 0);
     assert_eq!(LuaCollection::product_values(&mut vm).unwrap(), want);
     let resources = vm.execution_scope().resources().len();
     vm.reset_for_reuse().unwrap();

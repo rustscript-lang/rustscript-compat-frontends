@@ -23,6 +23,8 @@ pub(crate) mod index_meta;
 pub(crate) mod method_call;
 #[path = "host_owner/mutable_number_upvalue.rs"]
 pub(crate) mod mutable_number_upvalue;
+#[path = "host_owner/numeric_for_payload.rs"]
+pub(crate) mod numeric_for_payload;
 #[path = "host_owner/shared_upvalue_gc.rs"]
 pub(crate) mod shared_upvalue_gc;
 #[path = "host_owner/stdlib_runtime.rs"]
@@ -68,10 +70,33 @@ impl Collection {
     /// mode remains the one installed on the VM (or its lazy default).
     ///
     /// Embedders must use this boundary, rather than calling Core directly,
-    /// for sealed Lua finalizers to be unwound on errors and invoke-only Halt.
+    /// for sealed Lua finalizers to be unwound on errors and invoke-only Halt,
+    /// and for metered scalar numeric-for execution to resume at VM instructions.
     pub fn run_vm(vm: &mut Vm, debugger: Option<&mut Debugger>) -> Result<VmStatus, VmError> {
         let outcome = match debugger {
             Some(debugger) => vm.run_with_debugger(debugger),
+            // Core's native interrupt check at a LoopBack can yield without
+            // materializing the carried scalar locals. A refuel then re-enters
+            // with the same values. Use Core's instruction interpreter entry
+            // for metered programs with this lowering. Restore the caller's
+            // settings afterward; Core discards traces on a config change.
+            None if vm.jit_config().enabled
+                && (vm.get_fuel().is_some() || vm.epoch_deadline().is_some())
+                && vm
+                    .program()
+                    .imports
+                    .iter()
+                    .any(|import| import.name == numeric_for_payload::ADMITTED) =>
+            {
+                let config = *vm.jit_config();
+                vm.set_jit_config(vm::JitConfig {
+                    enabled: false,
+                    ..config
+                });
+                let result = vm.run();
+                vm.set_jit_config(config);
+                result
+            }
             None => vm.run(),
         };
         if matches!(outcome, Err(_) | Ok(VmStatus::Halted)) {
@@ -759,6 +784,7 @@ fn register_adapters(
     registry: &mut HostFunctionRegistry,
     make: impl Fn(Op) -> Box<dyn HostOwnedFunction> + Copy + Send + Sync + 'static,
 ) -> Result<(), VmError> {
+    numeric_for_payload::register(registry)?;
     let catalog = catalog()?;
     for op in Op::ALL {
         register_adapter(registry, &catalog, op, make)?;

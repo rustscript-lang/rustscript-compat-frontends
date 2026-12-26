@@ -9,6 +9,7 @@ use super::runtime::host_owner::value_carrier;
 pub(super) struct NumberPlan {
     uses: BTreeMap<u32, usize>,
     proved: Vec<bool>,
+    for_control: ForControlPlan,
 }
 
 impl NumberPlan {
@@ -32,6 +33,8 @@ impl NumberPlan {
                 .collect(),
             initialized: vec![false; resolution.bindings.len()],
             dependents: vec![Vec::new(); resolution.bindings.len()],
+            for_indices: BTreeMap::new(),
+            for_writes: BTreeMap::new(),
         };
         for use_ in &resolution.uses {
             if let Some(id) = use_.binding
@@ -58,8 +61,10 @@ impl NumberPlan {
                 }
             }
         }
+        let for_control = ForControlPlan::from_definitions(&collector, resolution);
         Self {
             uses: collector.uses,
+            for_control,
             proved: collector
                 .rejected
                 .into_iter()
@@ -72,16 +77,84 @@ impl NumberPlan {
         self.proved.get(id).copied().unwrap_or(false)
     }
 
+    pub(super) fn for_index(&self, id: usize) -> Option<ForIndex> {
+        self.for_control.indices.get(&id).copied()
+    }
+
+    pub(super) fn for_binding(&self, span: Span) -> Option<usize> {
+        self.for_control.declarations.get(&span.start).copied()
+    }
+
+    pub(super) fn float_binding(&self, id: usize) -> bool {
+        self.binding(id) || self.for_index(id) == Some(ForIndex::Float)
+    }
+
     pub(super) fn number_use(&self, span: Span) -> Option<usize> {
         self.uses
             .get(&span.start)
             .copied()
-            .filter(|id| self.binding(*id))
+            .filter(|id| self.float_binding(*id))
     }
 
     pub(super) fn expression(&self, expr: &Expr) -> bool {
         numeric(expr, &mut |span| self.number_use(span).is_some())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForIndex {
+    Dead,
+    Float,
+}
+
+// Separate from the lifetime-wide Local proof: a numeric for assigns a Number
+// to its visible index at the start of each trip, including fallback trips.
+// Only writes preserving that invariant may use the independent Float place.
+#[derive(Default)]
+struct ForControlPlan {
+    declarations: BTreeMap<u32, usize>,
+    indices: BTreeMap<usize, ForIndex>,
+}
+
+impl ForControlPlan {
+    fn from_definitions(definitions: &Definitions, resolution: &Resolution) -> Self {
+        let mut plan = Self {
+            declarations: definitions.for_indices.clone(),
+            indices: definitions
+                .for_indices
+                .values()
+                .map(|&id| (id, ForIndex::Dead))
+                .collect(),
+        };
+        for use_ in &resolution.uses {
+            if let Some(id) = use_.binding
+                && let Some(index) = plan.indices.get_mut(&id)
+            {
+                if resolution.bindings[id].function_id == use_.function_id {
+                    *index = ForIndex::Float;
+                } else {
+                    plan.indices.remove(&id);
+                }
+            }
+        }
+        for (&id, writes) in &definitions.for_writes {
+            if writes.invalid
+                || writes
+                    .dependencies
+                    .iter()
+                    .any(|&source| definitions.rejected[source])
+            {
+                plan.indices.remove(&id);
+            }
+        }
+        plan
+    }
+}
+
+#[derive(Default)]
+struct ForWrites {
+    invalid: bool,
+    dependencies: Vec<usize>,
 }
 
 pub(super) fn arithmetic(op: BinOp) -> bool {
@@ -112,9 +185,28 @@ struct Definitions {
     rejected: Vec<bool>,
     initialized: Vec<bool>,
     dependents: Vec<Vec<usize>>,
+    for_indices: BTreeMap<u32, usize>,
+    for_writes: BTreeMap<usize, ForWrites>,
 }
 
 impl Definitions {
+    fn index_write(&mut self, id: usize, expr: Option<&Expr>) {
+        let Some(writes) = self.for_writes.get_mut(&id) else {
+            return;
+        };
+        writes.invalid |= !expr.is_some_and(|expr| {
+            numeric(expr, &mut |span| {
+                let Some(&source) = self.uses.get(&span.start) else {
+                    return false;
+                };
+                if source != id {
+                    writes.dependencies.push(source);
+                }
+                true
+            })
+        });
+    }
+
     fn definition(&mut self, id: usize, expr: Option<&Expr>, initializing: bool) {
         let eligible = expr.is_some_and(|expr| {
             numeric(expr, &mut |span| {
@@ -137,9 +229,11 @@ impl Definitions {
         let exact = ids.len() == values.exprs.len()
             && !values.tail_multi()
             && ids.iter().all(Option::is_some);
+        let single = exact && ids.len() == 1;
         let anchor = ids.first().copied().flatten();
         for (index, id) in ids.into_iter().enumerate() {
             let Some(id) = id else { continue };
+            self.index_write(id, single.then(|| &values.exprs[index]));
             self.definition(id, exact.then(|| &values.exprs[index]), initializing);
             if let Some(anchor) = anchor.filter(|anchor| exact && *anchor != id) {
                 self.dependents[anchor].push(id);
@@ -195,6 +289,7 @@ impl Definitions {
             Stmt::CompoundAssign { target, value, .. } => {
                 if let Some(id) = self.target(target) {
                     self.rejected[id] = true;
+                    self.index_write(id, None);
                 }
                 self.expr(value);
             }
@@ -204,6 +299,7 @@ impl Definitions {
                     && let Some(&id) = self.uses.get(&name.segments[0].span.start)
                 {
                     self.rejected[id] = true;
+                    self.index_write(id, None);
                 }
                 self.block(&body.body);
             }
@@ -228,12 +324,17 @@ impl Definitions {
                 }
             }
             Stmt::NumericFor {
+                name,
                 start,
                 limit,
                 step,
                 body,
                 ..
             } => {
+                if let Some(&id) = self.declared.get(&name.span.start) {
+                    self.for_indices.insert(name.span.start, id);
+                    self.for_writes.insert(id, ForWrites::default());
+                }
                 self.expr(start);
                 self.expr(limit);
                 if let Some(step) = step {
