@@ -1738,6 +1738,38 @@ pub(crate) fn global_this_root(lower: &Lowerer<'_>) -> i64 {
     })
 }
 
+/// Whether the split share of this compilation's permanent frame exists.
+///
+/// The template/prototype/constructor triple is *permanent-frame* state: a
+/// fragment addresses only the entries the enclosing realm's bootstrap
+/// published, and it cannot reserve new ones (its root frame is the pinned
+/// enclosing capacity). [`root_layout`] therefore publishes `split_template`
+/// as `-1` for a realm that never selected `String.prototype.split`, and a
+/// fragment must honour that pin instead of re-deriving the selection from its
+/// own gates: an unresolved computed key (`this[x]`) conservatively selects
+/// split support, and without this check the private `InternalError` adapter
+/// and the refusal template would be appended against entries this compile
+/// cannot own — a fragment compile refusal (`append_private_internal_error`).
+///
+/// Outside a fragment the pin is absent and the freshly computed index is
+/// always valid, so this is exactly `string_split_used`.
+pub(crate) fn string_split_selected(lower: &Lowerer<'_>) -> bool {
+    if !lower.string_split_used.get() {
+        return false;
+    }
+    match super::super::lowerer::pinned_root_index("split_template") {
+        Some(index) => index >= 0,
+        None => true,
+    }
+}
+
+/// The reserved private `InternalError` prototype/constructor pair is only
+/// live when this compile actually owns the split reservation (see
+/// [`string_split_selected`]) and the source never selected the public binding.
+pub(crate) fn split_fallback_private_proto_live(lower: &Lowerer<'_>) -> bool {
+    string_split_selected(lower) && !OptionalError::Internal.is_selected(lower)
+}
+
 /// The split capacity-refusal path uses one pre-built InternalError template
 /// so refusal never allocates under tight memory. When the source does not
 /// name `InternalError`, the fallback also reserves a private
@@ -1749,10 +1781,6 @@ pub(crate) fn global_this_root(lower: &Lowerer<'_>) -> i64 {
 /// call/`new` adapter that publishes a fresh instance on the same private
 /// prototype, so `caught.constructor(message)` behaves like
 /// `new InternalError(message)`.
-pub(crate) fn split_fallback_private_proto_live(lower: &Lowerer<'_>) -> bool {
-    lower.string_split_used.get() && !OptionalError::Internal.is_selected(lower)
-}
-
 pub(crate) fn split_fallback_proto_root(lower: &Lowerer<'_>) -> i64 {
     pinned_root(lower, "split_proto", || {
         if split_fallback_private_proto_live(lower) {
@@ -1807,7 +1835,7 @@ fn public_root_capacity(lower: &Lowerer<'_>) -> i64 {
 /// before them moves, and an unmentioned source keeps the old capacity.
 fn split_public_root_end(lower: &Lowerer<'_>) -> i64 {
     let base = global_this_root(lower) + i64::from(lower.global_this_used.get());
-    if !lower.string_split_used.get() {
+    if !string_split_selected(lower) {
         base
     } else {
         base + 1 + if split_fallback_private_proto_live(lower) {
@@ -1874,7 +1902,7 @@ pub(crate) fn timer_pin_base(lower: &Lowerer<'_>) -> i64 {
 /// Cells reserved at bootstrap for the split refusal template and, when
 /// `InternalError` is not selected, its private prototype and constructor.
 pub(crate) fn split_fallback_request_cells(lower: &Lowerer<'_>) -> u64 {
-    if !lower.string_split_used.get() {
+    if !string_split_selected(lower) {
         return 0;
     }
     let names = lower.function_name_used.get() || lower.function_to_string_used.get();
@@ -1893,7 +1921,7 @@ pub(crate) fn split_fallback_request_cells(lower: &Lowerer<'_>) -> u64 {
 }
 
 pub(crate) fn split_fallback_request_nodes(lower: &Lowerer<'_>) -> u64 {
-    if !lower.string_split_used.get() {
+    if !string_split_selected(lower) {
         return 0;
     }
     2 + if split_fallback_private_proto_live(lower) {
@@ -2932,7 +2960,7 @@ pub(crate) fn append(
         // Object carrying the Error-instance brand; every other realm root is
         // a plain prototype shell or constructor. Reading the template is
         // allocation-free and must not fail the plain-root brand gate.
-        let template_root = if e.lower.string_split_used.get() {
+        let template_root = if string_split_selected(e.lower) {
             eq(var(entry), int(split_fallback_template_root(e.lower)))
         } else {
             E::Bool(false)
@@ -6211,7 +6239,7 @@ pub(crate) fn append(
                 &mut body,
             )?;
         }
-        if e.lower.string_split_used.get() {
+        if string_split_selected(e.lower) {
             // Reserve the split capacity-refusal error path up front. The
             // refusal branch returns this rooted template without any further
             // allocation, so a tight heap can never turn the managed

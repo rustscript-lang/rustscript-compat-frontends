@@ -130,28 +130,50 @@ fn w8b_compound_on_a_primitive_receiver_is_a_no_op() {
     assert_guest_bool("var f=Function(\"this.k+=1;return 1\");f.call(42)===1", true);
 }
 
-/// W8c: the sealed open-computed store (S4) on a *source* function whose
-/// receiver is a primitive. The store lands on the discarded wrapper, so the
-/// body's own completion is unaffected.
+/// W8c: the sealed open-computed store (S4) on a `Function`-constructed
+/// function whose receiver is a primitive. The store lands on the discarded
+/// wrapper, so the body's own completion is unaffected.
 ///
-/// Note: the same body written through `Function(…)` is measured to throw
-/// (`uncaught JavaScript throw`) for **any** receiver, object or primitive —
-/// the foreign-fragment path does not seal the computed-key Put site in the
-/// caller's window, which is a pre-existing (`Function`-seam) limitation
-/// unrelated to the mode: this witness therefore exercises the source-function
-/// route the slice is actually about.
+/// This case also pins the *fragment-side* split reservation. An unresolved
+/// computed key conservatively selects `String.prototype.split` (`("abc")[k]`
+/// with `k === "split"` is a real read), and a fragment cannot reserve that
+/// triple itself: it addresses only the permanent-frame entries the enclosing
+/// realm published, and `root_layout` publishes `split_template` as `-1` for a
+/// realm that never selected split. Measured before the gate
+/// (`prelude::intrinsics::string_split_selected`) the body fragment compile
+/// refused with `the private InternalError constructor requires the split
+/// reservation`; `function_construct` answered `-1`, the guest turned that into
+/// the construction-time `SyntaxError`, and because the construction sits
+/// outside the `try` the run ended at the script's uncaught throw — the
+/// recorded `HostError("uncaught JavaScript throw")` of this witness, for *any*
+/// receiver, which is why the failure was never about the receiver at all.
+///
+/// The second row is the other arm of that gate: when the enclosing realm does
+/// select split, its layout publishes real indices and the fragment body must
+/// still lower the same store (the gate must not over-skip). The third row is
+/// the same fragment site on an OBJECT receiver: mode 1 must leave the
+/// ordinary store untouched.
 #[test]
 fn w8c_computed_key_write_on_a_primitive_receiver_is_a_no_op() {
-    assert_guest_bool("var f=function(){var x='k';this[x]=1;return 7;};f.call(42)===7", true);
+    assert_guest_bool("var f=Function(\"var x='k';this[x]=1;return 7\");f.call(42)===7", true);
+    assert_guest_bool(
+        "'a,b'.split(',').length===2&&Function(\"var x='k';this[x]=1;return 7\").call(42)===7",
+        true,
+    );
+    assert_guest_bool(
+        "var g=Function(\"var x='k';this[x]=1;return 7\");var o={};g.call(o);o.k===1",
+        true,
+    );
 }
 
-/// W8d: a computed-key `for-of` head (S3/S1) — the answer is route-independent
-/// because the base is syntactically `this` either way. Source-function form,
-/// for the same reason as W8c.
+/// W8d: a computed-key `for-of` head (S3/S1) on a `Function`-constructed
+/// body with a primitive receiver. Same fragment compile as W8c (the `for-of`
+/// target is the same open-computed key), so this pins the same gate from the
+/// second lowering entry point.
 #[test]
 fn w8d_computed_for_of_head_on_a_primitive_receiver_is_a_no_op() {
     assert_guest_bool(
-        "var h=function(){var x='k';for(this[x] of [1]){}return 7;};h.call(42)===7",
+        "var h=Function(\"var x='k';for(this[x] of [1]){}return 7\");h.call(42)===7",
         true,
     );
 }

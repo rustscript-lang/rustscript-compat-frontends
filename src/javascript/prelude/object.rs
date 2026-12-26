@@ -8808,7 +8808,7 @@ fn append_string_char_code_at(
     let split_capacity_fail = {
         let mut fail_steps = Vec::new();
         let intrinsics = e.lower.intrinsics.expect("intrinsics");
-        if e.lower.string_split_used.get() {
+        if super::intrinsics::string_split_selected(e.lower) {
             // The bootstrap reserved this rooted InternalError template
             // before user code could exhaust the heap. Returning it performs
             // no node allocation, so refusal is always a catchable managed

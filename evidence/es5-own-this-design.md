@@ -835,10 +835,27 @@ the store lands on the discarded wrapper). One witness for both key modes is eno
 (`var x=0;this[x]=1`) takes the same sealed S4 delegate (FE `lowerer.rs:3650-3655`), so it adds no
 executed path of its own.
 
+The *fragment* compile was the blocker, not the receiver or the mode (§12): an unresolved computed
+key conservatively selects `String.prototype.split` (`computed_member_key_unresolved`, FE
+`reference.rs:5903-5912`), and the split reservation (template + private prototype + constructor) is
+permanent-frame state that a fragment cannot create. `root_layout` publishes `split_template` as `-1`
+when the enclosing realm never selected split, so the fragment's
+`append_private_internal_error` refused the compile with `the private InternalError constructor
+requires the split reservation`; `function_construct` answered `-1`, the guest mapped that to the
+construction-time `SyntaxError`, and the uncaught construction ended the run at
+`HostError("uncaught JavaScript throw")` for *any* receiver. `prelude::intrinsics::string_split_selected`
+now gates every split consumer on the pin, so a fragment whose realm published `-1` never arms the
+split route: the body compiles and W8c answers `true`. The second W8c row pins the other arm (the
+enclosing realm *does* select split → real pinned indices → the same body still lowers and no-ops);
+the third row is the same fragment site on an OBJECT receiver, where mode 1 must leave the ordinary
+store untouched (`o.k === 1`).
+
 **W8d computed-key `for-of` target on a primitive receiver** (S3, or S1 if the head is not sealed) —
 `var h=Function("var x='k';for(this[x] of [1]){}return 7");h.call(42)===7` → **true**. The answer is
 route-independent: sealed or not, the base is syntactically `this`, so the write is a no-op either way;
-this witness is therefore safe even if the `for-of` head is not recorded as a primitive-key site.
+this witness is therefore safe even if the `for-of` head is not recorded as a primitive-key site. It
+shares W8c's fragment compile, so it pins the same `string_split_selected` gate from the second
+lowering entry point.
 
 **W8e `for-of` target write on a primitive receiver** (S2) —
 `var i=Function("for(this.k of [1,2]){}return 7");i.call(42)===7` → **true** (each iteration stores
