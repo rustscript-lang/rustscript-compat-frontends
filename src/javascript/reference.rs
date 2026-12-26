@@ -2602,6 +2602,28 @@ fn instantiate(
         lower.initialize_scope_environment(scope, span, out)?;
     }
     let order = lower.graph.scope(scope).order.clone();
+    if scope == lower.graph.script
+        && lower.global_this_used.get()
+        && !super::lowerer::fragment_mode()
+        && global_this_rows_enabled(lower)
+    {
+        // S1n: the object owns one own row per realm-internal global this
+        // program installed, so its own-property surface answers this realm's
+        // membership instead of only the names the source happened to write.
+        // No demand is created: every name below is gated by `installed_now`,
+        // i.e. by the same flag the bootstrap already honoured (invariant I2).
+        // Fragments are excluded: a fragment runs on the enclosing realm's
+        // carrier and its bootstrap call is suppressed, so its rows would be
+        // write-backs into the parent's object.
+        let span = lower
+            .graph
+            .scope(scope)
+            .order
+            .first()
+            .map(|id| lower.graph.binding(*id).first_span)
+            .unwrap_or(swc_common::DUMMY_SP);
+        seed_installed_globals(lower, span, out)?;
+    }
     if scope == lower.graph.script && lower.global_this_used.get() {
         for id in &order {
             seed_global_property(lower, *id, out)?;
@@ -4044,6 +4066,114 @@ fn seed_global_property(
         value::undefined()
     };
     emit_global_property_put(lower, &binding.name, value, false, binding.first_span, out)
+}
+
+/// One own row per installed global name, in the pinned prefix order that
+/// `enumeration_keys` already uses for `for-in`, so the two surfaces cannot
+/// disagree on order. Values are the bare-name lowering, i.e. exactly the
+/// expression a static `globalThis.<name>` read produces
+/// (`try_global_property_read`). `globalThis` is excluded: its row is the
+/// bootstrap self row.
+fn seed_installed_globals(
+    lower: &mut Lowerer<'_>,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let script = lower.graph.script;
+    for name in installed_row_names(lower) {
+        // Script-bound names are seeded by the caller, in declaration order.
+        if lower.graph.scope(script).by_name.contains_key(name) {
+            continue;
+        }
+        let ident = ast::Ident::new(name.into(), span, swc_common::SyntaxContext::empty());
+        let lowered = lower.expr(&ast::Expr::Ident(ident))?;
+        let (value, mut setup) = lower.bind_temp(lowered.expr, span)?;
+        out.append(&mut setup);
+        let mut put = Vec::new();
+        emit_global_property_put(lower, name, Expr::Var(value), false, span, &mut put)?;
+        out.append(&mut put);
+        lower.clear_root(value, span, out)?;
+    }
+    Ok(())
+}
+
+/// The bootstrap's own install gate for one pinned name, read and never
+/// written. `Boolean` and `String` are `*_used` only: a `.constructor`-only
+/// read publishes a stage-slot carrier without a permanent global root.
+fn installed_now(lower: &Lowerer<'_>, name: &str) -> bool {
+    match name {
+        "globalThis" | "Object" | "TypeError" | "undefined" | "NaN" | "Infinity" => true,
+        "Math" => lower.math_used.get(),
+        "JSON" => lower.json_used.get(),
+        "Number" => lower.number_namespace_used.get(),
+        "Boolean" => lower.boolean_used.get(),
+        "String" => lower.string_namespace_used.get(),
+        "Array" => lower.array_namespace_used.get(),
+        "ArrayBuffer" => lower.array_buffer_used.get(),
+        "RangeError" => super::prelude::intrinsics::range_error_realm_used(lower),
+        _ => {
+            if let Some(i) = super::prelude::math::GLOBALS
+                .iter()
+                .position(|global| global.0 == name)
+            {
+                lower.numeric_globals.get() & (1 << i) != 0
+            } else if let Some(element) = Element::named(name) {
+                lower.typed_array_elements.get() & element.bit() != 0
+            } else {
+                OptionalError::named(name).is_some_and(|error| error.is_selected(lower))
+            }
+        }
+    }
+}
+
+/// `PINNED_GLOBAL_KEYS` names this realm installed, in pinned order, without
+/// the bootstrap self key.
+fn installed_row_names(lower: &Lowerer<'_>) -> Vec<&'static str> {
+    PINNED_GLOBAL_KEYS
+        .iter()
+        .copied()
+        .filter(|name| {
+            *name != "globalThis"
+                && frontend_installs_global(name)
+                && installed_now(lower, name)
+        })
+        .collect()
+}
+
+/// Exact rows the bootstrap object must hold: the self row, one per installed
+/// global, one per script binding, with a shadowed installed name counted
+/// once. See the design's §5.3 derivation.
+pub(crate) fn global_this_row_count_raw(lower: &Lowerer<'_>) -> i64 {
+    let installed = installed_row_names(lower);
+    let script = lower.graph.script;
+    let order = &lower.graph.scope(script).order;
+    let mut overlap = 0i64;
+    for id in order {
+        let name = lower.graph.binding(*id).name.clone();
+        if name == "globalThis" || installed.iter().any(|key| key == &name) {
+            overlap += 1;
+        }
+    }
+    1 + installed.len() as i64 + order.len() as i64 - overlap
+}
+
+const GLOBAL_THIS_ROW_CEILING: i64 = 256;
+
+/// The ceiling is a disable, never a truncation: the seed loop and the
+/// capacity read the same predicate, so they cannot disagree.
+pub(crate) fn global_this_rows_enabled(lower: &Lowerer<'_>) -> bool {
+    !super::lowerer::fragment_mode()
+        && global_this_row_count_raw(lower) <= GLOBAL_THIS_ROW_CEILING
+}
+
+/// `global_this_property_capacity`'s policy reading: the exact union when the
+/// ceiling admits seeding, otherwise today's `1 + |B|` unchanged.
+pub(crate) fn global_this_row_count(lower: &Lowerer<'_>) -> i64 {
+    if global_this_rows_enabled(lower) {
+        global_this_row_count_raw(lower)
+    } else {
+        1 + lower.graph.scope(lower.graph.script).order.len() as i64
+    }
 }
 
 fn emit_global_property_delete(

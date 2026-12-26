@@ -1932,7 +1932,7 @@ pub(crate) fn split_fallback_request_nodes(lower: &Lowerer<'_>) -> u64 {
 }
 
 fn global_this_property_capacity(lower: &Lowerer<'_>) -> i64 {
-    1 + lower.graph.scope(lower.graph.script).order.len() as i64
+    super::super::reference::global_this_row_count(lower)
 }
 
 /// The globalThis object and its self-key String are allocated only for an
