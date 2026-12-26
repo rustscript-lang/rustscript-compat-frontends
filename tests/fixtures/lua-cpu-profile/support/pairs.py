@@ -14,14 +14,16 @@ from typing import Any
 
 EXPECTED = {"aggregate": 313856, "nosort": 313853, "arith": 65375500.5, "half": 148180}
 MODES = ("off", "default", "observe")
+PHASES = ("first", "warm")
 SELECTOR = ("profile_cpu_matrix", "--exact", "--ignored", "--nocapture", "--test-threads=1")
 TEST_PREFIX = "test profile_cpu_matrix ... "
 TEST_OK = re.compile(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
                      r"[0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s")
-COUNTERS = ("attempts", "traces", "compile_ns", "native")
+ADAPTATION_COUNTERS = ("attempts", "traces", "compile_ns", "region_compile_ns")
+COUNTERS = (*ADAPTATION_COUNTERS, "native")
 ORDERS = ("AB", "BA", "AB", "BA")
 LIMIT = Fraction(1, 10)
-SCHEMA = 1
+SCHEMA = 2
 
 
 def require(condition, message):
@@ -99,7 +101,17 @@ def check_execution(details, case, mode, previous):
     if mode != "default":
         valid = valid and not any(counts) and exits == loopbacks == 0 and rejection == "None"
     require(valid and details["class"] == classification, f"wrong JIT mode identity for {mode}")
-    return counts
+    return counts, any(deltas[:-1])
+
+
+def check_reuse(adaptation, warmup, status):
+    # Reconstruct the earliest point at which two consecutive passes were quiet.
+    ready = next((i for i in range(2, warmup + 1) if not any(adaptation[i - 2:i])), None)
+    require(ready == (None if status == "adaptive-warmup-limit" else warmup),
+            "reuse warmup disagrees with JIT counters")
+    if ready is not None:
+        expected = "adaptive-batch" if any(adaptation[warmup:]) else "warm-batch"
+        require(status == expected, "reuse status disagrees with JIT counters")
 
 
 def parse_child(row, case, mode, cold):
@@ -150,26 +162,38 @@ def parse_child(row, case, mode, cold):
     if mode == "default":
         require(stages[2]["details"]["enabled_before"] == "true", "wrong JIT mode identity for default")
     previous = (0,) * len(COUNTERS)
+    adaptation = []
     for stage in stages[2:]:
-        previous = check_execution(stage["details"], case, mode, previous)
-    return stages
+        previous, adapted = check_execution(stage["details"], case, mode, previous)
+        adaptation.append(adapted)
+    status = None if cold else warm[0][1][2]
+    if not cold:
+        check_reuse(adaptation[1:], warmup, status)
+    return stages, status
+
+
+def sample_cpu_ns(stages, status, phase):
+    if phase == "first":
+        return Fraction(stages[2]["cpu_ns"])
+    require(status == "warm-batch", f"warm phase requires warm-batch, got {status}")
+    return Fraction(sum(stage["cpu_ns"] for stage in stages[-4:]), 4)
 
 
 def emit(row):
     print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
 
 
-def child_fields(build, cpu, case, mode, side, pair, order, cold) -> dict[str, Any]:
+def child_fields(build, cpu, case, mode, phase, side, pair, order) -> dict[str, Any]:
     env = dict(M0_CASE=case, M0_MODE=mode)
-    if cold:
+    if phase == "first":
         env["M0_COLD_ONLY"] = "1"
-    return dict(kind="child", driver=build["driver"], cpu=cpu, case=case, mode=mode, side=side,
-                pair=pair, order=order, argv=[build["driver"]["path"], *SELECTOR], env=env)
+    return dict(kind="child", driver=build["driver"], cpu=cpu, case=case, mode=mode, phase=phase,
+                side=side, pair=pair, order=order, argv=[build["driver"]["path"], *SELECTOR], env=env)
 
 
-def run_child(build, cpu, case, mode, side, pair=None, order=None, *, cold=True):
+def run_child(build, cpu, case, mode, phase, side, pair=None, order=None):
     check_source(build, (case,))
-    row = child_fields(build, cpu, case, mode, side, pair, order, cold)
+    row = child_fields(build, cpu, case, mode, phase, side, pair, order)
     env = {k: v for k, v in os.environ.items() if not k.startswith("M0_")}
     env.update(row["env"])
     row.update(exit=None, stdout="", stderr="")
@@ -177,7 +201,7 @@ def run_child(build, cpu, case, mode, side, pair=None, order=None, *, cold=True)
         child = subprocess.run(row["argv"], env=env, capture_output=True, text=True,
                                encoding="utf-8", errors="backslashreplace", timeout=900)
         row.update(exit=child.returncode, stdout=child.stdout, stderr=child.stderr)
-        row["stages"] = parse_child(row, case, mode, cold)
+        row["stages"], row["warm_status"] = parse_child(row, case, mode, cold=phase == "first")
     except subprocess.TimeoutExpired as error:
         row.update(timeout_seconds=error.timeout,
                    stdout=(error.stdout or b"").decode(errors="backslashreplace"),
@@ -189,7 +213,7 @@ def run_child(build, cpu, case, mode, side, pair=None, order=None, *, cold=True)
     finally:
         emit(row)
         check_source(build, (case,))
-    return row["stages"][2]["cpu_ns"]
+    return row
 
 
 def schedule():
@@ -200,13 +224,17 @@ def schedule():
             yield side, pair, order
 
 
-def summarize(case, mode, samples, aa):
+def summarize(case, mode, phase, samples, aa):
     ratios = {"AB": [], "BA": []}
+    absolute = {"A": [], "B": []}
     for order, (first, second) in zip(ORDERS, zip(samples[2::2], samples[3::2]), strict=True):
-        ratios[order].append(Fraction(second, first) if order == "AB" else Fraction(first, second))
+        a, b = (first, second) if order == "AB" else (second, first)
+        absolute["A"].append(float(a))
+        absolute["B"].append(float(b))
+        ratios[order].append(b / a)
     values = ratios["AB"] + ratios["BA"]
     epsilon = max(abs(value - 1) for value in values) if aa else None
-    return dict(kind="summary", case=case, mode=mode, pairs=len(ORDERS),
+    return dict(kind="summary", case=case, mode=mode, phase=phase, pairs=len(ORDERS), cpu_ns=absolute,
                 ratios={order: list(map(float, group)) for order, group in ratios.items()},
                 median=float(statistics.median(values)), minimum=float(min(values)), maximum=float(max(values)),
                 epsilon=None if epsilon is None else float(epsilon)), epsilon
@@ -231,12 +259,12 @@ def selections(items, allowed):
     return unique(items)
 
 
-def run_header(run, cpu, cases, modes, baseline):
+def run_header(run, cpu, cases, modes, phase, baseline):
     return dict(kind="run", schema=SCHEMA, run=run, affinity=[cpu], cases=cases, modes=modes,
-                baseline=baseline)
+                phase=phase, baseline=baseline)
 
 
-def verify_aa(path, side_name, build, cpu, cases, mode):
+def verify_aa(path, side_name, build, cpu, cases, mode, phase):
     try:
         with path.open(encoding="utf-8") as stream:
             rows = [json.loads(line, object_pairs_hook=object_fields) for line in stream]
@@ -246,6 +274,7 @@ def verify_aa(path, side_name, build, cpu, cases, mode):
         require(header.get("kind") == "run" and header.get("run") == "aa"
                 and same_record(header.get("schema"), SCHEMA), "expected a current A/A receipt header")
         require(same_record(header.get("affinity"), [cpu]), "CPU affinity mismatch")
+        require(header.get("phase") == phase, "phase mismatch")
         aa_cases = selections(header.get("cases"), EXPECTED)
         aa_modes = selections(header.get("modes"), MODES)
         for case in cases:
@@ -254,7 +283,7 @@ def verify_aa(path, side_name, build, cpu, cases, mode):
         selected_source = dict(aa_source, fixtures={case: aa_source["fixtures"][case] for case in cases})
         require(same_record(build, selected_source) and
                 same_record(header.get("baseline"), aa_source), "source identity mismatch")
-        expected_header = run_header("aa", cpu, aa_cases, aa_modes, aa_source)
+        expected_header = run_header("aa", cpu, aa_cases, aa_modes, phase, aa_source)
         require(same_record(header, expected_header), "invalid A/A receipt header")
         positions = list(schedule())
         require(len(rows) == 2 + len(aa_cases) * len(aa_modes) * (len(positions) + 1),
@@ -267,30 +296,34 @@ def verify_aa(path, side_name, build, cpu, cases, mode):
                 samples = []
                 for side, pair, order in positions:
                     row = next(records)
-                    expected = child_fields(aa_source, cpu, case, aa_mode, side, pair, order, True)
+                    expected = child_fields(aa_source, cpu, case, aa_mode, phase, side, pair, order)
                     require(same_record({key: row.get(key) for key in expected}, expected),
                             f"child schedule or identity mismatch for {case}/{aa_mode}")
-                    stages = parse_child(row, case, aa_mode, cold=True)
+                    stages, status = parse_child(row, case, aa_mode, cold=phase == "first")
                     require(same_record(row, dict(expected, exit=0, stdout=row["stdout"],
-                                                  stderr=row["stderr"], stages=stages)), "invalid child stage record")
-                    samples.append(stages[2]["cpu_ns"])
-                summary, epsilon = summarize(case, aa_mode, samples, aa=True)
+                                                  stderr=row["stderr"], stages=stages, warm_status=status)),
+                            "invalid child stage record")
+                    samples.append(sample_cpu_ns(stages, status, phase))
+                summary, epsilon = summarize(case, aa_mode, phase, samples, aa=True)
                 require(epsilon is not None and epsilon <= LIMIT, f"A/A noise exceeds 10% for {case}/{aa_mode}")
                 require(same_record(next(records), summary), f"invalid summary for {case}/{aa_mode}")
                 if case in cases and aa_mode == mode:
                     selected[case] = summary["epsilon"]
         check_source(aa_source, aa_cases)
-        return dict(path=str(path), epsilon=selected)
+        return dict(path=str(path), phase=phase, epsilon=selected)
     except (KeyError, ValueError, TypeError, OSError, OverflowError, RecursionError) as error:
         raise ValueError(f"A/A {side_name}: {error}") from error
 
 
-def pairs(builds, cpu, case, mode):
+def pairs(builds, cpu, case, mode, phase):
     for build in builds.values():
         check_source(build, (case,))
     try:
-        return [run_child(builds[side], cpu, case, mode, side, pair, order)
-                for side, pair, order in schedule()]
+        samples = []
+        for side, pair, order in schedule():
+            row = run_child(builds[side], cpu, case, mode, phase, side, pair, order)
+            samples.append(sample_cpu_ns(row["stages"], row["warm_status"], phase))
+        return samples
     finally:
         for build in builds.values():
             check_source(build, (case,))
@@ -307,6 +340,7 @@ def main():
     parser.add_argument("--fixture-root", required=True, type=Path)
     parser.add_argument("--cpu", required=True, type=int)
     parser.add_argument("--run", required=True, choices=("aa", "ab", "reuse"))
+    parser.add_argument("--phase", required=True, choices=PHASES)
     parser.add_argument("--case", action="append", choices=EXPECTED)
     parser.add_argument("--mode", action="append", choices=MODES)
     parser.add_argument("--candidate-driver", type=Path)
@@ -318,6 +352,7 @@ def main():
         require(args.cpu in os.sched_getaffinity(0), "CPU outside current affinity")
         require(not (os.environ.get("LD_PRELOAD") or os.environ.get("LD_AUDIT")),
                 "timing process must not use loader instrumentation")
+        require(args.run != "reuse" or args.phase == "warm", "reuse requires --phase warm")
         cases = unique(args.case or list(EXPECTED))
         if args.run == "ab":
             require(all((args.candidate_driver, args.candidate_fixture_root, args.aa_baseline, args.aa_candidate)),
@@ -330,7 +365,7 @@ def main():
         baseline = source(args.driver.resolve(strict=True), args.fixture_root.resolve(strict=True), cases)
         builds = {"A": baseline, "B": baseline}
         aa_a, aa_b = {}, {}
-        header = run_header(args.run, args.cpu, cases, modes, baseline)
+        header = run_header(args.run, args.cpu, cases, modes, args.phase, baseline)
         if args.run == "ab":
             candidate = source(args.candidate_driver.resolve(strict=True),
                                args.candidate_fixture_root.resolve(strict=True), cases)
@@ -339,8 +374,8 @@ def main():
                     "AB requires distinct driver artifacts")
             for case in cases:
                 require(baseline["fixtures"][case] == candidate["fixtures"][case], f"fixture bytes differ for {case}")
-            aa_a = verify_aa(args.aa_baseline.absolute(), "baseline", baseline, args.cpu, cases, modes[0])
-            aa_b = verify_aa(args.aa_candidate.absolute(), "candidate", candidate, args.cpu, cases, modes[0])
+            aa_a = verify_aa(args.aa_baseline.absolute(), "baseline", baseline, args.cpu, cases, modes[0], args.phase)
+            aa_b = verify_aa(args.aa_candidate.absolute(), "candidate", candidate, args.cpu, cases, modes[0], args.phase)
             builds["B"] = candidate
             header.update(candidate=candidate, aa_baseline=aa_a, aa_candidate=aa_b)
         elif args.run == "reuse":
@@ -354,10 +389,10 @@ def main():
         for case in cases:
             for mode in modes:
                 if args.run == "reuse":
-                    run_child(baseline, args.cpu, case, mode, "A", cold=False)
+                    run_child(baseline, args.cpu, case, mode, args.phase, "A")
                     continue
-                samples = pairs(builds, args.cpu, case, mode)
-                summary, epsilon = summarize(case, mode, samples, aa=args.run == "aa")
+                samples = pairs(builds, args.cpu, case, mode, args.phase)
+                summary, epsilon = summarize(case, mode, args.phase, samples, aa=args.run == "aa")
                 if epsilon is not None:
                     qualified &= epsilon <= LIMIT
                 else:

@@ -87,6 +87,7 @@ struct Counters {
     attempts: usize,
     traces: usize,
     compile_ns: u64,
+    region_compile_ns: u64,
     native: u64,
 }
 
@@ -105,6 +106,10 @@ impl Counters {
                 .compile_ns
                 .checked_sub(previous.compile_ns)
                 .expect("compile ns regressed"),
+            region_compile_ns: self
+                .region_compile_ns
+                .checked_sub(previous.region_compile_ns)
+                .expect("region compile ns regressed"),
             native: self
                 .native
                 .checked_sub(previous.native)
@@ -113,8 +118,28 @@ impl Counters {
     }
 
     fn adapted(self) -> bool {
-        self.attempts != 0 || self.traces != 0 || self.compile_ns != 0
+        self.attempts != 0
+            || self.traces != 0
+            || self.compile_ns != 0
+            || self.region_compile_ns != 0
     }
+}
+
+#[cfg(test)]
+#[test]
+fn region_only_compile_delta_is_adaptive() {
+    let previous = Counters {
+        region_compile_ns: 11,
+        ..Counters::default()
+    };
+    let current = Counters {
+        region_compile_ns: 14,
+        ..previous
+    };
+    let delta = current.increment(previous);
+    assert_eq!(delta.region_compile_ns, 3);
+    assert!(delta.adapted(), "region-only compilation is adaptive");
+    assert!(!current.increment(current).adapted());
 }
 
 fn pass(
@@ -134,6 +159,7 @@ fn pass(
         attempts: snapshot.attempts.len(),
         traces: snapshot.traces.len(),
         compile_ns: guest.jit_native_compile_time_ns(),
+        region_compile_ns: guest.jit_native_region_compile_time_ns(),
         native: guest.jit_native_exec_count(),
     };
     let delta = counts.increment(previous);
@@ -162,17 +188,19 @@ fn pass(
         cpu,
         wall,
         format_args!(
-            "result={expected}\tclass={class}\tenabled_before={}\tenabled_after={}\tthreshold={}\tattempts={}\ttraces={}\tcompile_ns={}\tnative={}\tattempts_delta={}\ttraces_delta={}\tcompile_ns_delta={}\tnative_delta={}\texits={}\tloopbacks={}\tfirst_rejection={rejection:?}",
+            "result={expected}\tclass={class}\tenabled_before={}\tenabled_after={}\tthreshold={}\tattempts={}\ttraces={}\tcompile_ns={}\tregion_compile_ns={}\tnative={}\tattempts_delta={}\ttraces_delta={}\tcompile_ns_delta={}\tregion_compile_ns_delta={}\tnative_delta={}\texits={}\tloopbacks={}\tfirst_rejection={rejection:?}",
             before.enabled,
             after.enabled,
             before.hot_loop_threshold,
             counts.attempts,
             counts.traces,
             counts.compile_ns,
+            counts.region_compile_ns,
             counts.native,
             delta.attempts,
             delta.traces,
             delta.compile_ns,
+            delta.region_compile_ns,
             delta.native,
             snapshot.metrics.trace_exit_count,
             snapshot.metrics.native_loop_back_count,
