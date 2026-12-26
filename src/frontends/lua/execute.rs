@@ -6865,7 +6865,7 @@ impl<'a> Lowerer<'a> {
         outcome: LocalSlot,
         line: u32,
     ) -> Result<Vec<CoreStmt>, ParseError> {
-        // Both paths share the same in-place heap sort.
+        // Both comparator choices share the same precheck and in-place heap sort.
         // The default path uses the shared `<` closure stored in this builtin's
         // environment cell 0, so applicable `__lt` callbacks are ordinary guest
         // calls with the original error identity; an explicit comparator uses the
@@ -6947,6 +6947,20 @@ impl<'a> Lowerer<'a> {
                 Ok(assign(discard, write, line))
             })
             .collect()
+    }
+
+    fn table_sort_close_pair(
+        &mut self,
+        pair: [(LocalSlot, LocalSlot); 2],
+        discard: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        let mut out = Vec::new();
+        for (key, value) in pair.into_iter().rev() {
+            out.extend(self.close_value_stmt(discard, value, line)?);
+            out.extend(self.close_value_stmt(discard, key, line)?);
+        }
+        Ok(out)
     }
 
     fn table_sort_custom_body(
@@ -7067,6 +7081,122 @@ impl<'a> Lowerer<'a> {
             bool_local(failed, CoreExpr::Bool(false)),
         ]);
 
+        let cmp_pack = self.alloc("$sort_cpack")?;
+        let cmp_c = self.alloc("$sort_cc")?;
+        let cmp_res = self.alloc("$sort_cres")?;
+        let truth = self.alloc("$sort_truth")?;
+        let compare_pair = |lower: &mut Self,
+                            pair: [(LocalSlot, LocalSlot); 2],
+                            on_success: Vec<CoreStmt>,
+                            out: &mut Vec<CoreStmt>|
+         -> Result<(), ParseError> {
+            let [(_, lhs), (_, rhs)] = pair;
+            // The two carriers retain the values across calls (including GC and
+            // nested sort). Table access itself never borrows the heap across a call.
+            let new_cp = lower.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
+            out.push(lower.let_typed(cmp_pack, call_runtime::pack_type(), new_cp, line));
+            let push_a = lower.host_call(
+                call_runtime::PACK_PUSH,
+                vec![var(cmp_pack), var(lhs)],
+                &[call_runtime::pack_type(), value_schema()],
+                line,
+            )?;
+            out.push(assign(discard, push_a, line));
+            let push_b = lower.host_call(
+                call_runtime::PACK_PUSH,
+                vec![var(cmp_pack), var(rhs)],
+                &[call_runtime::pack_type(), value_schema()],
+                line,
+            )?;
+            out.push(assign(discard, push_b, line));
+            let push_r = lower.host_call(
+                call_runtime::PUSH_RECEIVER,
+                vec![var(cmp_pack), var(comp)],
+                &[call_runtime::pack_type(), value_schema()],
+                line,
+            )?;
+            out.push(assign(discard, push_r, line));
+            out.push(CoreStmt::Let {
+                index: cmp_c,
+                declared_schema: Some(call_runtime::completion_type()),
+                expr: CoreExpr::LocalCall(
+                    loaded,
+                    Vec::new(),
+                    vec![var(call_env), var(cmp_pack)],
+                    None,
+                ),
+                line,
+            });
+            out.extend(lower.close_pack_stmt(discard, cmp_pack, line)?);
+            let cmp_ok = lower.host_call(
+                call_runtime::IS_OK,
+                vec![var(cmp_c)],
+                &[call_runtime::completion_type()],
+                line,
+            )?;
+            let first_cmp = lower.host_call(
+                call_runtime::FIRST,
+                vec![var(cmp_c)],
+                &[call_runtime::completion_type()],
+                line,
+            )?;
+            let mut cmp_good = vec![lower.let_typed(cmp_res, value_schema(), first_cmp, line)];
+            cmp_good.extend(lower.close_completion_stmt(discard, cmp_c, line)?);
+            let is_less = lower.host_call(
+                value_carrier::TRUTHY,
+                vec![var(cmp_res)],
+                &[value_schema()],
+                line,
+            )?;
+            cmp_good.push(bool_local(truth, is_less));
+            cmp_good.extend(lower.close_value_stmt(discard, cmp_res, line)?);
+            cmp_good.extend(on_success);
+            let mut cmp_bad = lower.swap_completion(discard, outcome, var(cmp_c), line)?;
+            cmp_bad.push(assign(failed, CoreExpr::Bool(true), line));
+            cmp_bad.push(assign(done, CoreExpr::Bool(true), line));
+            out.push(CoreStmt::IfElse {
+                condition: cmp_ok,
+                then_branch: cmp_good,
+                else_branch: cmp_bad,
+                line,
+            });
+            out.extend(lower.table_sort_close_pair(pair, discard, line)?);
+            Ok(())
+        };
+
+        // A nondecreasing sequence has no adjacent pair with next < previous.
+        // Stop at the first inversion without writing the table; the heap then
+        // takes over with the original bounds. `done` also stops on a guest error.
+        let scan = self.alloc("$sort_scan")?;
+        run_sort.extend([
+            int_local(scan, int(1)),
+            bool_local(done, CoreExpr::Bool(false)),
+        ]);
+        let next = || CoreExpr::Add(Box::new(var(scan)), Box::new(int(1)));
+        let mut precheck = Vec::new();
+        let adjacent = self.table_sort_load_pair(
+            list,
+            "sort_precheck",
+            [next(), var(scan)],
+            &mut precheck,
+            line,
+        )?;
+        compare_pair(
+            self,
+            adjacent,
+            vec![assign(done, var(truth), line)],
+            &mut precheck,
+        )?;
+        precheck.push(assign(scan, next(), line));
+        run_sort.push(CoreStmt::While {
+            condition: and(
+                CoreExpr::Lt(Box::new(var(scan)), Box::new(var(end))),
+                not(var(done)),
+            ),
+            body: precheck,
+            line,
+        });
+
         let mut extract = Vec::new();
         let ends = self.table_sort_load_pair(
             list,
@@ -7076,10 +7206,7 @@ impl<'a> Lowerer<'a> {
             line,
         )?;
         extract.extend(self.table_sort_swap_pair(list, ends, discard, line)?);
-        for (key, value) in ends.into_iter().rev() {
-            extract.extend(self.close_value_stmt(discard, value, line)?);
-            extract.extend(self.close_value_stmt(discard, key, line)?);
-        }
+        extract.extend(self.table_sort_close_pair(ends, discard, line)?);
         extract.push(assign(
             end,
             CoreExpr::Sub(Box::new(var(end)), Box::new(int(1))),
@@ -7144,69 +7271,10 @@ impl<'a> Lowerer<'a> {
             &mut inner_body,
             line,
         )?;
-        let [(_, lhs), (_, rhs)] = pair;
-        let cmp_pack = self.alloc("$sort_cpack")?;
-        let cmp_c = self.alloc("$sort_cc")?;
-        let cmp_res = self.alloc("$sort_cres")?;
-        // The two carriers retain the values across calls (including GC and
-        // nested sort). Table access itself never borrows the heap across a call.
-        let new_cp = self.host_call(call_runtime::PACK_NEW, Vec::new(), &[], line)?;
-        inner_body.push(self.let_typed(cmp_pack, call_runtime::pack_type(), new_cp, line));
-        let push_a = self.host_call(
-            call_runtime::PACK_PUSH,
-            vec![var(cmp_pack), var(lhs)],
-            &[call_runtime::pack_type(), value_schema()],
-            line,
-        )?;
-        inner_body.push(assign(discard, push_a, line));
-        let push_b = self.host_call(
-            call_runtime::PACK_PUSH,
-            vec![var(cmp_pack), var(rhs)],
-            &[call_runtime::pack_type(), value_schema()],
-            line,
-        )?;
-        inner_body.push(assign(discard, push_b, line));
-        let push_r = self.host_call(
-            call_runtime::PUSH_RECEIVER,
-            vec![var(cmp_pack), var(comp)],
-            &[call_runtime::pack_type(), value_schema()],
-            line,
-        )?;
-        inner_body.push(assign(discard, push_r, line));
-        inner_body.push(CoreStmt::Let {
-            index: cmp_c,
-            declared_schema: Some(call_runtime::completion_type()),
-            expr: CoreExpr::LocalCall(loaded, Vec::new(), vec![var(call_env), var(cmp_pack)], None),
-            line,
-        });
-        inner_body.extend(self.close_pack_stmt(discard, cmp_pack, line)?);
-        let cmp_ok = self.host_call(
-            call_runtime::IS_OK,
-            vec![var(cmp_c)],
-            &[call_runtime::completion_type()],
-            line,
-        )?;
-        let first_cmp = self.host_call(
-            call_runtime::FIRST,
-            vec![var(cmp_c)],
-            &[call_runtime::completion_type()],
-            line,
-        )?;
-        let mut cmp_good = vec![self.let_typed(cmp_res, value_schema(), first_cmp, line)];
-        cmp_good.extend(self.close_completion_stmt(discard, cmp_c, line)?);
-        let is_less = self.host_call(
-            value_carrier::TRUTHY,
-            vec![var(cmp_res)],
-            &[value_schema()],
-            line,
-        )?;
         let mut advance = self.table_sort_swap_pair(list, pair, discard, line)?;
         advance.push(assign(root, var(child), line));
         advance.push(assign(fresh_level, CoreExpr::Bool(true), line));
-        let truth = self.alloc("$sort_truth")?;
-        cmp_good.push(bool_local(truth, is_less));
-        cmp_good.extend(self.close_value_stmt(discard, cmp_res, line)?);
-        cmp_good.push(CoreStmt::IfElse {
+        let sift = CoreStmt::IfElse {
             condition: var(compare_children),
             then_branch: vec![
                 CoreStmt::IfElse {
@@ -7224,20 +7292,8 @@ impl<'a> Lowerer<'a> {
                 line,
             }],
             line,
-        });
-        let mut cmp_bad = self.swap_completion(discard, outcome, var(cmp_c), line)?;
-        cmp_bad.push(assign(failed, CoreExpr::Bool(true), line));
-        cmp_bad.push(assign(done, CoreExpr::Bool(true), line));
-        inner_body.push(CoreStmt::IfElse {
-            condition: cmp_ok,
-            then_branch: cmp_good,
-            else_branch: cmp_bad,
-            line,
-        });
-        for (key, value) in pair.into_iter().rev() {
-            inner_body.extend(self.close_value_stmt(discard, value, line)?);
-            inner_body.extend(self.close_value_stmt(discard, key, line)?);
-        }
+        };
+        compare_pair(self, pair, vec![sift], &mut inner_body)?;
         outer_body.push(CoreStmt::While {
             condition: and(
                 not(CoreExpr::Gt(
@@ -7249,12 +7305,17 @@ impl<'a> Lowerer<'a> {
             body: inner_body,
             line,
         });
-        run_sort.push(CoreStmt::While {
-            condition: and(
-                CoreExpr::Gt(Box::new(var(end)), Box::new(int(1))),
-                not(var(failed)),
-            ),
-            body: outer_body,
+        run_sort.push(CoreStmt::IfElse {
+            condition: and(var(done), not(var(failed))),
+            then_branch: vec![CoreStmt::While {
+                condition: and(
+                    CoreExpr::Gt(Box::new(var(end)), Box::new(int(1))),
+                    not(var(failed)),
+                ),
+                body: outer_body,
+                line,
+            }],
+            else_branch: Vec::new(),
             line,
         });
         run_sort.extend(self.close_env_stmt(discard, call_env, line)?);

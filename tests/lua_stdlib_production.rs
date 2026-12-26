@@ -495,9 +495,17 @@ fn table_sort_original_record_comparison_budget() {
 fn table_sort_record_identity_order_and_comparison_growth() {
     let mut over_budget = Vec::new();
     for n in [100_usize, 200, 400] {
-        for order in ["original", "ascending", "descending", "duplicates"] {
+        for order in [
+            "original",
+            "ascending",
+            "descending",
+            "duplicates",
+            "ordered_ties",
+        ] {
             let mut ids: Vec<_> = (1..=n).collect();
-            if matches!(order, "ascending" | "descending") {
+            if order == "ordered_ties" {
+                ids.sort_by_key(|&i| std::cmp::Reverse(i % 5));
+            } else if matches!(order, "ascending" | "descending") {
                 ids.sort_unstable_by_key(|&i| (std::cmp::Reverse(i % 17), i * 7919 % 1000));
                 if order == "descending" {
                     ids.reverse();
@@ -540,7 +548,10 @@ return permutation and next(live) == nil, ordered, count
 "#
             .replace("@N@", &n.to_string())
             .replace("@IDS@", &ids)
-            .replace("@DUPLICATES@", &(order == "duplicates").to_string());
+            .replace(
+                "@DUPLICATES@",
+                &matches!(order, "duplicates" | "ordered_ties").to_string(),
+            );
             let actual = values("record_sort.lua", &source);
             let [Value::Bool(true), Value::Bool(true), Value::Float(count)] = actual.as_slice()
             else {
@@ -548,9 +559,16 @@ return permutation and next(live) == nil, ordered, count
             };
             // At most two comparisons per level of a sift, at most n sifts plus
             // a linear bottom-up heap build. A loose structural bound, not a clock.
-            let budget = n * (2 * n.ilog2() as usize + 2);
+            let sorted = matches!(order, "ascending" | "ordered_ties");
+            let budget = if sorted {
+                n - 1
+            } else {
+                n * (2 * n.ilog2() as usize + 2)
+            };
             println!("I1 {order} n={n} comparisons={count} budget={budget}");
-            if !(1.0..=budget as f64).contains(count) {
+            if (sorted && *count != budget as f64)
+                || (!sorted && !(1.0..=budget as f64).contains(count))
+            {
                 over_budget.push((order, n, *count, budget));
             }
         }
@@ -558,6 +576,73 @@ return permutation and next(live) == nil, ordered, count
     assert!(
         over_budget.is_empty(),
         "comparison budgets exceeded (order, n, actual, budget): {over_budget:?}"
+    );
+}
+
+#[test]
+fn table_sort_first_inversion_enters_heap_immediately() {
+    let actual = values(
+        "sort-first-inversion.lua",
+        r#"
+local t = {2, 1, 4, 3}
+local calls, first, second = 0, 0, 0
+table.sort(t, function(a, b)
+    calls = calls + 1
+    if calls == 1 then first = a * 10 + b end
+    if calls == 2 then second = a * 10 + b end
+    if a < b then return 0, false end
+    return nil, true
+end)
+return first, second, table.concat(t, ',')
+"#,
+    );
+    // The first adjacent pair is (1, 2); the original heap's first pair is
+    // (1, 3). Continuing the precheck would compare (4, 1) instead.
+    assert_eq!(
+        actual,
+        vec![
+            Value::Float(12.0),
+            Value::Float(13.0),
+            Value::bytes(b"1,2,3,4".to_vec())
+        ]
+    );
+}
+
+#[test]
+fn table_sort_precheck_error_keeps_identity_and_allows_reentry() {
+    let actual = values(
+        "sort-precheck-error.lua",
+        r#"
+local a, b, c = {k=1}, {k=2}, {k=3}
+local t, sentinel = {a, b, c}, {}
+local calls = 0
+local function cmp(x, y)
+    calls = calls + 1
+    local inner = {3, 1, 2}
+    table.sort(inner)
+    collectgarbage('collect')
+    assert(table.concat(inner, ',') == '1,2,3')
+    if calls == 2 then error(sentinel, 0) end
+    return x.k < y.k
+end
+local ok, err = pcall(table.sort, t, cmp)
+local stopped = calls == 2
+collectgarbage('collect')
+local unchanged = rawequal(t[1], a) and rawequal(t[2], b) and rawequal(t[3], c)
+local before = calls
+table.sort(t, cmp)
+return not ok, rawequal(err, sentinel), stopped, unchanged, calls - before
+"#,
+    );
+    assert_eq!(
+        actual,
+        vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Float(2.0)
+        ]
     );
 }
 
