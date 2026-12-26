@@ -245,8 +245,10 @@ fn t15_two_hundred_twenty_five_bindings_disable_seeding() {
 
 #[test]
 fn t16_a_fragment_adds_no_rows() {
+    // The fragment names globalThis and a gated builtin, so its own seeding
+    // gate would be true; the parent-write is visible as a duplicate Math row.
     assert_guest_bool_eval(
-        "var a=Object.keys(globalThis).length;Math.abs(-1);(1,eval)('1');Object.keys(globalThis).length===a",
+        "var a=Object.keys(globalThis).length;Math.abs(-1);(1,eval)('globalThis;Math.abs(-1);1');Object.keys(globalThis).length===a && globalThis.hasOwnProperty('Math')",
         true,
     );
 }
