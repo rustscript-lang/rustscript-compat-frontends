@@ -1,74 +1,88 @@
-# ES5 first-class global object / `globalThis` — minimal frontend slice
+# ES5 first-class global object / `globalThis` — minimal frontend slice (rev 2)
 
-Status: **design spike, revision 1.** Read-only with respect to `src/`, `tests/` and `Cargo.*`: the only
-file this task adds is this one. One CLI probe was executed against a build of this exact tree (§13);
-no test suite was run.
+Status: **design spike, revision 2.** Read-only with respect to `src/`, `tests/` and `Cargo.*`: the only
+file this task touches is this one. Revision 2 answers a five-point review of revision 1 (§15 maps each
+blocker to its fix) by *narrowing the slice*, not by adding prose. No new code, no new demand, no new
+root.
 
 | Tree | Identity | Cited as |
 |---|---|---|
-| Frontend | `worktrees/integration-es5-api` @ **077b3d2** (`integration/es5-api-20261219`) | **FE** |
-| Oracle | `mquickjs-reference/pinned-6d4d7eb6` — `mqjs_stdlib.c`, `mquickjs.c`, `mquickjs_priv.h` (source present on this host) | **PIN** |
-| Probe | `debug/pd-vm-compat-run` built from FE @ 077b3d2 into `targets/gobj-design-20261226` | **B** |
+| Frontend | `worktrees/gobj-design-2-20261226` @ **a300501** (`subagent/es5-global-object-design-20261226`) | **FE** |
+| Oracle | `mquickjs-reference/pinned-6d4d7eb6` — `mquickjs.c`, `mqjs_stdlib.c` (source present on this host) | **PIN** |
 | Parser | `swc_ecma_parser-46.0.0` | **SWC** |
 
-Markers: **[V]** read-verified in the tree; **[P]** read out of the pinned C sources; **[B]** measured with
-the probe binary described in §13; **[S]** needs a build/test run to certify.
+Markers: **[V]** read-verified in the tree at a300501; **[P]** read out of the pinned C source;
+**[B]** measured with a probe binary; **[S]** certified by a test run recorded in this file; **[T]**
+existing-suite baseline run recorded in §13.2.
+
+**Revision-2 rule.** Every claim below either carries an anchor that was re-read at a300501 after the
+review, or is marked as an open measurement. Revision 1 contained four anchors that were wrong or
+unfalsifiable (the `delete` pin cite, the "fragment is never reachable" claim, the seeding order claim,
+the request-cell claim). They are corrected in place and listed in §15, not silently dropped.
 
 ---
 
-## 0. Verdict up front
+## 0. Verdict up front (corrected)
 
-1. **The plan row's premise is stale, and one half of it is simply wrong at this HEAD.**
-   `.hermes/plans/2026-10-16_084508-es5-frontend-only.md:202` says *"无一等 global object，`globalThis`
-   实测 `unknown local`"*, and `:1253` repeats *"本仓没有一等 global object … `globalThis` 实测报
-   `unknown local`"*. At 077b3d2 a **demand-gated first-class `globalThis` object exists and runs**:
-   FE `src/javascript/prelude/intrinsics.rs:1735` (`global_this_root`), `:3223-3245` (a `KIND_OBJECT`
-   allocation inside the intrinsic bootstrap, `proto = Object.prototype`), `:3392-3425` (its
-   self-reference row, attributes `(true,true,true)`), FE `src/javascript/reference.rs:3942`
-   (`global_this_object_value`), and two committed suites — `tests/javascript_es5_global_this_tests.rs`
-   (9 tests) and `tests/javascript_es5_global_object_tests.rs` (25 tests). Measured **[B]**:
-   `typeof globalThis === "object"` (§13 M1). The claim that a promotion could rest on this probe is
-   explicitly *not* made: §13 records what was and was not measured.
-2. **What the plan row is *still* right about.** Global names are compile-time resolved: a bare name is
-   either a script binding slot, a shared-environment entry, or a `NameHit::Builtin*` branch
-   (FE `reference.rs:95-608`). The `globalThis` object is a **facade**, not the storage:
-   * its own rows exist only for `globalThis` itself, for script-scope `var`/`function` names
-     (FE `reference.rs:4030` `seed_global_property`, emitted from `instantiate`, FE `:2605-2609`), and
-     for globals the source *statically wrote* (FE `:3958` `emit_global_property_put`);
-   * a static `globalThis.<name>` read is lowered **away from the object** to the bare-name expression
-     (FE `:1325-1365`), a static write is routed into the binding and *then* mirrored into a row
-     (FE `:4171`, `:4373`), and `for (var k in globalThis)` is a **compile-time unroll** of
-     `PINNED_GLOBAL_KEYS`+script names (FE `:1546-1600`).
-   So the object is *reachable and identity-correct*, but it is not the record in which global
-   variables live.
-3. **The architecture-level part of `API:globalThis` (= D) is property identity, not the object's
-   existence.** In the pin a global `var`/property pair is **one cell**: `JS_DefinePropertyInternal`
-   gives every property of `ctx->global_obj` the `JS_PROP_VARREF` type (PIN `mquickjs.c:3123-3140`),
-   `add_global_var` (PIN `:3121-3141`) hands closures that same cell, `OP_get_var_ref`/`OP_put_var_ref`
-   read/write it (PIN `:5799-5840`), and `delete` detaches it (PIN `:5661-5663`, `:5808`, `:5834`) so
-   the property disappears while the variable keeps its value. Our frontend has slot storage **plus**
-   mirrored rows, so writes through *untracked* receivers (a parameter, a derived value) change one
-   and not the other. No object row set fixes that; only one shared cell does.
-4. **Therefore the defensible minimum is not "build a global object" but "make the object's
-   own-property surface match the globals the frontend actually installs".** That is slice **S1**
-   (§5): seed one own row per installed global name at script prologue, from the *same* expression the
-   bare name yields, and raise the bootstrap row capacity. It changes observable answers
-   (`Object.keys(globalThis)`, `hasOwnProperty`, `'x' in globalThis`, `Object.keys(alias)`), costs
-   **three frontend edits** (one demand gate, one seeding loop, one capacity formula) and needs
-   **zero Core deltas**. Its price is explicit: a program that mentions `globalThis` now installs the
-   32-name realm-internal intrinsic set, because a row can only hold a value whose root the realm
-   actually built (§5.1); the pin pays that price for *every* program.
-5. **`S1` moves `LANG:global_object` (M) to a *limited P* over a closed enumerated domain and leaves
-   `API:globalThis` at D.** The distinction is stated in §10 and is the whole point of this document:
-   after S1 the object answers *membership and identity* like the pin, while *storage identity*
-   (dynamic-key writes, untracked receivers, eval-created vars, demand-gated globals) stays open.
-   S2/S3 in §5.3-§5.4 are the shapes that would close it, and S3 is the one that is genuinely
-   architecture-level.
-6. **Zero Core deltas, mandatory and optional (0/0).** The object, its rows, its permanent root, the
-   reserve/grow path, the property helpers and the row seeding are all *guest-side* frontend IR
-   (FE `prelude/intrinsics.rs`, `prelude/object.rs`, `reference.rs`). Core already executes this
-   bootstrap today; S1 adds statements to a function Core already runs. No new host import, no new
-   `Value`/`Map` payload, no new root entry in `RootLayout`, no change to `VmError`, frames, or bytecode.
+1. **The plan row's premise is stale.** `.hermes/plans/2026-10-16_084508-es5-frontend-only.md:202` and
+   `:1253` say *"`globalThis` 实测 `unknown local`"*. At a300501 a demand-gated first-class `globalThis`
+   object exists and runs: FE `prelude/intrinsics.rs:1735` (`global_this_root`), `:3392-3421` (a
+   `KIND_OBJECT` allocation inside the intrinsic bootstrap, `proto = objects[0] = Object.prototype`,
+   plus the self row), FE `reference.rs:3942-3956` (`global_this_object_value`), and two committed
+   suites — `tests/javascript_es5_global_this_tests.rs` (9 tests) and
+   `tests/javascript_es5_global_object_tests.rs` (25 tests). Measured **[B]** in rev 1 (§13 M1):
+   `typeof globalThis === "object"`; a targeted baseline run at a300501 is in §13.2 **[T]**.
+2. **Revision 1's `S1a` (a `demand_installed_globals` gate) is withdrawn.** It was not a widening, it
+   was a *demand change*, and it breaks committed behaviour three ways:
+   * `tests/javascript_es5_global_object_tests.rs:144-158` asserts `typeof globalThis.EvalError ===
+     'undefined'` (and the same for `ReferenceError`, `SyntaxError`, `URIError`, `InternalError`) for a
+     source that never names them. Demanding all five optional errors makes that false.
+   * `:394-424` asserts that a **reassigned** `globalThis` alias installs neither
+     `__compat_es5_numeric_call` nor the shared global environment. `numeric_globals |= 0b1111`
+     installs `__compat_es5_numeric_call` unconditionally.
+   * Demanding `OptionalError::Internal` flips `split_fallback_private_proto_live`
+     (FE `intrinsics.rs:1769-1771`, `= string_split_selected && !Internal.is_selected`) for every
+     source that also selects string `split`, which moves
+     `split_fallback_proto_root`/`constructor_root`/`template_root` (`:1784-1812`), the split request
+     cells/nodes (`:1904-1931`) and the permanent-frame tail (`:1834-1843`), and changes the caught
+     `InternalError` shape that `tests/javascript_es5_regexp_tests.rs:2995-3043` pins (private
+     prototype: no own `name`, own `constructor` on the prototype). **Five frontend suites, not two.**
+3. **What revision 2 proposes (`S1n`, §5).** Seed one own row per global name *the program already
+   installed* — never a name whose root this realm did not build — plus one row per script binding,
+   behind `global_this_used` and behind an explicit fragment exclusion. `S1n` creates **no demand, no
+   root, no entry, no admission**; it only publishes, as own properties, values the realm already holds.
+4. **`S1n` therefore moves membership, not the pin's surface.** `Object.keys`/`hasOwnProperty`/`in`
+   become truthful about *this realm's installed values* (a program that used `Math` now sees `Math`)
+   instead of showing only script names. They do **not** reproduce the pin's 44-key surface: the 26
+   demand-gated names stay absent unless the source demanded them, the twelve host-catalog names
+   (`L2`) stay out, and the four installed URI functions stay out because the pin's object does not
+   have them (`L2b`, §10).
+5. **The architecture-level part of `API:globalThis` (= D) is unchanged: property identity.** In the
+   pin a global `var`/property pair is **one cell**: `JS_DefinePropertyInternal` stores every property
+   of `ctx->global_obj` as a `JS_PROP_VARREF` whose `JSVarRef` is born detached
+   (PIN `mquickjs.c:3071-3084`, `pr->prop_type = JS_PROP_VARREF` at `:3074`, `pv->is_detached = TRUE`
+   at `:3084`); reads and writes go through `pv->u.value` (PIN `:2631-2634`, `:3013-3015`,
+   `:3307-3310`); `add_global_var` hands closures that same cell and only throws
+   `ReferenceError: global variable '…' must be a reference` when the existing property is not a
+   varref (PIN `:3121-3141`); a closure attaches to the cell with `get_var_ref` (PIN `:3744-3767`) and
+   on frame return the cell is copied out and detached (PIN `:5661-5663`). Our frontend has slot
+   storage **plus** mirrored rows, so a write through an untracked receiver changes one and not the
+   other. **No row set fixes that; only one shared cell does.**
+6. **Corrected verdict on the label.** `S1n` does **not** move `LANG:global_object` off M.
+   Revision 1's §12 recommended M → *limited P*; that recommendation is withdrawn. A "limited P over a
+   closed enumerated domain" is a claim about the *language*, and `S1n`'s membership is a claim about
+   *this program's demand set*: the same source with `Math` removed from it answers differently. What
+   `S1n` justifies is a corrected M note ("the object exists, is identity-correct, and its own-property
+   surface is truthful for the realm values this program installed"), and it removes the stale
+   "`unknown local`" prose. `API:globalThis` stays **D**, and its note becomes *"the object exists and
+   is identity-correct (FE `intrinsics.rs:1735`, `:3392-3421`); what is missing is property↔variable
+   identity (pin `JS_PROP_VARREF`), computed-key routing, open-world additions, and pin-complete
+   membership (demand-gated installs)"*.
+7. **Zero Core deltas, mandatory and optional (0/0), rechecked in §8.** The object, its rows, its
+   permanent root, the reserve path, the property helpers and the row seeding are guest-side frontend
+   IR (`prelude/intrinsics.rs`, `prelude/object.rs`, `reference.rs`). `S1n` adds statements to a
+   function Core already runs and does not touch `RootLayout`, host imports, `Value`/`Map` payloads,
+   `VmError`, frames or bytecode.
 
 ---
 
@@ -77,59 +91,69 @@ the probe binary described in §13; **[S]** needs a build/test run to certify.
 ### 1.1 The object
 
 ```
-FE prelude/intrinsics.rs:3191-3245   bootstrap allocates: allocate(carrier, KIND_OBJECT,
+FE prelude/intrinsics.rs:3392-3421   bootstrap allocates (carrier, KIND_OBJECT,
                                      proto = objects[0] /* Object.prototype */,
                                      capacity = global_this_property_capacity(lower), code 0, length 0,
-                                     stage frame, root = global_this_root, entry)
-FE prelude/intrinsics.rs:3392-3425   trusted_data(object, 0, "globalThis", object, (true,true,true))
+                                     stage frame, root = global_this_root, 0.0), then writes the
+                                     self row trusted_data(object, 0, "globalThis", object, (t,t,t))
 FE prelude/intrinsics.rs:1735        global_this_root = performance_root + performance_used
-FE prelude/intrinsics.rs:1934        global_this_property_capacity = 1 + script.scope.order.len()
-FE prelude/intrinsics.rs:1940-1950   global_this_request_cells = RAW_HEADER + OBJECT_HEADER +
-                                     capacity * OBJECT_CELLS_PER_PROPERTY + 6 + len("globalThis")
+FE prelude/intrinsics.rs:1934-1936   global_this_property_capacity = 1 + script.scope.order.len()
+FE prelude/intrinsics.rs:1940-1948   global_this_request_cells = RAW(3) + OBJECT_HEADER(5)
+                                     + capacity * OBJECT_CELLS_PER_PROPERTY(7) + 6 + len("globalThis")
 ```
 
-Consequences read off those lines:
-* `[[Prototype]]` is the realm's `Object.prototype`, i.e. the pin's plain-object global
-  (PIN `mquickjs.c:3679` `ctx->global_obj = JS_NewObject(ctx)`), so `hasOwnProperty`, `toString` and
-  `in`-through-prototype work the way the pin's do **[V]**.
-* `capacity` is a **starting** size, not a limit: `ObjectHelpers.reserve`
-  (FE `prelude/object.rs:1909-2010`) grows the node, with `assert_stmt(not(lt(256, required)))`
-  i.e. a 256-property ceiling (`:1926`, `:3169`). Adding a property therefore works at run time.
-* Rows are `(writable, enumerable, configurable)` triples. The pin has **no attribute bits at all**
-  (PIN `mquickjs.c:2970-2985` defines only `LOOKUP/RET_VAL/HAS_VALUE/HAS_GET/HAS_SET`), which is why
-  the frontend's `(true,true,true)` and mqjs's "`defineProperty` ignores `writable:false`" (already
-  recorded in the plan) agree.
-* Demand gating is exact: no `globalThis` mention ⇒ no object, no self-key String, no rows
-  (`global_this_request_cells` returns 0; asserted by `global_object_unmentioned_program_pays_nothing`
-  at `tests/javascript_es5_global_object_tests.rs:123-141`).
+`6 + len` is one **key node** (`STRING_HEADER_CELLS(3) + len` payload plus `RAW_HEADER_CELLS(3)`; the
+bootstrap's `string()` helper charges nothing itself, FE `intrinsics.rs:1510-1540`, so this one key is
+the only key `global_this_request_cells` has to carry). `capacity*7` is the row array. Both constants:
+FE `heap.rs:42` (`ROW_CELLS = 7`), `:64` (`RAW_HEADER_CELLS = 3`), `:135` (`STRING_HEADER_CELLS = 3`),
+`:136` (`OBJECT_HEADER_CELLS = 5`), `:156` (`OBJECT_CELLS_PER_PROPERTY = 7`) **[V]**.
 
-### 1.2 The eight access paths (read-verified; §13 has the one run that was made)
+Consequences read off those lines:
+
+* `[[Prototype]]` is the realm's `Object.prototype`, i.e. the pin's plain-object global
+  (PIN `mquickjs.c:3679` `ctx->global_obj = JS_NewObject(ctx)`) **[V]**.
+* `capacity` is a **starting** size, not a limit: `ObjectHelpers.reserve`
+  (FE `prelude/object.rs:1909-1940`) grows the node under `assert_stmt(not(lt(256, required)))`
+  (`:1938`) **[V]**. `append_put` refuses to grow past the same ceiling:
+  `count = header.count + (found ? 0 : 1)` then `assert_stmt(not(lt(256, count)))`
+  (FE `object.rs:2376-2382`) **[V]**. A 257th row is a guest assert, not a rebase.
+* Rows are `(writable, enumerable, configurable)` triples. The pin has **no attribute bits**
+  (PIN `:2970-2985`), which is why the frontend's `(true,true,true)` and mqjs's "`defineProperty`
+  ignores `writable:false`" agree.
+* Demand gating is exact: no `globalThis` mention ⇒ no object, no self key, no rows
+  (`global_this_request_cells` returns 0, and `global_this_used` is both the allocation gate
+  (`intrinsics.rs:3223`) and the seeding gate (`reference.rs:2605`)); asserted by
+  `global_object_unmentioned_program_pays_nothing` (`tests/javascript_es5_global_object_tests.rs:124-141`).
+
+### 1.2 The eight access paths
 
 | surface | implementation today | anchor |
 |---|---|---|
-| bare `globalThis` | `NameHit::BuiltinGlobalThis` → `root(carrier, global_this_root)` | FE `reference.rs:528-540` |
-| `typeof globalThis` | runtime tag switch over the value; `Kind::Object` does not fold | FE `lowerer.rs:719-830` |
-| static read `globalThis.<name>` | *specialized away from the object*: unmutated builtin → bare-name expression at script scope; own/unsure name → ordinary member read on the object | FE `reference.rs:1325-1365`, caller `lowerer.rs:1638`, `:5557` |
+| bare `globalThis` | `NameHit::BuiltinGlobalThis` → `root(carrier, global_this_root)` | FE `reference.rs:534-548` |
+| `typeof globalThis` | runtime tag switch; `Kind::Object` does not fold | FE `lowerer.rs:719-830` |
+| static read `globalThis.<name>` | *specialized away from the object* to the bare-name expression at script scope when the name is an unmutated builtin; own/unsure names fall through to an ordinary member read | FE `reference.rs:1323-1367` |
 | static write `globalThis.<name> = v` | ordinary `__compat_es5_ref_put` **plus** a binding sync when the receiver is provably the global object and the row exists | FE `lowerer.rs:3706-3775`, `reference.rs:4171-4250`, `:4373-4460` |
-| `delete globalThis.<name>` | the row is deleted; for writable globals the shared-environment entry is left alone (pin's detach) | FE `reference.rs:2739-2745`, `:4049-4100` |
-| bare-name write `parseInt = 7` | shared-environment/`original` slot store, then `emit_global_property_put(..., only_if_present = true)` | FE `reference.rs:4520-4596`, `:4690-4716` |
-| `for (var k in globalThis)` | compile-time unroll of `enumeration_keys` = pin prefix filtered to installed names, then script names | FE `:1508-1600`, `:1546-1563` |
-| script `var`/`function` ↔ property | one row seeded per binding at instantiation, updated on every store | FE `:2605-2609`, `:4030-4046`, callers `:4562`, `:4590`, `:4705` |
-| `Object.keys` / `hasOwnProperty` / `in` | ordinary object helpers over own rows (`__compat_es5_object_keys` code 266, `HAS_OWN_PROPERTY_CODE` 267, `h.has` for `in`) | FE `prelude/object.rs:4854`, `:5122`, `lowerer.rs:3523-3600` |
+| `delete globalThis.<name>` | the row is deleted; the shared-environment entry is left alone | FE `reference.rs:4049-4098` |
+| bare-name write `parseInt = 7` | environment/original slot store, then `emit_global_property_put(..., only_if_present = true)` | FE `reference.rs:4520-4596`, `:4690-4716` |
+| `for (var k in globalThis)` | **compile-time unroll** of `enumeration_keys` = pin prefix filtered to installable names, then script names | FE `:1546-1563`, `:1565-1591` |
+| script `var`/`function` ↔ property | one row per script binding at instantiation, updated on store | FE `:2591-2609`, `:4030-4047`, callers `:4562`, `:4590`, `:4705` |
+| `Object.keys` / `hasOwnProperty` / `in` | ordinary object helpers over own rows | FE `prelude/object.rs:4854`, `:5122`; `lowerer.rs:3523-3600` |
 
 ### 1.3 What the row set actually contains
 
-Three producers, no others:
+Three producers, no others **[V]**:
 
 1. `globalThis` itself (`intrinsics.rs:3412-3421`);
-2. every script-scope binding, seeded *before* its slot is declared (`instantiate` →
-   `seed_global_property`, FE `reference.rs:2605-2609` / `:4030`);
+2. every script-scope binding, seeded *before* its slot is declared (`instantiate` → `seed_global_property`,
+   FE `reference.rs:2605-2609` / `:4030-4047`; `seed_global_property` returns early for a binding named
+   `globalThis`, `:4033-4035`);
 3. globals the source statically wrote (`globalThis.parseInt = 7`, `parseInt = 7`, `delete g.x`).
 
-Installed-but-never-touched globals (`Object`, `Math`, `parseInt`, the 9 typed arrays, `NaN`,
-`Infinity`, `undefined`, …) have **no own row**, and that is observable: `hasOwnProperty('parseInt')`,
-`'parseInt' in globalThis`, `Object.keys(globalThis)` and `globalThis[k]` all consult the row set, not
-the compile-time name table (§2 P3, §13 M2). This is the single structural fact S1 changes.
+Installed-but-never-demanded-for globals have **no own row**, and that is observable:
+`hasOwnProperty('parseInt')`, `'parseInt' in globalThis`, `Object.keys(globalThis)` and
+`globalThis[k]` all consult the row set, not the compile-time name table **[V]** (`try_global_property_read`
+is not consulted by any of those four surfaces: it is a *member-expression* rewrite,
+`reference.rs:1323-1367`). This is the structural fact `S1n` narrows rather than closes.
 
 ---
 
@@ -137,27 +161,24 @@ the compile-time name table (§2 P3, §13 M2). This is the single structural fac
 
 | # | pin fact | anchor | literal answer |
 |---|---|---|---|
-| P1 | the global object is a **plain JS object** created with `JS_NewObject`, i.e. `[[Prototype]] = Object.prototype` | PIN `mquickjs.c:3679` | `globalThis.hasOwnProperty('globalThis') === true`, `globalThis.toString === Object.prototype.toString` |
-| P2 | `globalThis` is a data property of it, value = the object, declared `JS_PROP_NULL_DEF("globalThis", 0)` where `JS_NULL` expands to `ctx->global_obj` | PIN `mqjs_stdlib.c:375-376`, `mquickjs.c:3562-3567` | `globalThis.globalThis === globalThis` |
-| P3 | every stdlib global is installed at bootstrap into the same object | PIN `mquickjs.c:3553-3573` (`stdlib_init`) | 44-key enumeration order recorded by the frontend test `:114` |
-| P4 | **every property of the global object is a `JS_PROP_VARREF` cell**; a data write to it writes the cell, not the property | PIN `mquickjs.c:3071-3140` | `var x=1; globalThis.x===1` and `globalThis.x=2; x===2` are the *same* storage |
-| P5 | a global `var` declaration is *attached to the existing cell*: `add_global_var` reuses the property's `JSVarRef` and only throws `ReferenceError: global variable '…' must be a reference` when the existing property is **not** a varref — which is exactly what an ordinary property write creates (`JS_SetPropertyInternal` inserts `JS_PROP_NORMAL`, PIN `:3470`) | PIN `:3121-3141`, `:3470`, `:3071-3074` | stdlib globals are all varrefs (they are created by `stdlib_init` through the same define path), so `var parseInt = 1` *shares* their cell; a `globalThis.z = 1` followed by `var z` is the `ReferenceError` shape. Our frontend mirrors instead: `var parseInt` shadows as a script binding |
-| P6 | `delete` on a varref property **detaches** it: the property disappears, the variable keeps its value, closures keep the old cell | PIN `:5661-5663`, `:3123-3134`, `get_var_ref` `:3744-3767` | `delete globalThis.parseInt` → `true`; `typeof globalThis.parseInt === 'undefined'`; `typeof parseInt === 'function'` |
-| P7 | runtime-added properties are the same object's properties, so they enumerate, are deletable, and are visible to `Object.keys`/`in`/`for-in` | PIN P1+P4 | `globalThis.probe=41` ⇒ `'probe' in globalThis === true`, `Object.keys(globalThis).indexOf('probe')>=0` |
-| P8 | `for-in` enumerates the object's own enumerable keys in insertion order (stdlib batch first, then script vars) | PIN P3 + frontend's recorded prefix | the literal prefix in `tests/javascript_es5_global_object_tests.rs:114` |
-| P9 | the global object is not a distinct class: `Object.prototype.toString.call(globalThis) === "[object Object]"` | PIN P1 | n/a in the frontend: `Kind::Object`, plain object |
+| P1 | the global object is a **plain JS object** created with `JS_NewObject` | PIN `mquickjs.c:3679` | `globalThis.hasOwnProperty('globalThis') === true`, `globalThis.toString === Object.prototype.toString` |
+| P2 | `globalThis` is a data property of it whose value is the object | PIN `mqjs_stdlib.c:375-376`, `mquickjs.c:3562-3567` | `globalThis.globalThis === globalThis` |
+| P3 | every stdlib global is installed at bootstrap into the same object | PIN `mquickjs.c:3553-3573` | the 44-key order recorded in `tests/javascript_es5_global_object_tests.rs:114` |
+| P4 | **every property of the global object is a `JS_PROP_VARREF` cell**; a data write writes the cell | PIN `:3071-3084` (`pr->prop_type = JS_PROP_VARREF`), `:2631-2634`, `:3013-3015`, `:3307-3310` | `var x=1; globalThis.x===1` and `globalThis.x=2; x===2` are the *same* storage |
+| P5 | a global `var` *attaches to the existing cell*; it throws only when the existing property is not a varref | PIN `:3121-3141` (throws at `:3129-3130`), `:3088` (an ordinary write's `prop_type = JS_PROP_NORMAL`) | stdlib globals are all varrefs, so `var parseInt = 1` shares their cell; `globalThis.z = 1` then `var z` is the `ReferenceError` shape |
+| P6 | `delete` on a varref property removes the property; the variable keeps its value; closures keep the old cell | PIN `:3084` (the cell is born detached), `:3744-3767` (`get_var_ref` attaches closures to the *property's* cell), `:5661-5663` (frame return copies `*p->u.pvalue` out and detaches), `:6625-6630` (`OP_delete` → `JS_DeleteProperty`) | `delete globalThis.parseInt` → `true`; `typeof globalThis.parseInt === 'undefined'`; `typeof parseInt === 'function'` |
+| P7 | runtime-added properties are the same object's properties: enumerable, deletable, visible to `Object.keys`/`in`/`for-in` | P1+P4 | `globalThis.probe=41` ⇒ `'probe' in globalThis === true` |
+| P8 | `for-in` enumerates own enumerable keys in insertion order (stdlib batch, then script vars) | P3 + the frontend's recorded prefix | the literal prefix in `tests/javascript_es5_global_object_tests.rs:114` |
+| P9 | the global object is not a distinct class | P1 | `Object.prototype.toString.call(globalThis)` is `"[object Object]"` (frontend `Kind::Object`) |
 
-The frontend already reproduces P1, P2, P3 (for installed names, via specialization not rows), P6 (for
-static `globalThis.<writable>` deletes), P8 (statically). It reproduces **neither P4** (one cell) **nor
-P7's bare-name half** (a runtime-added property never becomes a resolvable global name — that is a
-compile-time `unknown local`).
+The frontend reproduces P1, P2, P3 *for installed names* (by specialization, not by rows), P6 for
+static `globalThis.<writable>` deletes, and P8 statically. It reproduces **neither P4** (one cell) **nor
+P7's bare-name half** (a runtime-added property never becomes a resolvable global name: that is a
+compile-time `unknown local`, FE `reference.rs:576-608`).
 
 ---
 
 ## 3. Case matrix: today vs pin
-
-[V] = read-verified in the tree (these are all of §3's rows); one row only carrying **[B]** is the
-§13 M1 measurement (`typeof globalThis`). Every row names the surface that decides it.
 
 | case | today | pin | verdict |
 |---|---|---|---|
@@ -165,157 +186,137 @@ compile-time `unknown local`).
 | `globalThis === saved` (nested) | true (`tests/javascript_es5_global_this_tests.rs:73-78`) | true | match |
 | `globalThis.globalThis === globalThis` | true (self row) | true P2 | match |
 | `globalThis.Object === Object`, `.Math === Math` | true (specialized) | true | match |
-| `this` at script scope | `null` (`Kind::Null`) | `globalThis` (ES5/V8) or null — pin probe recorded as `this===null` in `tests/javascript_es5_global_object_tests.rs:62-67` | match (pin-specific) |
-| `Object.keys(globalThis)` | rows only: `globalThis` + script names (+ statically written globals) **[V]** | the 44-key prefix + script vars P3/P7/P8 | **mismatch** (membership) |
-| `globalThis.hasOwnProperty('parseInt')` | `false` **[V]** | `true` P3 | **mismatch** |
-| `'parseInt' in globalThis` | `false` **[V]** | `true` P3 | **mismatch** |
+| `this` at script scope | `null` (`Kind::Null`) | `null` in the pin | match (pin-specific) |
+| `Object.keys(globalThis)` | `globalThis` + script names (+ statically written globals) **[V]** | the 44-key prefix + script vars P3/P7/P8 | **mismatch** (membership); `S1n` narrows it to "installed ∪ script", §5.6 |
+| `globalThis.hasOwnProperty('parseInt')` | `false` **[V]** | `true` P3 | **mismatch**; `S1n`: `true` iff the source demanded `parseInt` |
+| `'parseInt' in globalThis` | `false` **[V]** | `true` P3 | **mismatch**; same narrowing |
+| `globalThis.hasOwnProperty('Math')` after `Math.abs(-1)` | `false` **[V]** | `true` | **mismatch**; `S1n` fixes this one (Math is installed) |
 | `var x=1; globalThis.x === 1` | true (seeded row) | true P4 | match |
-| `globalThis.x = 2; x === 2` | true (static sync, `:4373`) | true P4 | match |
-| `var g=globalThis; g.x = 3; x === 3` | true (alias tracked, `global_this_aliases`) | true | match |
-| `function set(o){o.x=9;} set(globalThis); x` | `1` **[V]** — row written, binding not synced | `9` P4 | **mismatch** (untracked receiver) |
-| `function f(){var s=globalThis; s.x=7;} f(); x` | `7` (nested alias tracked) | `7` | match |
+| `globalThis.x = 2; x === 2` | true (static sync, `reference.rs:4373`) | true P4 | match |
+| `var g=globalThis; g.x = 3; x === 3` | true (alias tracked) | true | match |
+| `function set(o){o.x=9;} set(globalThis); x` | `1` **[V]** — row written, binding stale | `9` P4 | **mismatch** (untracked receiver) |
 | `var g = c ? globalThis : {}` then `g.x=1` | not an alias ⇒ row only, binding stale | synced P4 | **mismatch** (derived alias) |
-| `globalThis[k]` read, `k='parseInt'` | `undefined` (no row) **[V]** | the function P3 | **mismatch** (computed read) |
-| `globalThis[k] = 5`, `k='marker'`, `var marker=1` | row 5, `marker` stays 1 (**[V]**) | `marker === 5` P4 | **mismatch** (computed write) |
-| `delete globalThis.parseInt` | `true`; `globalThis.parseInt` undefined; `parseInt` still callable (`tests/javascript_es5_global_object_tests.rs:251-303`) | same P6 | match |
+| `globalThis[k]` read, `k='parseInt'` | `undefined` (no row) **[V]** | the function P3 | **mismatch**; `S1n`: the value iff demanded |
+| `globalThis[k] = 5`, `k='marker'`, `var marker=1` | row 5, `marker` stays 1 **[V]** | `marker === 5` P4 | **mismatch** (computed write) |
+| `delete globalThis.parseInt` | `true`; `globalThis.parseInt` undefined; `parseInt` still callable (`tests/javascript_es5_global_object_tests.rs:252-303`) | same P6 | match |
 | `delete g.parseInt` through alias | same (alias-tracked sites) | same | match |
-| `delete globalThis[k]` (computed) | generic delete on the object (row only) | detach P6 | partial: property semantics match; binding unaffected either way |
 | `globalThis.probe = 41; globalThis.probe` | `41` (reserve grows) **[V]** | `41` | match |
-| `globalThis.probe = 41; typeof probe` | **compile refusal** `unknown local 'probe'` (FE `reference.rs:576-608`) | `"number"` P7 | **mismatch** (fail-closed) |
+| `globalThis.probe = 41; typeof probe` | **compile refusal** `unknown local 'probe'` (`reference.rs:576-608`) | `"number"` P7 | **mismatch** (fail-closed) |
 | `globalThis.probe` in `for-in` | absent (static unroll) **[V]** | present P7/P8 | **mismatch** (enumerating additions) |
-| `for (var k in globalThis)` order | pin-prefix-filtered + script names, static | insertion order P8 | match for the closed set |
+| `for (var k in globalThis)` order | pin-prefix-filtered + script names, static | insertion order P8 | match for the closed set; **over-approximates the row set** (L13) |
 | `'x' in globalThis` after `delete globalThis.x` | `false` (row removed) | `false` P6 | match |
-| `var globalThis = 5` in script scope | allowed; `globalThis === 5`, object row still self (`tests/javascript_es5_global_this_tests.rs:105-109`) | pin: var/property one cell ⇒ `globalThis` property *is* 5 | partial (matches the repo's recorded contract, not P4) |
+| `var globalThis = 5` in script scope | allowed; `globalThis === 5`, object row still self (`tests/javascript_es5_global_this_tests.rs:105-109`) | the property *is* 5 (P4) | partial (repo contract, not P4) |
 | `function f(globalThis){…}` shadowing | allowed, no global object | same | match |
-| `'use strict'; g.x = 1` where `x` is a script `var` | row + binding sync, no throw | row + binding, no throw (all attributes writable) | match |
-| `globalThis.setTimeout` read when timers are demanded | timer value (`undefined` in this slice) — FE `reference.rs:1414-1420` | the C function | recorded gap, unchanged by S1 |
-| `typeof globalThis.Date` when `Date` is never demanded | not installed ⇒ `undefined` | the constructor | recorded gap |
-| eval-created `var` (`(1,eval)('var q=1;typeof globalThis.q')`) | `"undefined"` (fragment-local, `evidence/es5-plan-reconcile-20261226.md` R4) | `"number"` | **mismatch** (fragment vars are not globals) |
-| `var undefined` at script scope | compile refusal: *"global name 'undefined' remains outside supported var redeclaration until global-object descriptors exist"* (FE `reference.rs:2671-2679`) | `var undefined` is a legal var decl (value `undefined`) | **mismatch**, and the message itself names the missing feature |
-
-Rows marked *mismatch* are exactly the set §5 must either close (S1/S2/S3) or record (§10).
+| `typeof globalThis.Date` when `Date` is never demanded | not installed ⇒ `undefined` | the constructor | recorded gap (unchanged) |
+| `globalThis.setTimeout` read when timers are demanded | `undefined` in this slice (`reference.rs:1414-1420`) | the C function | recorded gap (unchanged) |
+| `typeof globalThis.encodeURI` after `encodeURI(…)` | the function (specialized read) | the pin has no such global | match on value, **no row** (L2b) |
+| eval-created `var` (`(1,eval)('var q=1;typeof globalThis.q')`) | `"undefined"` (fragment-local, `evidence/es5-plan-reconcile-20261226.md` R4) | `"number"` | **mismatch** (fragment vars are not globals; §5.2 keeps fragments out) |
+| `var undefined` at script scope | compile refusal (`reference.rs:2671-2679`) | legal | **mismatch**, and the message names the missing feature |
 
 ---
 
 ## 4. The three candidate designs, and what each really covers
 
-### (a) "prelude `KIND_OBJECT` at a fixed root with own accessor/data rows for known global names whose get/set route to existing global slots"
+### (a) "prelude `KIND_OBJECT` at a fixed root with own data rows for known global names"
 
-**This is 80% delivered and is the design in the tree.** Root: `intrinsics.rs:1735`. Object:
-`:3223-3245`. Rows: `reference.rs:4030` (script bindings) + `:3958` (statically written globals).
-"Get/set route to the slots": for *script bindings* the route exists in both directions
-(`sync_global_this_property_binding` reads/writes the slot or the shared environment; bare writes
-mirror back). For *installed globals* there is **no row at all**, so no route.
+**This is 80% delivered and is the design in the tree.** Root `intrinsics.rs:1735`, object `:3392-3421`,
+rows `reference.rs:4030-4047` (script bindings) + `:3958-4028` (statically written globals). For
+*installed* globals there is **no row at all**, so no route: that is the gap `S1n` addresses, for the
+subset this program installed.
 
-| it covers | it fails |
-|---|---|
-| identity, `typeof`, nested resolution, shadowing | every own-property *query* over the installed set: `Object.keys`, `hasOwnProperty`, `in`, `Object.keys(alias)` |
-| static reads/writes/deletes of script bindings and statically written globals | computed-key read/write on the object |
-| the pin's delete-detach shape for writable globals | property ↔ variable identity for any write path the alias tracker does not see (parameter, derived alias, `eval`) |
-| | runtime-added names never become bare-resolvable globals |
+Accessors (a "router" row whose get/set calls the binding) would be a variant, but the row helper
+writes payloads, not guest callbacks, and the pin has no accessors on the global object (P4 is a varref
+data cell). Accessors would invent semantics the pin does not have.
 
-Data rows with **accessors** (a "router" row whose get/set calls the binding) would be a variant, but
-the row helper writes payloads, not guest callbacks, and the pin has no accessors on the global
-object at all (P3 is a varref data cell). Accessors would be inventing semantics the pin does not have.
+### (b) "compile-time lowering of direct `globalThis.name` to global access"
 
-### (b) "compile-time lowering of direct `globalThis.name` to global access, materializing `globalThis` only for identity/`typeof`"
-
-**This is also already the tree's strategy** (`try_global_property_read`, FE `:1325-1365`; the write
-path at `lowerer.rs:3706`). It is cheap, it is exact for the shapes it admits, and it is why
-`globalThis.parseInt('42') === 42` works without any row.
-
-| it covers | it fails |
-|---|---|
-| all *syntactically static* member shapes: read, write, delete, compound/update, call, `for-of` target | `globalThis[k]` (computed key, any value) |
-| `var g=globalThis; g.x` when `g` is a *tracked* alias | `o.x` where `o` is any untracked receiver that happens to hold the global object |
-| `for-in` prefix order | `Object.keys` / `hasOwnProperty` / `in` (they are not member expressions at all) |
-| zero runtime cost when unmentioned | runtime-added properties; `eval`-created vars |
-
-A compile-time design cannot be the answer to a *runtime* reflection question — that is the structural
-limit of (b), and it is why the plan's "architecture-level" label was put on `API:globalThis`.
+**Also already the tree's strategy** (`try_global_property_read`, `reference.rs:1323-1367`; writes at
+`lowerer.rs:3706`). It is exact for the shapes it admits and is why `globalThis.parseInt('42') === 42`
+works without any row. It cannot answer a runtime reflection question — the structural limit of (b).
 
 ### (c) "a real object plus dynamic property routing" (the object as storage)
 
-Not delivered, and it is the only design that can close the mismatches of §3. Its full form is S3
-(§5.4): every global name's canonical cell **is** the object row, the compile-time specialization
-disappears for names, and untracked writes become correct for free. Its cost is the real one:
-`global_binding::Plan`'s slots/environment, the eval pinned layout, and the "original value"
-reconstruction all currently assume frontend-owned slot storage.
+Not delivered; the only design that closes §3. Full form is S3 (§5.7): every global name's canonical
+cell **is** the object row, the compile-time specialization disappears for names, and untracked writes
+become correct for free. Its cost is the real one: `global_binding::Plan`'s slots/environment, the eval
+pinned layout, and `original_value` reconstruction all assume frontend-owned slot storage.
 
 ---
 
-## 5. Slice plan
+## 5. Slice plan: `S1n` — installed-global rows, with no new demand
 
-### 5.1 S1 — installed-global rows (the slice this document recommends)
+### 5.1 The constraint that decides the shape, and the `installed_now` table
 
-**Goal:** the object's own-property surface equals the set of global names the frontend installs *with a
-realm-internal value*, and every row's value is the expression the bare name already yields. No new
-helper, no new admission, no new root, no new host import.
+An intrinsic root index is a **monotone next index** function (e.g. `number_namespace_root =
+array_method_table_root + 1`, FE `intrinsics.rs:2018-2020`), not an optional handle: a gate that never
+fired has **no node** at that index, and a `root(carrier, index)` read carries a root-kind assert
+(FE `intrinsics.rs:9-22`, `:2864-2872`). A row value can therefore only be seeded for a name whose root
+this realm actually allocated — **and nothing in `S1n` may create that root**.
 
-**The constraint that decides the shape of this slice.** An intrinsic root index is a *monotone next
-index* function (e.g. `number_namespace_root` = `array_method_table_root + 1`, FE
-`intrinsics.rs:2018-2020`), not an optional handle: a gate that never fired has **no node** at that
-index, and a `root(carrier, index)` read carries a root-kind assert (`pinned_root`'s own doc, FE
-`intrinsics.rs:9-22`). So a row value can only be seeded for a name whose root the realm actually
-allocated. That is exactly what `frontend_installs_global` (FE `reference.rs:1287-1310`) enumerates —
-the **32** names whose values are realm-internal: `Object`, `Math`, `Number`, `Boolean`, `String`,
-`Array`, `JSON`, the five optional error constructors, `TypeError`, `RangeError`, `ArrayBuffer`, the
-nine typed arrays, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `Infinity`, `NaN`, `undefined`,
-`globalThis`. It excludes the twelve names that are either not first-class values in this realm
-(`Error`, `RegExp`, `Date` without its clock) or need a host catalog entry the CLI adds per source
-(`eval`, `load`, `Function`, `console`, `print`, `gc`, `setTimeout`, `clearTimeout`).
+So the slice needs an `installed_now` predicate: for each name in the 32-name table, the flag the
+bootstrap itself consults when deciding to install it. **`installed_now` is read, never written.**
 
-**S1a. Demand the 32-name realm when `globalThis` is used.** A member query (`Object.keys(globalThis)`,
-`'x' in globalThis`, `globalThis.hasOwnProperty(...)`, `globalThis[k]`) demands nothing today: only a
-*static read* of a name runs `note_global_property_read` (FE `:1398-1490`) and selects its intrinsic.
-So seeding values for the 32 names requires selecting their intrinsics first, with the same gate
-writes that function performs:
+| name(s) | `installed_now` predicate | where the bootstrap consumes it | where a static read demands it |
+|---|---|---|---|
+| `globalThis` | always (the object itself) | `intrinsics.rs:3392-3421` | `reference.rs:6390-6392` |
+| `Object` | always (ordinary-realm base root 4) | `reference.rs:275-300` (`Expr::Int(4)`); base objects `intrinsics.rs:3220-3233` | `:6394` |
+| `TypeError` | always (public constructor allocated unconditionally) | `intrinsics.rs:3480-3496` (`type_error_constructor_root`, no gate); def `:703-707` | `:6394` |
+| `undefined`, `NaN`, `Infinity` | always (literal values; no root involved) | `reference.rs:560-572` | n/a |
+| `Math` | `math_used` | `math.rs:147` (`5 + math_used`) | `:1449-1452` |
+| `JSON` | `json_used` | `intrinsics.rs:699-701` | `:1453-1456` |
+| `Number` | `number_namespace_used` | `intrinsics.rs:2018-2020` | `:1418-1421` |
+| `Boolean` | `boolean_used \|\| primitive_constructor_read` | `intrinsics.rs:1579-1583`; charge gate `lowerer.rs:9914-9918` | `:1443-1446` |
+| `String` | `string_namespace_used` (conservative: not `primitive_constructor_read` alone) | `intrinsics.rs:1609-1613`; `string_constructor_installed` `:2055-2057` | `:1422-1425` |
+| `Array` | `array_namespace_used` | `intrinsics.rs:1616-1620` | `:1436-1441` |
+| `ArrayBuffer` | `array_buffer_used` | `intrinsics.rs:1624-1630` | `:1426-1429` |
+| `Uint8ClampedArray` … `Float64Array` (9) | `typed_array_elements & element.bit()` | `intrinsics.rs:1638-1648`; `lowerer.rs:6393-6395` | `:1430-1435` |
+| `RangeError` | `range_error_realm_used` | `intrinsics.rs:1585-1587`, `:1596-1604` | `:1447-1450` |
+| `EvalError`, `ReferenceError`, `SyntaxError`, `URIError`, `InternalError` | `optional_errors_used & error.bit()` | `OptionalError::selected` `intrinsics.rs:3515-3520`; roots per error | `note_optional_error` `:9601-9613` |
+| `parseInt`, `parseFloat`, `isNaN`, `isFinite` | `numeric_globals & (1 << i)` | `math.rs:45-50`; `global_root` `intrinsics.rs:5531` | `:1406-1412` |
+| `encodeURI`, `encodeURIComponent`, `decodeURI`, `decodeURIComponent` | **excluded from rows** | `reference.rs:1246-1251` (`URI_GLOBALS_ABSENT_FROM_PIN`) | `:1414-1416` (`note_original(i+6)`) — value reads work, no row (L2b) |
+
+Six names are unconditional (`globalThis`, `Object`, `TypeError`, `undefined`, `NaN`, `Infinity`);
+twenty-six are gated. The gate table is exactly `note_global_property_read` (`reference.rs:1398-1493`)
+read backwards: validation calls it for every static `globalThis.<name>` read
+(`reference.rs:8222`, `:8355`), and `note_builtin_name`/`note_expr_for_builtins`/`note_optional_error`
+(`:6349-6400`, `:7735-7760`, `:9601-9613`) do the same for a bare spell of the name.
+
+**Two invariants this buys, both checkable:**
+
+* **I1 (no new demand).** `S1n` writes no demand flag. The seeded set is a subset of the set the
+  source's own validation already selected, so every committed suite that asserts demand-gating
+  (`tests/javascript_es5_global_object_tests.rs:124-141`, `:144-158`, `:394-424`;
+  `tests/javascript_es5_global_this_tests.rs:38-45`) is untouched.
+* **I2 (gates are final before the bootstrap).** `script_needs_ordinary_realm` runs
+  `validate_statements` (`reference.rs:6435`) and is called from the route decision
+  (`lowerer.rs:8604`), *before* `lower_with_realm` charges and emits the bootstrap
+  (`lowerer.rs:9880-9981`), which is itself before any body lowering (`lowerer.rs:8623`,
+  `:10463`). Body-time demand writes (`reference.rs:1407-1411`) are therefore already reflected in the
+  bootstrap. Corollary: a flag read at seed time is the same flag the bootstrap honoured — the comment
+  at `lowerer.rs:10447-10452` states the rule ("later demand gates cannot move the frame the realm
+  already built").
+
+**Membership that remains absent after `S1n`** (stated as a first-class deliverable, not a footnote):
+
+* all 26 gated names the source did not demand (`parseInt` in a program that never names it, etc.);
+* the twelve `L2` names (`Function`, `Date`, `RegExp`, `Error`, `eval`, `console`, `performance`,
+  `print`, `gc`, `load`, `setTimeout`, `clearTimeout`);
+* the four installed URI functions (`L2b`);
+* every runtime-added own property (`globalThis.probe = 41` is still not a *global name*, L5/L6).
+
+**A consequence worth stating plainly.** A static read `globalThis.<name>` *demands* `<name>`
+(`note_global_property_read`, `reference.rs:1398-1493`, called from validation at `:8222`/`:8355`), so a
+static read of a gated name can never observe it absent: the read is why it is installed. Observable
+absence therefore exists only through the four surfaces that do **not** demand anything —
+`hasOwnProperty`, `in`, `Object.keys`/`for-in`, and a computed-key read with a runtime key. That is why
+the negative tests in §9.1 are written on those surfaces and never as `typeof globalThis.Number`.
+
+### 5.2 The seeding loop and the fragment exclusion
+
+FE `src/javascript/reference.rs:2591-2610` (`instantiate`) currently reads
 
 ```rust
-/// S1: a program that observes the global object observes the globals it owns.
-/// Select every realm-internal global the object will publish, exactly as a
-/// static `globalThis.<name>` read would (reference.rs:1398-1490), so the rows
-/// seeded by seed_installed_globals address roots this realm actually built.
-/// Host-catalog names (eval/load/Function/console/print/gc/timers) stay out:
-/// they are not installable on every route, and the frontend does not own them
-/// as first-class values in this slice.
-fn demand_installed_globals(lower: &mut Lowerer<'_>) {
-    if !lower.global_this_used.get() {
-        return;
-    }
-    lower.needs_ordinary_realm.set(true);
-    lower.math_used.set(true);
-    lower.json_used.set(true);
-    lower.number_namespace_used.set(true);
-    lower.string_namespace_used.set(true);
-    lower.array_namespace_used.set(true);
-    lower.array_constructor_used.set(true);
-    lower.boolean_used.set(true);
-    lower.array_buffer_used.set(true);
-    for element in super::prelude::typed_array::Element::ALL {
-        lower.typed_array_elements.set(lower.typed_array_elements.get() | element.bit());
-    }
-    lower.range_error_used.set(true);
-    // numeric globals: parseInt, parseFloat, isNaN, isFinite
-    lower.numeric_globals.set(lower.numeric_globals.get() | 0b1111);
-    // optional error constructors: Eval, Reference, Syntax, URI, Internal
-    for error in super::prelude::intrinsics::OptionalError::ALL {
-        lower.optional_errors_used.set(lower.optional_errors_used.get() | error.bit());
-    }
-}
-```
-
-Call it once at the end of `script_needs_ordinary_realm` (FE `reference.rs:6405-6445`), after
-`validate_statements` (`:6429`) — the point where validation has set `global_this_used` (`:7751`, and
-the demand walk's `:6315`) and where the route decision that gates the whole bootstrap is made. The
-bootstrap's own sizing reads the same gates afterwards (`lowerer.rs:9940-9975`, then
-`intrinsics::append` at `:9981`), so a demand made here is visible to both the root layout and the
-budget. The cost is stated in §5.2.
-
-**S1b. One seeding loop in `instantiate`'s script branch.**
-FE `src/javascript/reference.rs:2605-2609` currently reads
-
-```rust
+let order = lower.graph.scope(scope).order.clone();
 if scope == lower.graph.script && lower.global_this_used.get() {
     for id in &order {
         seed_global_property(lower, *id, out)?;
@@ -323,307 +324,471 @@ if scope == lower.graph.script && lower.global_this_used.get() {
 }
 ```
 
-(note: `order` is `graph.scope(script).order`, i.e. the script's own declarations, so this loop seeds
-*only* source-declared names)
-
-Insert **before** that loop, so insertion order is *the bootstrap self row, then the installed set,
-then script names* (the pin's prefix order, with the self key already first — L12 records that one
-difference):
+`S1n` inserts one guarded call **before** that loop:
 
 ```rust
-// S1: the object owns one row per installed global name, so its own-property
-// surface (`Object.keys`, `hasOwnProperty`, `in`, computed reads) answers the
-// pin's membership instead of only the names this source happened to touch.
-// Values come from the very expression the bare name yields, so a row cannot
-// disagree with a static read; global_binding mirroring keeps them current
-// (reference.rs:4520/4590/4705).
-if scope == lower.graph.script && lower.global_this_used.get() {
+// S1n: the object owns one own row per realm-internal global this program
+// installed, so its own-property surface answers this realm's membership
+// instead of only the names the source happened to write. No demand is
+// created: every name below is gated by `installed_now`, i.e. by the same
+// flag the bootstrap already honoured (invariant I2).
+// Fragments are excluded: a fragment runs on the enclosing realm's carrier
+// and its bootstrap call is suppressed (lowerer.rs:10346-10350), so its
+// rows would be write-backs into the parent's object.
+if scope == lower.graph.script
+    && lower.global_this_used.get()
+    && !super::lowerer::fragment_mode()
+    && global_this_rows_enabled(lower)
+{
     seed_installed_globals(lower, span, out)?;
 }
 ```
 
-with, next to `seed_global_property` (FE `:4030`):
+with, next to `seed_global_property` (`reference.rs:4030-4047`):
 
 ```rust
-/// Seed one own row per installed global name, in `enumeration_keys` order.
-/// The value expression is the bare name lowered at script scope, i.e. exactly
-/// what `globalThis.<name>` already returns through try_global_property_read,
-/// so a row is a snapshot that matches every static read at bootstrap.
+/// One own row per installed global name, in the pinned prefix order that
+/// `enumeration_keys` already uses for `for-in` (reference.rs:1546-1563), so
+/// the two surfaces cannot disagree on order. Values are the bare-name
+/// lowering, i.e. exactly the expression a static `globalThis.<name>` read
+/// produces (try_global_property_read, :1323-1367).
 fn seed_installed_globals(
     lower: &mut Lowerer<'_>,
     span: swc_common::Span,          // script's first binding span, or DUMMY_SP
     out: &mut Vec<Stmt>,
 ) -> Result<(), ParseError> {
     let script = lower.graph.script;
-    for name in enumeration_keys(lower) {
-        // script-bound names are seeded by the caller in declaration order
-        if lower.graph.scope(script).by_name.contains_key(&name) || name == "globalThis" {
+    for name in installed_row_names(lower) {          // PINNED order, gated, excludes "globalThis"
+        // script-bound names are seeded by the caller, in declaration order
+        if lower.graph.scope(script).by_name.contains_key(name) {
             continue;
         }
-        let ident = ast::Ident::new(name.as_str().into(), span, swc_common::SyntaxContext::empty());
-        let saved = lower.active_scope;
-        lower.active_scope = script;
-        let lowered = lower.expr(&ast::Expr::Ident(ident));
-        lower.active_scope = saved;
-        let lowered = lowered?;                      // same fallible shape as :1356-1361
+        let ident = ast::Ident::new(name.into(), span, swc_common::SyntaxContext::empty());
+        let lowered = lower.expr(&ast::Expr::Ident(ident))?;   // same fallible shape as :1356-1361
         let (value, mut setup) = lower.bind_temp(lowered.expr, span)?;
         out.append(&mut setup);
         let mut put = Vec::new();
-        emit_global_property_put(lower, &name, Expr::Var(value), false, span, &mut put)?;
+        emit_global_property_put(lower, name, Expr::Var(value), false, span, &mut put)?;
         out.append(&mut put);
-        lower.clear_root(value, span, out)?;         // owns the temp exactly as :4044 does
+        lower.clear_root(value, span, out)?;          // owns the temp exactly as :4044 does
     }
     Ok(())
 }
 ```
 
 Reuse notes that matter for correctness:
-* `enumeration_keys` (FE `:1546-1563`) is **already** the one place that decides "which names are
-  installed", and it is what `for-in` unrolls — reusing it makes `Object.keys(globalThis)` and
-  `for (var k in globalThis)` agree on the **set** by construction (they differ only in the position of
-  the self key, L12), which is the cheapest possible consistency proof.
-* `emit_global_property_put(..., only_if_present = false, ...)` (FE `:3958-4028`) is the existing
-  row-write helper with the existing `PUT_MODE_GENERAL` mode, key node, root clearing and
-  strictness argument; nothing new is emitted.
-* The value expression must be the *bare name* lowering, not `original_value`. `original_value`
-  reconstructs a writable global's original (pre-mutation) intrinsic and is right for
-  `seed_global_property`; for `Object`/`Math`/typed arrays/`NaN`/`Infinity`/`undefined` the bare-name
-  lowering (`resolve_from`'s arms, FE `:231-560`) is the same expression a static read produces,
-  which is the invariant S1 needs.
-* `span` for `ast::Ident::new` comes from the script's first declaration span, or
-  `swc_common::DUMMY_SP` when the script declares nothing; the resulting `ParseError` spans are
-  diagnostic-only and never offset into source text.
-* A *static* read still auto-demands its own intrinsic (`note_global_property_read`), so S1a adds no
-  new capability to those shapes; it only makes the *member-query* surfaces see the same set.
 
-**S1c. Capacity.**
-FE `prelude/intrinsics.rs:1934`
+* `emit_global_property_put(..., only_if_present = false, ...)` (`reference.rs:3958-4028`) is the
+  existing row-write helper in `PUT_MODE_GENERAL`: it **appends** for a missing key (§5.4) and updates
+  in place for a present one. It roots the object, the key node and the rhs, and clears all three
+  (`:4022-4028`) — the loop adds no rooting discipline of its own.
+* The value expression must be the **bare name**, not `original_value`. `original_value`
+  (`reference.rs:6320-6347`) reconstructs a *writable* global's intrinsic through the global-binding
+  index and is right for `seed_global_property`; for `Object`/`TypeError`/typed arrays/literals the
+  bare-name lowering (`resolve_from` arms, `:231-572`) is exactly what a static read produces. Both
+  agree for the names where they overlap, and this is a regression floor (§9.2).
+* `span` comes from the script's first declaration span or `swc_common::DUMMY_SP`; the resulting
+  `ParseError` spans are diagnostic-only and never offset into source text.
+* The loop must not run when `global_this_rows_enabled` is false (the 256 policy, §5.3). The predicate
+  is shared by the loop and the capacity function so they cannot disagree.
+
+**Why the fragment exclusion is required, and why it is safe.** Revision 1 claimed the loop "is not
+reachable in fragment mode". That was wrong on both halves **[V]**:
+
+* `lower_fragment` sets `FRAGMENT_MODE` for the whole parse (`lowerer.rs:7993`, `:8071-8092`) and then
+  routes through the ordinary `lower`; a fragment that needs the realm reaches `lower_with_realm`
+  (`lowerer.rs:9020`) and its body is lowered by **`reference::lower_script_statements`**
+  (`lowerer.rs:10463` — the non-`Function`-body arm), which calls `validate_statements` and then
+  `instantiate` (`reference.rs:870-871`). `instantiate`'s script branch tests
+  `scope == lower.graph.script && global_this_used` — and in a fragment `graph.script` **is** the
+  fragment's own script scope, so the branch is reachable.
+* `global_this_used` is set for a fragment exactly as for a script: any mention of `globalThis`
+  resolves to `NameHit::BuiltinGlobalThis`, and every demand walk sets it
+  (`reference.rs:6316`, `:6390`, `:6429`, `:7751`). `(1,eval)('typeof globalThis')` is therefore a
+  fragment with `global_this_used == true`.
+* The write would land on the parent's object: `global_this_object_value` (`reference.rs:3942-3956`)
+  reads `intrinsics.root(carrier, global_this_root(lower))`, and in fragment mode the root index and
+  the carrier are the enclosing realm's (`pinned_root`/`PINNED_ROOTS`, `lowerer.rs:8010`, `:8082-8085`;
+  `lower.intrinsics` is still `Some` because `intrinsics::append` runs for fragments too,
+  `lowerer.rs:9981`, and only the *bootstrap call* is suppressed, `:10346-10350`). A row write would be
+  a parent-visible side effect of `eval`, with unbounded row growth over repeated evals and the 256
+  ceiling reached silently; worse, a fragment-seeded name whose gate the *parent* never fired would
+  read a root the parent never allocated (I2 holds only for the realm that bootstrapped).
+
+Excluding is safe because the fragment loses nothing it has today: a fragment's global reads resolve
+against the enclosing realm's published values (bare-name specialization, `reference.rs:1323-1367`, and
+the pinned environment for script vars), fragment `var`s are fragment-local by contract (L7), and the
+existing eval suite pins that observable (`evidence/es5-plan-reconcile-20261226.md` R4:
+`(1,eval)('var q=1;typeof globalThis.q')` is `"undefined"`). **The fragment keeps every value answer it
+has and gains no membership** — which is the same rule the enclosing realm already follows: only the
+program that bootstraps a realm publishes its layout (`lowerer.rs:9773-9778`).
+
+`global_this_property_capacity` must take the same exclusion (§5.3): in fragment mode it returns
+today's value unchanged, because a fragment never allocates the object and `charge_initial_cells`
+(`lowerer.rs:9880-9915`, ceiling `MAX_REALM_INITIAL_CELLS = 65536`, `:956`/`:967`) must not be charged
+for rows that are never written.
+
+### 5.3 Capacity: the exact row count, and the 256 fail-closed policy
+
+The row set is exactly
+
+```
+rows = |I_now ∪ B|
+```
+
+where `I_now` ⊆ `I` is the `installed_now` subset of the 32-name table (always containing `globalThis`)
+and `B` = `graph.scope(script).order` (script bindings, declaration order, `|B| = order.len()`).
+
+**Proof.** (i) The bootstrap creates exactly one row, for `globalThis`
+(`intrinsics.rs:3412-3421`), and `globalThis ∈ I_now`. (ii) The `S1n` loop emits exactly one put for
+every name in `(I_now \ {globalThis}) \ B`: `installed_row_names` yields `PINNED_GLOBAL_KEYS` filtered
+by `frontend_installs_global` (`reference.rs:1197-1244`, `:1253-1307`) and `installed_now`, and the loop
+skips `name ∈ by_name` (§5.2). (iii) The existing binding loop emits exactly one put for every name in
+`B \ {globalThis}`, because `seed_global_property` skips only a binding named `globalThis`
+(`reference.rs:4033-4035`). (iv) The three sets are pairwise disjoint (the loop skips `B`, the binding
+loop is `B`, and `globalThis` is excluded from the two non-self terms), so their union is `I_now ∪ B` and
+each member is written once. (v) Every put with `only_if_present = false` inserts a fresh row:
+`own(...).index` is the row index when present and `header.count` when absent
+(`object.rs:1193-1199`, appended scan ending at `:1610-1616`), and `append_put` writes at
+`position = own.index` and sets `count = header.count + 1` (`object.rs:2243-2247`, `:2376-2395`).
+Hence one row per union member and no duplicates. ∎
+
+Revision 1's formula `1 + installed_global_key_count + order.len()` was wrong twice **[V]**:
+`enumeration_keys` (`reference.rs:1546-1563`) already contains `globalThis` (it is in
+`PINNED_GLOBAL_KEYS` and `frontend_installs_global` accepts it), so the leading `1` double-counted the
+self key; and a script binding that shadows an installed name was counted twice (once in the installed
+count, once in `order.len()`), while the union form subtracts it once. The correct exact formula is
 
 ```rust
-fn global_this_property_capacity(lower: &Lowerer<'_>) -> i64 {
-    1 + lower.graph.scope(lower.graph.script).order.len() as i64
+/// Rows the bootstrap object must hold: the self row, one per installed global
+/// this program demanded, one per script binding. See §5.3 for the derivation.
+/// `installed_row_names` yields `PINNED_GLOBAL_KEYS` names that pass
+/// `frontend_installs_global` and `installed_now`, in pinned order, and
+/// **excludes `globalThis`**, whose row is the bootstrap self row
+/// (intrinsics.rs:3412-3421).
+fn global_this_row_count_raw(lower: &Lowerer<'_>) -> i64 {
+    let installed = 1 + installed_row_names(lower).count() as i64;  // + self row
+    let bindings = lower.graph.scope(lower.graph.script).order.len() as i64;
+    let overlap = (installed_row_names(lower) ∪ {"globalThis"}) ∩ B;        // names in both
+    installed + bindings - overlap
 }
 ```
 
-becomes
+and `global_this_property_capacity` (`intrinsics.rs:1934-1936`) becomes the *policy* reading of it:
+
+**256 policy (fail-closed, not fail-open).** `append_put` and `reserve` both refuse a 257th row
+(`object.rs:2382`, `:1938`). Since `S1n` *adds* rows to a capacity the tree already sized, it must not
+be able to cross that ceiling. The rule:
 
 ```rust
-/// One self row, one row per installed global name (enumeration_keys order),
-/// and one per script binding. `ObjectHelpers.reserve` grows the node for
-/// runtime additions, so this is only the bootstrap size.
-fn global_this_property_capacity(lower: &Lowerer<'_>) -> i64 {
-    1 + super::super::reference::installed_global_key_count(lower)
-        + lower.graph.scope(lower.graph.script).order.len() as i64
+const GLOBAL_THIS_ROW_CEILING: i64 = 256;
+
+/// The ceiling is a *disable*, never a truncation: the seed loop and the
+/// capacity read the same predicate, so they cannot disagree.
+fn global_this_rows_enabled(lower: &Lowerer<'_>) -> bool {
+    !super::super::lowerer::fragment_mode()
+        && global_this_row_count_raw(lower) <= GLOBAL_THIS_ROW_CEILING
+}
+
+fn global_this_row_count(lower: &Lowerer<'_>) -> i64 {
+    if global_this_rows_enabled(lower) {
+        global_this_row_count_raw(lower)
+    } else {
+        1 + lower.graph.scope(lower.graph.script).order.len() as i64   // today's value
+    }
 }
 ```
 
-where `installed_global_key_count` is `enumeration_keys(lower).len() - script_binding_overlap`
-(one exposed constant instead of a second copy of the table). `global_this_request_cells`
-(FE `:1940-1950`) recomputes from this function and needs no edit; the realm budget assertion in
-`prelude/intrinsics.rs:2248` therefore stays exact. `RootLayout` (FE `:98`) is untouched: S1 adds
-**no** permanent root, no entry, no pinned index — the object keeps the single `global_this` entry.
+`global_this_property_capacity` calls `global_this_row_count`, and §5.2's gate calls
+`global_this_rows_enabled`; a fragment therefore reads today's capacity unchanged and seeds nothing.
 
-**S1d. Ordering and duplicates.** The seed loop runs before the binding loop and skips any name that
-is also a script binding, so:
-* `Object.keys(globalThis)` order = the self row (row 0), then the installed set in
-  `enumeration_keys` order (`globalThis` skipped because the key already exists), then script names —
-  i.e. P8's order with the self key moved to the front (L12);
-* a script `var Object = 5` therefore overwrites the `Object` row value in place (row 0 key reused by
-  `own` lookup) instead of appending a duplicate — same behaviour the existing
-  `seed_global_property` already relies on.
+When the union would exceed 256, `S1n` seeds **nothing** and the capacity reverts to today's
+`1 + |B|` — a program that compiles and runs today compiles and runs identically after `S1n`; it simply
+keeps the smaller row set. The boundary is exact: with `I_now = I` (every installed name demanded),
+`|I_now ∪ B| = 32 + |B| - |B ∩ I|`, so the first failing case is **225 non-shadowing script bindings**
+(`32 + 225 = 257`) and 224 bindings is the largest seeding configuration (`32 + 224 = 256`, which is
+legal because the ceiling is `> 256`, not `>= 256`). With a smaller `I_now` the boundary moves by exactly
+`32 - |I_now|` (a `Math`-only program reaches the ceiling at 249 bindings). A source can legitimately
+demand all 32 by spelling them — that is the source's own demand, not a gate this slice adds.
+`tests/javascript_es5_global_object_rows_tests.rs` pins both sides of that boundary (§9.4).
 
-**S1e. Nothing else changes.** Reads stay specialized (`:1325`), writes stay routed + mirrored
-(`:4171`/`:4373`/`:4520`), delete stays as-is (`:4049`), `for-in` stays a static unroll. S1 is not
-allowed to touch any of those; §9 pins them as regression floors.
+### 5.4 Order and duplicates, stated honestly
 
-### 5.2 What S1 changes, observably (literal)
+Revision 1 claimed the self key is overwritten in place by a shadowing `var Object = 5` and that the
+order is "self row, installed set, script names". Half of that is false **[V]**:
 
-| assertion | before S1 | after S1 |
+* the `S1n` loop **skips** script-bound names (§5.2), so a shadowed installed name has **no prior row**
+  to update: `seed_global_property` for that name appends a new row in the *binding* loop, with the
+  binding's declaration position. There is no in-place overwrite and no duplicate (assertion (iv) of
+  §5.3's proof is what prevents the duplicate).
+* `emit_global_property_put(..., false, ...)` on a *present* key would update in place
+  (`own.index` path, `object.rs:2245`), but the only keys present at that point are rows the earlier
+  iterations wrote, and the loop never repeats a name. So the append path is what runs.
+
+Honest resulting order:
+
+```
+Object.keys(globalThis) =
+    [ globalThis ]                                   // row 0, allocated at bootstrap
+  ++ [ installed-now, not script-bound, in PINNED_GLOBAL_KEYS order ]   // S1n rows
+  ++ [ script bindings, in declaration order, except a binding named globalThis ]
+```
+
+and a shadowed installed name appears at its **declaration position**, not at its pinned position. Pin
+positions therefore agree for the unshadowed installed prefix only. That is the corrected L12 (§10), and
+it also corrects the "one table, two surfaces agree by construction" claim of revision 1: `for-in` is a
+*static* unroll of the full installable table (`enumeration_keys`), while the rows are the *demanded*
+subset, so `for-in` over-approximates the row set whenever a name is installable but not demanded (L13).
+`S1n` does not create that gap — it exists today — but it must be recorded, not glossed.
+
+### 5.5 What `S1n` changes, observably (literal)
+
+| assertion | before `S1n` | after `S1n` |
 |---|---|---|
-| `Object.keys(globalThis).join()` | `"globalThis,x,…"` (self row + script names only) **[V]** | `globalThis` (the bootstrap self row, always first) then the pin prefix filtered to installed names, then script names |
-| `globalThis.hasOwnProperty('parseInt')` | `false` **[V]** | `true` |
-| `'parseInt' in globalThis` | `false` **[V]** | `true` |
-| `'parseInt' in globalThis` after `delete globalThis.parseInt` | `false` | `false` (row deleted; still the pin's P6 answer) |
-| `var a=globalThis; Object.keys(a).indexOf('Math')>=0` | `false` | `true` |
-| `globalThis[j]` where `j='isNaN'` | `undefined` | the `isNaN` value, equal to `globalThis.isNaN` **S** (computed read now has a row to find) |
-| `globalThis.notInstalled` | `undefined` | `undefined` (missing name, no row — unchanged) |
-| code size of a `globalThis`-using program | rows = 1 + script names | + 32 rows, one key String node and one ~7-statement put each |
-| realm size of a `globalThis`-using program | only the intrinsics the source itself demanded | **all 32 realm-internal intrinsics** (S1a) — the pin always installs them (P3); an *unmentioned* program still pays nothing (`global_object_unmentioned_program_pays_nothing`, tests `:123-141`) |
+| `var x=1;Object.keys(globalThis).join()` | `"globalThis,x"` **[V]** | `"globalThis,Object,TypeError,Infinity,NaN,undefined,x"` |
+| `var n=parseInt('3');var k=Math.abs(-1);Object.keys(globalThis).join()` (plus its bindings) | `"globalThis,n,k"` | `"globalThis,Object,Math,TypeError,parseInt,Infinity,NaN,undefined,n,k"` |
+| `Math.abs(-1);globalThis.hasOwnProperty('Math')` | `false` | `true` |
+| `parseInt('3');'parseInt' in globalThis` | `false` | `true` |
+| `globalThis.hasOwnProperty('Number')` with no `Number` in the source | `false` | `false` (membership absent, §5.1) |
+| `delete globalThis.Math;'Math' in globalThis` | `false` (nothing to delete) | `false` (row deleted; `delete` still answers `true`) |
+| `var a=globalThis;Object.keys(a).indexOf('Object')` | `-1` | `0` (index 1) |
+| `var j='Math';Math.abs(-1);globalThis[j]===globalThis.Math` | `undefined === function` ⇒ `false` | `true` (a row now exists for the computed read) |
+| `Math.abs(-1);var a=Object.keys(globalThis).length;(1,eval)('1');Object.keys(globalThis).length===a` | `true` | `true` (fragment adds no rows, §5.2) |
+| capacity of a `globalThis`+`Math` program | `1 + \|B\|` | `\|I_now ∪ B\|` = `7 + \|B\|` (`globalThis`, `Object`, `Math`, `TypeError`, `Infinity`, `NaN`, `undefined`) |
+| code size | self row + \|B\| puts | + one key node and one put per installed row |
+| realm size | the intrinsics the source demanded | **unchanged** — `S1n` demands nothing (I1) |
+| unmentioned program | nothing | nothing (gate unchanged, `:2605`, `:1941`) |
 
-The last row of the table is the *cost*: a `globalThis`-using program pays one own row (7 heap cells,
-`OBJECT_CELLS_PER_PROPERTY`) plus one UTF-16 key node per installed name. `global_this_request_cells`
-already models both per row; S1 only changes the count. Nothing is paid by a program that never
-mentions `globalThis` — the gate at `:2605` and `:1940` is unchanged.
+The three rows that stay `false` are the ones to read twice: after `S1n`, **`Object.keys(globalThis)` is
+not the pin's 44-key surface** — it is this realm's installed set — and no test may be written that
+expects the pin's surface.
 
-### 5.3 S2 — dynamic-key routing (the follow-up that lifts the refusals; **not** in S1)
+### 5.6 Rejected: `S1v1` (rev 1's `demand_installed_globals`) and `S1w` (demand the 32 + update tests)
 
-Only if the reviewer wants computed keys to be pin-correct rather than merely present:
+`S1v1` would set `needs_ordinary_realm`, `math_used`, `json_used`, `number/string/array_namespace_used`,
+`array_constructor_used`, `boolean_used`, `array_buffer_used`, every typed-array bit, `range_error_used`,
+`numeric_globals |= 0b1111` and every `OptionalError` bit whenever `global_this_used`. It is rejected
+because it changes demand, and demand is a committed contract:
 
-* `globalThis[k]` read: emit a dispatch over the installed set — a chain of String comparisons on the
-  materialized key, each arm returning the *bare-name* expression, default `undefined` (this is the
-  same "closed world" trick `for-in` already uses, applied at run time). Blast radius: one lowering
-  helper used by `lower_member_read`'s non-static-key arm; no new guest helper.
-* `globalThis[k] = v` write, and `delete globalThis[k]`: must go through the same sync the static
-  path uses, which in turn needs a *symbolic* binding selection from a runtime key — that is not
-  expressible with today's emitter (`sync_global_this_property_binding` takes a `BindingId`, FE
-  `:4373`). This half of S2 requires either an emitted if-chain per script binding (unbounded) or
-  S3. Record it; do not half-do it.
+* `tests/javascript_es5_global_object_tests.rs:144-158` — the five optional errors must read
+  `undefined` when unnamed; the gate makes them constructors.
+* `:394-424` — a reassigned alias must not install `__compat_es5_numeric_call` or
+  `__compat_es5_global_env_get/set`; `0b1111` installs the numeric dispatcher and its `expect` path
+  regardless of aliasing.
+* `tests/javascript_es5_regexp_tests.rs:2995-3043` — the split refusal's caught value must have the
+  *private* InternalError prototype (`hasOwnProperty("name") === false`,
+  `getPrototypeOf(e) !== getPrototypeOf(TypeError.prototype)`, `proto.name === "InternalError"`,
+  `proto.constructor.prototype === proto`). Selecting `OptionalError::Internal` flips
+  `split_fallback_private_proto_live` (`intrinsics.rs:1769-1771`) for any source that also selects
+  `split` and replaces that shape with the public `InternalError.prototype` (`:2528-2560` records the
+  public variant as a *different* case).
+* It also pays the realm cost the pin pays for every program (`P3`), for a slice that is not claiming
+  P3's membership — so it buys nothing the corrected verdict (§0.6) can use.
 
-### 5.4 S3 — the object as storage (architecture-level; **not** in this slice)
+`S1w` (demand the 32 and update the three expectations above) is rejected for the same reason from the
+other side: it would convert three committed regression contracts into "expected failure" for a
+promotion that the label section (§0.6) no longer claims. If a future cycle wants pin-complete
+membership, the honest route is S3 (§5.7) or an explicit product decision on unconditional realm
+installation — not a silent widening inside an evidence task.
 
-The real `API:globalThis` (D) closure. Sketch, deliberately not specified in detail here because it
-cannot be done without reworking slot storage:
+### 5.7 S2 / S3 (unchanged, still not in this slice)
 
-* every global name's canonical cell becomes the object row (`JS_PROP_VARREF` analogue): bare reads
-  and writes compile to a row access, so untracked receivers, computed keys, aliasing and closures all
-  agree for free;
-* `global_binding::Plan`'s `mutated`/`initial` bitmask and `original_value` reconstruction survive only
-  as *bootstrap* facts, not as the storage model;
-* the eval pinned layout (`PinnedGlobals`) becomes a mapping name → row index instead of
-  name → environment entry, and `__compat_es5_global_env_get/set` become aliases of the object
-  get/put;
-* the object must then exist whenever *any* global can be observed, which changes demand gating from
-  "mentions `globalThis`" to "has a global" — a per-program cost this slice must not pay.
-
-**Precise Core-delta answer for S3 too: still zero.** Row storage, varref semantics, detach-on-delete
-and the closure cell are all guest-heap constructs; Core only ever sees guest `Map`/`Value` payloads.
-The absent piece is *frontend value representation*, not a Core primer.
+* **S2, dynamic-key routing.** `globalThis[k]` read: a dispatch over the installed set (String
+  comparisons on the materialized key, each arm the bare-name expression, default `undefined`) — the
+  same closed-world trick `for-in` uses, at run time. `globalThis[k] = v` and `delete globalThis[k]`
+  need a *symbolic* binding selection, which today's emitter cannot express
+  (`sync_global_this_property_binding` takes a `BindingId`, `reference.rs:4373`).
+* **S3, the object as storage.** Every global name's canonical cell becomes the object row; bare reads
+  and writes compile to a row access, so untracked receivers, computed keys, aliasing and closures
+  agree for free; `PinnedGlobals` becomes name → row index; the object must then exist whenever *any*
+  global can be observed. **Core delta: still zero** (row storage, detach-on-delete and the closure
+  cell are guest-heap constructs; the absent piece is frontend value representation).
 
 ---
 
 ## 6. Ownership: capacity, roots, GC
 
-| concern | today | after S1 |
+| concern | today | after `S1n` |
 |---|---|---|
 | permanent root | one entry `global_this` (`intrinsics.rs:98`, `:1735`) | unchanged (no new entry) |
-| bootstrap allocation | `capacity = 1 + script order` (`:1934`) | `1 + installed + script order` |
-| cell accounting | `global_this_request_cells` (`:1940`) | recomputed from the same formula; realm budget assert at `:2248` stays exact |
-| growth | `reserve` reallocates the node and refreshes addresses; ≤256 properties (`object.rs:1909-1930`, `:3169`) | unchanged; installed rows are seeded at bootstrap, so no reserve on the common path |
-| GC ownership | the object is reachable from the permanent root frame (`root_enter`); key Strings are rooted while the put runs and cleared afterwards (`reference.rs:4044-4046` clears key/rhs/object) | unchanged: the loop must clear the key node per iteration (`emit → put` does it; the loop then clears only its temp value) |
-| frames | rows are written in the intrinsic frame's stage (`stage` frame, `intrinsics.rs:3223`) and the prologue's script frame | the prologue seeds rows in the *script* frame, exactly like `seed_global_property` does today (`:4030-4046` uses `lower.bind_temp`+`clear_root`) |
+| bootstrap allocation | `capacity = 1 + \|B\|` (`:1934-1936`) | `\|I_now ∪ B\|` (§5.3), or `1 + \|B\|` when disabled |
+| cell accounting | `global_this_request_cells` (`:1940-1948`) | recomputed from the same function; only the row term moves (§6.1) |
+| growth | `reserve` reallocates and refreshes addresses; ≤256 rows (`object.rs:1909-1940`) | unchanged; installed rows are seeded at bootstrap, so the common path never reserves |
+| GC ownership | key Strings are rooted while the put runs and cleared after (`reference.rs:4022-4028`) | unchanged: the loop clears only its temp value; the helper clears object/key/rhs |
+| frames | rows are written in the intrinsic stage frame (`intrinsics.rs:3392-3421`) and the prologue's script frame | prologue rows are written in the *script* frame, exactly like `seed_global_property` today |
+| init-cell budget | 65536 (`lowerer.rs:956`, `:967`) | + `Σ(6 + len(name))` for the seeded key nodes (≤ 31 × ~15 ≈ 465 cells) and + `7 × (rows - today)` pre-reserved through capacity; both are inside the budget |
+| init-node budget | `2 * global_this_used` for object + self key (`lowerer.rs:9960`) | + 1 per seeded key, charged automatically by `begin_node` (`charge_node_request` increments `init_nodes`, `lowerer.rs:981-1006`) |
 
-One budget caveat to measure at implementation, not to guess: a realm that selects every intrinsic
-and then mentions `globalThis` grows the bottom frame by `installed_count * OBJECT_CELLS_PER_PROPERTY`
-(≈ 32 × 7 = 224 cells with the current `frontend_installs_global` set). `selected_root_capacity`
-(FE `:1819-1830`) is a *frame* capacity, not a cell budget, so this grows `init_cells` only; if a
-capacity witness is exact, rebaseline it in the same commit and record why (mirrors the R14 pattern in
-`evidence/es5-own-this-design.md`).
+### 6.1 Request-cell accounting: what must move and what must not
+
+`global_this_request_cells` (`intrinsics.rs:1940-1948`) has exactly two terms that `S1n` touches:
+
+1. **capacity** — must become `global_this_row_count(lower)`. This is the row array
+   (`capacity * OBJECT_CELLS_PER_PROPERTY`).
+2. **the key-node term** — **must not change.** Revision 1 said the function "already models both per
+   row", which is wrong in both directions **[V]**. It carries exactly one key node,
+   `6 + len("globalThis")`, because the *bootstrap's own* self key is emitted by `string()`
+   (`intrinsics.rs:1510-1540`, raw `node_begin`, nothing charged). The `S1n` keys, in contrast, go
+   through `emit_utf16_node` (`lowerer.rs:5992-6011`, `count = STRING_HEADER_CELLS + len`) →
+   `begin_node` → `charge_node_request`, which adds `RAW_HEADER_CELLS` and calls `charge_initial_cells`
+   *and* increments `init_nodes` (`lowerer.rs:981-1006`). Charging them again in
+   `global_this_request_cells` would double-count `Σ(6 + len)` against the 65536 budget.
+
+So the corrected function is
+
+```rust
+pub(crate) fn global_this_request_cells(lower: &Lowerer<'_>) -> u64 {
+    if !lower.global_this_used.get() {
+        return 0;
+    }
+    (layout::RAW_HEADER_CELLS as u64
+        + layout::OBJECT_HEADER_CELLS as u64
+        + global_this_property_capacity(lower) as u64 * layout::OBJECT_CELLS_PER_PROPERTY as u64)
+        + 6
+        + "globalThis".encode_utf16().count() as u64
+}
+```
+
+i.e. **the body is unchanged**; only `global_this_property_capacity`'s return value moves. That is the
+whole request-cell delta, and it is one line.
 
 ---
 
 ## 7. Admission and error channel
 
-* S1 adds **no** admitted syntax and **no** new diagnostic. Every row is emitted from constructs the
+* `S1n` adds **no** admitted syntax and **no** diagnostic. Every row is emitted from constructs the
   frontend already admits (`ast::Expr::Ident` at script scope, the object helpers).
-* Refusals stay where they are: unresolved bare names (`unknown local '{}'`, FE `reference.rs:576-608`;
-  fragment flavour: "`{}` is not a global of the enclosing realm"), `var undefined`
-  (`:2671-2679`), and the `for-in` shape gates (`:1519-1531`). S1 does not move any of them.
-* Runtime errors stay guest `TypeError`s raised by the realm (`__compat_es5_ref_put`,
-  `__compat_es5_delete_property`, `in` on a non-object). A row seed cannot raise: it is a
-  `trusted_data`-shaped put with a bootstrap-capacity node.
-* If the seed loop is ever reachable in *fragment* mode (it is not: it is inside `instantiate`'s
-  `scope == script` branch, and a fragment's script scope is its own fragment), it must not seed:
-  fragments address the enclosing realm's object through `pinned_root("global_this")` (FE
-  `lowerer.rs:8010`) and must not write rows the parent owns. S1 keeps that property by construction;
-  a test asserts it (§9.5).
+* Refusals stay where they are: unresolved bare names (`unknown local '{}'`, `reference.rs:576-608`;
+  fragment flavour `` `{}` is not a global of the enclosing realm ``, `:603-608`), `var undefined`
+  (`:2671-2679`), and the `for-in` shape gates (`:1519-1534`).
+* Runtime errors stay guest `TypeError`s raised by the realm. A row seed cannot raise: it is a
+  `trusted_data`-shaped put into a node the bootstrap pre-sized.
+* A name whose `installed_now` is false is **skipped silently** — no error, no fallback row. That is
+  the fail-closed direction for both the gate (§5.1) and the 256 ceiling (§5.3).
 
 ---
 
-## 8. Zero-Core-delta claim
+## 8. Zero-Core-delta recheck
 
-**Mandatory: 0. Optional: 0.**
+**Mandatory: 0. Optional: 0.** Re-read against the `S1n` shape (not rev 1's):
 
-* the object is a guest `Map`-shaped heap node; its rows are guest cells; the root frame is guest
-  state (`prelude/heap.rs` `root_enter`); Core executes IR, and S1 only adds `Let`/`Call`/`Assign`
-  statements to functions Core already runs today;
-* no new root entry ⇒ no new `RootLayout` key ⇒ no new catalog description ⇒ the fragment catalog
-  contract (`runtime/eval.rs:112`, `:726-742`) is untouched;
+* the object is a guest `Map`-shaped heap node; its rows are guest cells; the root frame is guest state
+  (`prelude/heap.rs` `root_enter`); `S1n` adds `Let`/`Call`/`Assign` statements to a function Core
+  already executes (`__compat_es5_intrinsic_bootstrap`) and to the script prologue;
+* **no new root entry** ⇒ no new `RootLayout` key (`intrinsics.rs:98-110` unchanged) ⇒ no new catalog
+  description ⇒ the fragment catalog contract (`runtime/eval.rs:112`, `:726-742`) is untouched;
 * no new host import; no `Value`/`Map` payload change; no `VmError` variant; no frame-count change;
-* the eval pinned layout (`PinnedGlobals`, `runtime/eval.rs:179-190`) is not touched by S1.
+* the eval pinned layout (`PinnedGlobals`, `runtime/eval.rs:179-190`) is untouched;
+* the only *cell* movement is inside the realm initialization budget (`MAX_REALM_INITIAL_CELLS`,
+  `lowerer.rs:956`), which is frontend-side accounting, not a Core contract.
 
-Explicitly *not* claimed: `VmError::Fatal`, entry parameters, external bindings, `function_index →
-prototype_id`, `callable_for_prototype`. None moves.
+Explicitly *not* claimed and *not* moved: `VmError::Fatal`, entry parameters, external bindings,
+`function_index → prototype_id`, `callable_for_prototype`.
 
 ---
 
 ## 9. Test plan
 
 New suite `tests/javascript_es5_global_object_rows_tests.rs`, same `execute()`/`assert_guest_bool`
-harness as `tests/javascript_es5_global_object_tests.rs:21-51`. Rows below are literal; every one is an
-assertion this repository can check without a Node oracle (the shapes are pin-only, and the existing
-global-object suite already avoids Node for them).
+harness as `tests/javascript_es5_global_object_tests.rs:21-51`. Expected values below are literal and
+were derived from the §5.3 proof + the §5.1 table, not from a run. Every row is written in the suite as
+`var actual = <expr>; actual === <expected>` (or `&&`-joined booleans), because `assert_guest_bool`
+compares one boxed Boolean.
 
-**9.1 Membership (the S1 movement)**
+### 9.1 Membership (the `S1n` movement) — `[S]` to certify
 
 | id | source | expected |
 |---|---|---|
-| T1 | `var k='';for(var i in globalThis)k=k+i+',';globalThis.hasOwnProperty('parseInt')&&k.indexOf('parseInt,')>=0` | `true` |
-| T2 | `var x=1;var k=0;Object.keys(globalThis).join()` compared with the literal string `"globalThis,Object,Number,Boolean,String,Array,Math,JSON,EvalError,RangeError,ReferenceError,SyntaxError,TypeError,URIError,InternalError,ArrayBuffer,Uint8ClampedArray,Int8Array,Uint8Array,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array,parseInt,parseFloat,isNaN,isFinite,Infinity,NaN,undefined,x,k"` | `true` |
-| T3 | `globalThis.hasOwnProperty('Math') && globalThis.hasOwnProperty('globalThis') && !globalThis.hasOwnProperty('nope')` | `true` |
-| T4 | `('parseInt' in globalThis) && ('globalThis' in globalThis) && !('nope' in globalThis)` | `true` |
-| T5 | `var a=globalThis; Object.keys(a).indexOf('ArrayBuffer')>=0 && Object.keys(a).indexOf('globalThis')>=0` | `true` |
+| T1 | `var x=1;Object.keys(globalThis).join()` | `"globalThis,Object,TypeError,Infinity,NaN,undefined,x"` |
+| T2 | `var n=parseInt('3');var k=Math.abs(-1);Object.keys(globalThis).join()` | `"globalThis,Object,Math,TypeError,parseInt,Infinity,NaN,undefined,n,k"` |
+| T3 | `Math.abs(-1);globalThis.hasOwnProperty('Math') && ('Math' in globalThis) && !globalThis.hasOwnProperty('Number') && !('Number' in globalThis)` | `true` |
+| T4 | `parseInt('3');globalThis.hasOwnProperty('parseInt') && globalThis.parseInt===parseInt` | `true` |
+| T5 | `var a=globalThis;Object.keys(a).indexOf('Object')===1 && Object.keys(a).indexOf('globalThis')===0` | `true` |
+| T6 | `var j='Math';var k=Math.abs(-1);globalThis[j]===globalThis.Math && typeof globalThis[j]==='function'` | `true` |
+| T7 (negative) | `var j='Number';var k=Object.keys(globalThis).join();!globalThis.hasOwnProperty('Number') && !('Number' in globalThis) && globalThis[j]===undefined && k.indexOf('Number')<0` | `true` |
+| T8 (negative, `L2`) | `var k=Object.keys(globalThis).join();!globalThis.hasOwnProperty('Function') && !globalThis.hasOwnProperty('Date') && k.indexOf('Function')<0` | `true` |
+| T9 (`L2b`) | `encodeURI('a b');globalThis.encodeURI===encodeURI && !globalThis.hasOwnProperty('encodeURI')` | `true` |
 
-T2's literal is the for-in test's prefix (`tests/javascript_es5_global_object_tests.rs:114`) minus the
-twelve names this frontend does not install (`Function, Date, RegExp, Error, eval, console,
-performance, print, gc, load, setTimeout, clearTimeout`), re-ordered with the self key first (L12), and
-followed by the two script names the source declares. **T1 and T2 must agree on the set** — that is the
-"one table, two surfaces" check S1 buys; the only permitted difference between them is the position of
-`globalThis`.
+T7–T9 are the ones a reviewer should insist on: they pin the *narrowing* as behaviour, so a later code
+change cannot silently widen `S1n` into `S1v1`.
 
-**9.2 Value agreement (rows must not contradict static reads)**
-`globalThis.hasOwnProperty('parseInt') && globalThis.parseInt === parseInt` → `true`;
-`var j='isNaN'; typeof globalThis[j]==='function' && globalThis[j]===globalThis.isNaN` → `true`
-(this is the computed-read *presence* case S1 does fix; it does not claim post-mutation freshness,
-§10 L3).
+### 9.2 Value agreement (rows must not contradict static reads)
 
-**9.3 Identity and prototype (floors)**
-`globalThis.globalThis===globalThis && globalThis.Object===Object && globalThis.toString===Object.prototype.toString`
-→ `true`. `globalThis.hasOwnProperty('toString')===false` → `true` (row set is own-only).
+`Math.abs(-1);globalThis.Math===Math` → `true`; `parseInt('3');globalThis.parseInt===parseInt` →
+`true`; `globalThis.undefined===undefined && globalThis.NaN!==globalThis.NaN &&
+globalThis.Infinity===1/0` → `true`; `globalThis.TypeError===TypeError` → `true`.
+These four are the R1 floor (seed expression == static-read expression) for the four value families
+(`Object`, a namespace, a numeric global, the literals) plus `TypeError`.
 
-**9.4 Script binding ↔ row, still two-way for static paths (floors)**
-`var x=1;globalThis.x===1 && (globalThis.x=2, x===2)` → `true`;
-`var g=globalThis; g.x=3; x===3` → `true`; `function f(){var s=globalThis;s.x=7;}f(); x===7` → `true`;
-`delete globalThis.parseInt; typeof globalThis.parseInt==='undefined' && typeof parseInt==='function'`
-→ `true`; `globalThis.probe=41; globalThis.probe===41 && ('probe' in globalThis)` → `true`.
+### 9.3 Order, shadowing and duplicates
 
-**9.5 Boundaries S1 must not cross**
-* fragment: `var ir = parse("(1,eval)('typeof globalThis')")` style test — the fragment compiles and
-  the parent publishes the layout; assert the fragment's IR contains **no** row-seeding function
-  (`seed_installed_globals` is not emitted in fragment mode; anchor: `instantiate` is parent-only,
-  but the test makes the property explicit). Reuse the harness in
-  `tests/javascript_es5_eval_globals_wiring_tests.rs:37-67`.
-* demand: `compile_javascript_es5_source("1;")` still has no `globalThis` constant and no
-  `__compat_es5_intrinsic_bootstrap` (the existing assertions `:123-141`, `:394-410`, copied).
-* unknown property: `typeof globalThis.notInstalled==='undefined'` unchanged (`:86-91`).
+| id | source | expected |
+|---|---|---|
+| T10 | `var Math=5;Object.keys(globalThis).join()` | `"globalThis,Object,TypeError,Infinity,NaN,undefined,Math"` — one row, at the binding's declaration position, no duplicate |
+| T11 | `var Math=5;Math===5 && globalThis.Math===5` | `true` (binding ↔ row two-way, static path) |
+| T12 | `var saved=globalThis;var globalThis=5;Object.keys(saved).join()==='globalThis,Object,TypeError,Infinity,NaN,undefined,saved' && typeof globalThis==='number' && globalThis===5 && saved.globalThis===5` | `true` — the `globalThis` binding adds no second self row |
+| T13 | `var x=1;delete globalThis.x;var k=Object.keys(globalThis).join();k.indexOf('x')<0 && globalThis.x===undefined && x===1` | `true` |
 
-**9.6 Regression floors (must stay green unchanged)**
-`tests/javascript_es5_global_this_tests.rs` (9), `tests/javascript_es5_global_object_tests.rs` (25),
-`tests/javascript_es5_global_binding_tests.rs` (19), and the demand/alias assertions in
-`tests/javascript_es5_eval_globals_wiring_tests.rs` (11). The S1 commit's receipt must be
-`cargo test --test javascript_es5_global_object_rows_tests --offline --locked -- --test-threads=4`
-plus those four files, per-target, with the pass/ignore counts recorded exactly as the plan's
-reconciliation does (`evidence/es5-plan-reconcile-20261226.md:73-79` style).
+### 9.4 Capacity, ceiling and the fragment exclusion
+
+| id | source | expected |
+|---|---|---|
+| T14 | the all-demanded prelude (`Math;JSON;Number;Boolean;String;Array;ArrayBuffer;Uint8ClampedArray;Int8Array;Uint8Array;Int16Array;Uint16Array;Int32Array;Uint32Array;Float32Array;Float64Array;parseInt;parseFloat;isNaN;isFinite;EvalError;ReferenceError;SyntaxError;URIError;InternalError;RangeError;TypeError;Object;`) + 224 script bindings `v0…v223` + `Object.keys(globalThis).length` | `256` (`32 + 224`, exactly at the ceiling) |
+| T15 | the same prelude + 225 script bindings + `Object.keys(globalThis).length` | `226` (`1 + 225`: seeding disabled, no assert, no halt) |
+| T16 | `var a=Object.keys(globalThis).length;Math.abs(-1);(1,eval)('1');Object.keys(globalThis).length===a` | `true` (fragment added no rows) |
+| T17 | `globalThis.hasOwnProperty('parseInt')===false && Object.keys(globalThis).join()==='globalThis,Object,TypeError,Infinity,NaN,undefined'`, and compile-only `parse("globalThis;")` has no function named `__compat_es5_numeric_call` / `__compat_es5_global_env_get` | `true` (I1: no numeric/env demand from `S1n`) |
+| T18 | `parse("1;")` still has no `globalThis` constant and no `__compat_es5_intrinsic_bootstrap` (copied from `tests/javascript_es5_global_object_tests.rs:124-141`, `:231-248`) | `true` |
+
+T16 is the fragment guarantee expressed as behaviour; a structural variant (asserting the fragment IR
+contains no `__compat_es5_get_own_property` call keyed on the parent's `global_this_root`) may be added
+using `tests/javascript_es5_eval_globals_wiring_tests.rs:37-67`, but the behavioural form is the one
+that cannot be gamed.
+
+### 9.5 The existing suites: what stays green and, precisely, why
+
+The 9-test and 25-test suites were read in full at a300501 **[V]**; the decisive assertions that could
+complete a targeted run are green at this HEAD **[T]** (§13.2), the rest are **[S]** pending.
+`S1n` touches none of their expectations. The three assertions that a *demand* slice would have broken,
+and that a *no-demand* slice leaves alone:
+
+| existing assertion | file:line | why `S1n` leaves it green |
+|---|---|---|
+| five optional errors read `undefined` when unnamed | `javascript_es5_global_object_tests.rs:144-158` | `optional_errors_used` is untouched; no row ⇒ no member ⇒ same `undefined` |
+| reassigned alias installs neither numeric nor env helpers | `:394-424` | `numeric_globals` untouched; `S1n` never writes a demand flag |
+| split refusal keeps the private InternalError prototype | `javascript_es5_regexp_tests.rs:2995-3043` | `OptionalError::Internal` selection untouched ⇒ `split_fallback_private_proto_live` unchanged |
+| `for-in` prefix is the static table | `javascript_es5_global_object_tests.rs:107-121` | `for-in` is a compile-time unroll; `S1n` does not touch `enumeration_keys`'s consumers |
+| `hasOwnProperty('globalThis')`/`indexOf` before and after delete | `javascript_es5_global_this_tests.rs:83` | the self row and its delete are unchanged; no added key contains `globalThis` |
+
+Regression floors (must stay green unchanged): `tests/javascript_es5_global_this_tests.rs` (9),
+`tests/javascript_es5_global_object_tests.rs` (25), `tests/javascript_es5_global_binding_tests.rs` (19),
+`tests/javascript_es5_eval_globals_wiring_tests.rs` (11). The `S1n` commit's receipt must be per-target
+pass/ignore counts in the shape of `evidence/es5-plan-reconcile-20261226.md:73-79`.
 
 ---
 
 ## 10. Limitations, recorded before the slice (no overclaiming)
 
-| id | limitation | pin answer | why S1 cannot fix it |
+| id | limitation | pin answer | why `S1n` cannot fix it |
 |---|---|---|---|
-| L1 | **storage identity**: `var x` and `globalThis.x` are a slot plus a mirrored row; a write through an untracked receiver (`set(globalThis)` param, derived alias, computed key) updates one and not the other | one `JS_PROP_VARREF` cell (P4) | needs S3 |
-| L2 | **twelve globals stay out of the rows**: `Function, Date, RegExp, Error, eval, console, performance, print, gc, load, setTimeout, clearTimeout` — they are either not first-class values in this realm (`Error`, `RegExp`, and `Date` without its clock) or need a host-catalog entry the CLI adds per source name (`eval`, `load`, `Function`, `console`, `print`, `gc`, both timers), so they cannot be demanded for every `globalThis` program; `Object.keys`/`hasOwnProperty`/`in` miss them even after S1 | all 44 are installed (P3) | demanding host-catalog names on every route is not a frontend-local decision (the catalog is chosen per source by the CLI, `src/bin/pd-vm-compat-run.rs:20-40`); the remaining four need first-class values that do not exist yet |
-| L3 | **computed read freshness**: `globalThis[k]` returns the row, which is a bootstrap snapshot; after a write that did not mirror (L1) it can be stale | live cell | needs S2/S3 |
+| L1 | **storage identity**: `var x` and `globalThis.x` are a slot plus a mirrored row; a write through an untracked receiver (parameter, derived alias, computed key) updates one and not the other | one `JS_PROP_VARREF` cell (P4) | needs S3 |
+| L2 | **twelve globals stay out of the rows**: `Function`, `Date`, `RegExp`, `Error`, `eval`, `console`, `performance`, `print`, `gc`, `load`, `setTimeout`, `clearTimeout` — not first-class values in this realm (`Error`, `RegExp`, `Date` without its clock) or host-catalog names the CLI adds per source (`eval`, `load`, `Function`, `console`, `print`, `gc`, both timers) | all 44 installed (P3) | demanding host-catalog names on every route is not a frontend-local decision (`src/bin/pd-vm-compat-run.rs:20-40`); the rest need first-class values that do not exist |
+| L2b | **four installed globals stay out of the rows**: `encodeURI`, `encodeURIComponent`, `decodeURI`, `decodeURIComponent` are realm-internal functions this frontend installs (`global_binding.rs:14-17`, `prelude/uri.rs:437`, `reference.rs:1414-1416`), yet they are absent from `PINNED_GLOBAL_KEYS` (`reference.rs:1197-1244`), so `for-in` already excludes them (`URI_GLOBALS_ABSENT_FROM_PIN`, `:1246-1251`, `:1556`). A row would make `Object.keys(globalThis)` enumerate a key the pin's object does not have, i.e. it would *create* a mismatch instead of fixing one | the pin has no URI globals at all | the choice is already made by the pinned prefix; recorded here because revision 1's "32 realm-internal values" wording implied a complete list and did not |
+| L3 | **computed read freshness**: `globalThis[k]` returns the row, a bootstrap snapshot; after a write that did not mirror (L1) it can be stale | live cell | needs S2/S3 |
 | L4 | **computed write sync**: `globalThis[k]=v` writes the row only | writes the cell (P4) | needs S2's symbolic dispatch or S3 |
-| L5 | **additions are not bindings**: `globalThis.probe=41; probe` is a compile refusal `unknown local 'probe'` | `probe` becomes a global (P7) | needs the compile-time name table to accept open-world names — a *frontend admission* change, not an object change |
-| L6 | **`for-in` is a compile-time unroll**: runtime-added properties never enumerate | runtime enumeration (P7/P8) | needs a real enumerator over rows (possible later: `Object.keys` already enumerates rows at run time) |
-| L7 | **eval/Function vars are fragment-local** (`evidence/es5-plan-reconcile-20261226.md` R4) | a global `var` (P4) | fragment storage model, not the object |
-| L8 | **`var undefined`** stays refused with the message that says why (FE `:2671-2679`) | legal | needs descriptors + a non-writable-ish `undefined` cell |
-| L9 | **no property attributes** are modelled beyond the `(w,e,c)` triple; `Object.defineProperty(globalThis, …)` semantics are the pin's loose ones (mqjs has no attribute bits, PIN `:2970-2985`) | same looseness | match, but must be *stated*: the pin is not ES5 here |
+| L5 | **additions are not bindings**: `globalThis.probe=41; probe` is a compile refusal `unknown local 'probe'` | `probe` becomes a global (P7) | needs an admission change on the name table, not an object change |
+| L6 | **`for-in` is a compile-time unroll**: runtime-added properties never enumerate | runtime enumeration (P7/P8) | needs a real enumerator over rows (`Object.keys` already enumerates at run time) |
+| L7 | **eval/Function vars are fragment-local** (`evidence/es5-plan-reconcile-20261226.md` R4) | a global `var` (P4) | fragment storage model, not the object; §5.2 keeps fragments from writing the parent's rows |
+| L8 | **`var undefined`** stays refused with the message that says why (`reference.rs:2671-2679`) | legal | needs descriptors + a non-writable-ish `undefined` cell |
+| L9 | **no property attributes** beyond `(w,e,c)`; `Object.defineProperty(globalThis, …)` is the pin's loose form (mqjs has no attribute bits, PIN `:2970-2985`) | same looseness | match, but stated: the pin is not ES5 here |
 | L10 | **no global-object class brand**: `Object.prototype.toString.call(globalThis)` is `"[object Object]"` | same (P1/P9) | match |
-| L11 | `this` at script scope is `null`, not the global object | the pin's own answer is `null` (recorded `:62-67`) | match, pin-specific |
-| L12 | **key order differs in one position**: `Object.keys(globalThis)` starts with the self key (it is row 0, created before any seeded row), while `for-in` (static pin list) and the pin put `globalThis` after `undefined` | pin order = stdlib table order (P8) | the self row is created at bootstrap, before the seed loop; moving it would need a second allocation pass, and no consumer is known to depend on the position |
+| L11 | `this` at script scope is `null` | the pin's own answer is `null` (`tests/javascript_es5_global_object_tests.rs:62-67`) | match, pin-specific |
+| L12 | **key order differs**: `Object.keys(globalThis)` starts with the self key (row 0, created before any seeded row) while `for-in` puts `globalThis` after `undefined`; and a script binding that shadows an installed name appears at its **declaration position**, not at the name's pinned position | pin order = stdlib table order (P8) | the self row is created at bootstrap before the seed loop; moving it needs a second allocation pass, and no consumer is known to depend on the position. Corrected from rev 1, which claimed a shadowing `var Object=5` is rewritten in place |
+| L13 | **`for-in` over-approximates the row set**: `enumeration_keys` unrolls the full installable table (`reference.rs:1546-1563`), so a program that never demanded `Math` still hears `Math` from `for-in` while `hasOwnProperty('Math')` is `false`. `Object.keys` is the truthful one | one surface | a demand-aware `for-in` unroll would be a *lowering* change on the same static table; recorded as follow-up, not done here |
+| L14 | **membership is program-relative**: the same language-level question (`'Math' in globalThis`) answers differently depending on whether the source used `Math` | one answer | that is the whole point of demand-gated installation; it is why §0.6 refuses the limited-P promotion |
+| L15 | **no rows in fragments**: eval/`Function` code adds no own properties, so `(1,eval)('Math.abs(-1);1')` leaves the parent's `Object.keys` unchanged, while the pin's `eval` would install real globals | globals | fragment ownership rule (§5.2); L7's object-side counterpart |
 
-None of these is Core-blocked. L1/L4/L5/L6 are the four that keep `API:globalThis` at D.
+`L1`, `L3`, `L4`, `L5`, `L6`, `L14` are the six that keep `API:globalThis` at D and `LANG:global_object`
+at M.
 
 ---
 
@@ -631,103 +796,147 @@ None of these is Core-blocked. L1/L4/L5/L6 are the four that keep `API:globalThi
 
 | # | risk | anchor | mitigation |
 |---|---|---|---|
-| R1 | the seed loop's value expression diverges from the static-read expression for one name (two answers for one property) | `reference.rs:231-560` vs `:1325-1365` | seed with the *same* lowering (`lower.expr(Ident)` at script scope) and assert T2/T9.2 equality for `parseInt`, `Math`, `ArrayBuffer`, `undefined` |
-| R2 | duplicate rows when a script binding shadows an installed name (`var Object=5`) | `own` lookup in `emit_global_property_put` | explicit skip of script-bound names in the seed loop (§5.1 S1c) + test |
-| R3 | capacity/frame budget regression | `intrinsics.rs:1819-1830`, `:1934`, `:2248` | one formula, both consumers; measure `init_cells` delta at implementation and rebaseline any exact witness in-commit |
-| R4 | row seeding in fragment mode writes the parent's object | `lowerer.rs:7993`, `:8010` | S1 stays inside `instantiate`'s `scope == script` branch; §9.5 asserts the fragment IR has no seeding |
-| R5 | `Object.keys` order drift vs the pinned prefix | `:1546-1563`, test `:114` | single table (`enumeration_keys`); T2 pins the literal string |
-| R6 | overclaiming the row on the strength of S1 | plan `:202`, `:1253` | §10 is part of the deliverable; the recommendation in §12 is explicit about which label moves and which does not |
+| R1 | the seed expression diverges from the static-read expression (two answers for one property) | `reference.rs:231-572` vs `:1323-1367` | seed with the same lowering (`lower.expr(Ident)` at script scope); T4/§9.2 assert equality for the four value families |
+| R2 | a duplicate row when a script binding shadows an installed name | `seed_global_property` early return + loop skip | §5.3 proof (iv) + T10/T12 |
+| R3 | capacity/frame budget regression | `intrinsics.rs:1934-1948`, `lowerer.rs:956` | one formula, both consumers; the request-cell body does not move (§6.1); T14/T15 pin the boundary |
+| R4 | a row write in fragment mode reaches the parent's object | `lowerer.rs:8071-8092`, `:10346-10350`, `:10463` | explicit `!fragment_mode()` on the gate **and** on the capacity (§5.2); T16 |
+| R5 | `Object.keys` order drift vs the pinned prefix | `reference.rs:1197-1244`, `:1546-1563` | single table (`installed_row_names` reuses `PINNED_GLOBAL_KEYS` + `frontend_installs_global`); T1/T2 literals; L12/L13 record the two honest differences |
+| R6 | overclaiming the row as the pin's object | plan `:202`, `:1253` | §0.6 (no promotion), §5.1 (absent-membership list), T7-T9 (negative pins) |
+| R7 | a 257th row trips a guest assert | `object.rs:2382`, `:1938` | the fail-closed ceiling (§5.3); T14/T15 |
 
-**Stop conditions.** Stop and rewrite this document rather than widen the slice if: (a) a seeded name
-turns out to be *not* installed by the frontend in some demand state (the table must shrink, not grow);
-(b) the seed loop cannot run before the binding loop without changing for-in/`Object.keys` order;
-(c) `global_this_used` turns out not to be set by validation before `intrinsics::append` (it is set in
-`script_needs_ordinary_realm`/`validate_statements`, FE `:6429`/`:7751`, so this is a read-check);
-(d) any existing suite pins `hasOwnProperty('parseInt') ===
-false` or an `Object.keys(globalThis)` string — that would mean the tree already encodes the facade
-as intended behaviour and S1 must be re-argued, not pushed.
+**Stop conditions.** Rewrite rather than widen if: (a) a seeded name turns out not to be installed in
+some demand state (the table must shrink, not grow); (b) the seed loop cannot run before the binding
+loop without changing `for-in`/`Object.keys` order (it can: the two loops touch disjoint name sets);
+(c) `global_this_used` turns out not to be set by validation before `intrinsics::append` (it is: `:6435`
+inside `script_needs_ordinary_realm`, called at `lowerer.rs:8604` before `:9981`); (d) any existing
+suite pins `hasOwnProperty('parseInt') === false` *for a source that demanded `parseInt`* or an
+`Object.keys(globalThis)` string — no suite does **[V]** (§9.5).
 
 ---
 
 ## 12. Recommendation
 
-**Smallest slice that moves `LANG:global_object` without overclaiming: S1 (S1a + S1b + S1c), plus the
-test suite in §9.**
+**Ship `S1n` (§5) as a behaviour-truthfulness slice, and promote nothing.**
 
-* it is **three edits in two frontend files** (`reference.rs`: the demand gate at the end of
-  `script_needs_ordinary_realm` + the seed loop/helper; `intrinsics.rs`: the capacity formula) and
-  **zero Core deltas**;
-* its cost is stated, not hidden: a `globalThis`-mentioning program installs the 32 realm-internal
-  intrinsics (§5.2), which the pin installs unconditionally for every program and this frontend
-  installs only under this demand;
-* it changes four observable answers (`Object.keys`, `hasOwnProperty`, `in`, computed-read presence)
-  from "script names only" to "the installed set", which is precisely the part of the row's wording
-  — *"globalThis、全局属性与var绑定关系"* — that the object can honestly own today;
-* it is provable by a literal string comparison (T2) and by agreement with the existing for-in
-  unroll, so no reviewer has to trust a mechanism;
-* **it does not claim `API:globalThis`.** Storage identity (L1/L4), additions (L5), dynamic
-  enumeration (L6) and eval-created globals (L7) stay open and are listed as such.
-
-**Suggested label changes after an S1 receipt:** `LANG:global_object` M → *limited P* with the
-closed-world domain spelled as "identity, `typeof`, shadowing, strict writes, static read/write/delete
-of script bindings and installed globals, own-property membership for the installed set, pinned
-`for-in` prefix". `API:globalThis` stays **D** and its note is corrected to: *"the object exists and
-is identity-correct (FE `intrinsics.rs:1735`, `:3223-3425`); what is missing is property↔variable
-identity (pin `JS_PROP_VARREF`), computed-key routing and open-world additions"*. The stale sentence
-"`globalThis` 实测 `unknown local`" must be deleted from both plan lines in the same commit that
-carries this evidence (§13 is the receipt).
-
-**If a code delta is rejected for this cycle**, the honest fallback is S0: *no code at all* — keep
-`LANG:global_object` at M, replace the plan row's stale prose with the §3 matrix and this document's
-reference, and do not promote either row. S1 is what makes a promotion defensible; nothing about the
-current tree warrants one on its own.
+* It is **three edits in two frontend files** — `reference.rs`: the guarded call in `instantiate`
+  (`:2605`) plus `installed_row_names`/`seed_installed_globals`/`global_this_rows_enabled` next to
+  `seed_global_property` (`:4030`); `intrinsics.rs`: `global_this_property_capacity` (`:1934`) — and
+  **zero Core deltas** (§8).
+* It changes two observable *classes* of answer — own-property membership (`hasOwnProperty`, `in`,
+  `Object.keys`, and computed-read presence) for the realm values this program installed, from "script
+  names only" to "installed ∪ script" — and nothing else: values, identity, `typeof`, shadowing, strict
+  writes, static read/write/delete of script bindings and demanded globals all keep today's answers
+  (§5.5, §9.5).
+* Its cost is stated: one key node and one put per installed row, inside the init-cell budget; no realm
+  growth at all, because it demands nothing (that is the difference from rev 1, and the reason five
+  suites do not move).
+* It is provable by literal strings (T1/T2) and by negative pins (T7-T9), so no reviewer has to trust a
+  mechanism.
+* **Label changes it justifies:** `LANG:global_object` stays **M**, and its note is corrected to
+  *"the object exists and is identity-correct (FE `intrinsics.rs:1735`, `:3392-3421`); its own-property
+  surface publishes the realm-internal values this program installed plus its script bindings; storage
+  identity, computed-key routing, open-world additions and pin-complete membership are open"*.
+  `API:globalThis` stays **D** with the §0.6 note. The stale "`globalThis` 实测 `unknown local`" sentence
+  must be deleted from both plan lines in the commit that carries this evidence.
+* **If no code delta is accepted this cycle**, the honest fallback is S0: no code, no promotion, keep
+  both plan rows, and cite §3 + this document. `S1n` is what makes the *note* honest; it does not make a
+  promotion defensible, and revision 1's limited-P recommendation was one claim too far.
 
 ---
 
-## 13. Measured witness (probe)
+## 13. Evidence
 
-Binary: `cargo build --bin pd-vm-compat-run --offline --locked` from FE @ 077b3d2 into
-`targets/gobj-design-20261226` (debug, unoptimized frontend), invoked as
-`pd-vm-compat-run <file>.js < /dev/null`. One compile of the prelude per process: **≈ 5m21s** measured
-on the first probe, which is why this section is deliberately small. This is a *probe*, not a test
-receipt; §9's suite is the receipt a promotion needs.
+### 13.1 Measured witness (rev 1 probe, not re-run)
 
-| # | source handed to the CLI | result | what it settles |
+Binary: `pd-vm-compat-run` built from FE @ 077b3d2 into `targets/gobj-design-20261226`, invoked as
+`pd-vm-compat-run <file>.js < /dev/null`; one prelude compile per process ≈ **5m21s** (unoptimized).
+
+| # | source | result | what it settles |
 |---|---|---|---|
-| M1 | `print(typeof globalThis);` | `object`, then `vm halted` (5m21.2 s wall on an idle host) | **the plan row's premise is false**: at 077b3d2 `globalThis` compiles and evaluates to the object, so "`globalThis` 实测 `unknown local`" is a stale observation (it described the pre-`d7e33ab` tree). Everything in §1.1 is confirmed by this one line |
-| M2 | `print(Object.keys(globalThis).length); print(globalThis.hasOwnProperty('parseInt')); print('parseInt' in globalThis);` | **not obtained.** The unoptimized CLI needs ≈5.3 min per frontend compile for a one-statement program and did not finish a three-statement program inside the 15-minute per-run cap; a 24-statement script also timed out. | the membership claims in §1.3 and §3 are **[V]** anchor-derived, not measured. The row set has exactly three producers (`intrinsics.rs:3412`, `reference.rs:2605`, `:3958`), and none of them mentions `parseInt`, so `hasOwnProperty('parseInt')===false` follows without a run. No promotion may cite this document as a run receipt |
+| M1 | `print(typeof globalThis);` | `object`, then `vm halted` (5m21.2 s) | the plan row's premise is false: `globalThis` compiles and evaluates to the object at this HEAD |
+| M2 | `print(Object.keys(globalThis).length); print(globalThis.hasOwnProperty('parseInt')); print('parseInt' in globalThis);` | **not obtained** (three statements exceeded the 15-minute per-run cap) | §1.3's row-set claims are anchor-derived, not measured. The set has exactly three producers (`intrinsics.rs:3412`, `reference.rs:2605`, `:3958`), none mentioning `parseInt`, so `hasOwnProperty('parseInt')===false` follows without a run |
 
-Honesty note, because it decides how this document may be used: `M1` is a *probe*, not a test
-receipt, and it is the only measured row. §3's `[V]` markers are read-verified derivations from the
-anchors named beside them, and the §9 suite is what a plan promotion has to run — at the test profile
-(`opt-level = 2`, `Cargo.toml` `[profile.test]`, documented as ≈7.7× faster than the debug route),
-with `--offline --locked` and per-target pass/ignore counts, exactly in the shape of
-`evidence/es5-plan-reconcile-20261226.md:73-79`.
+No probe was re-run for rev 2; the compile cost above is why. Rev 2 adds no measured claim.
+
+### 13.2 Existing-suite baseline at a300501 **[T]** — targeted, and partial by necessity
+
+Two runs at this HEAD, `--offline --locked`, test profile:
+
+```
+cargo test --offline --locked --test javascript_es5_global_object_tests \
+      -- --test-threads=4 global_object_standalone_optional_error_read_is_undefined \
+         global_object_numeric_demand_preserved global_object_for_in_order_prefix \
+         global_object_unknown_property_is_undefined
+cargo test --offline --locked --test javascript_es5_global_this_tests -- --test-threads=1 \
+      globalthis_property_is_enumerable_assignable_and_deletable
+```
+
+**Green, 0 failures, at a300501:**
+
+| test | why it matters here |
+|---|---|
+| `global_object_numeric_demand_preserved` | the exact assertion `S1v1` breaks (§0.2): a reassigned alias installs no `__compat_es5_numeric_call` and no global environment |
+| `global_object_for_in_order_prefix` | the static `for-in` prefix is the pinned table at this HEAD (§9.5, L13) |
+| `global_object_unknown_property_is_undefined` | a name with no row still reads `undefined` (§9.1 T7/T8's mechanism) |
+| `global_object_bare_and_property_identity`, `global_object_callee_json_stringify`, `global_object_callee_math_abs` | identity and demanded-namespace surfaces, from a full-suite attempt |
+
+**Not obtained, and why:** the guest-execution tests
+`global_object_standalone_optional_error_read_is_undefined` (five prelude compiles) and
+`globalthis_property_is_enumerable_assignable_and_deletable` were started and abandoned because a single
+in-process prelude compile at test profile exceeded **10 minutes** while the host was contended
+(load average 7–12 on 8 cores; the same compile took ≈1 minute when the host was quieter). A full
+`9+25` run was also started and abandoned after ≈50 minutes with six tests green and none failing.
+Those two tests' *sources* are quoted in §9.5 and read in full **[V]**; their execution is **[S]
+pending**, and the `S1n` commit's receipt must run them per-target.
+
+### 13.3 Honesty note
+
+`M1` is a probe, not a test receipt. §3's `[V]` markers are read-verified derivations from the anchors
+named beside them; §13.2 is the only executed evidence in this file. A promotion of either plan row
+still requires the §9 suite at the test profile with per-target counts.
 
 ---
 
 ## 14. Implementation checklist
 
 ```
-# 1  demand gate          reference.rs  demand_installed_globals at the end of
-#                         script_needs_ordinary_realm (:6405-6445), after validate_statements (:6429)
-# 2  helper + loop        reference.rs  seed_installed_globals next to seed_global_property (:4030)
-#                         call it from instantiate's script branch, before the binding loop (:2605)
-# 3  capacity formula     intrinsics.rs:1934  (+ installed count), request cells :1940 recomputes
-# 4  new suite            tests/javascript_es5_global_object_rows_tests.rs  (§9)
-# 5  receipts             rows suite + 4 regression files, per-target counts recorded
-# 6  plan lines           .hermes/plans/…:202, :1253  (delete the stale "unknown local" claim,
-#                         label changes per §12, cite this document)
+# 1  installed table      reference.rs  installed_row_names + installed_now (reuse PINNED_GLOBAL_KEYS
+#                         :1197-1244 + frontend_installs_global :1253-1307; no new table)
+# 2  seeding helper/loop   reference.rs  seed_installed_globals next to seed_global_property (:4030)
+#                         call it from instantiate's script branch, before the binding loop (:2605),
+#                         guarded by global_this_used && !fragment_mode() && global_this_rows_enabled
+# 3  capacity              intrinsics.rs:1934  = |I_now ∪ B| (fragment: unchanged; >256: 1+|B|)
+#                         global_this_request_cells :1940 body unchanged (rows ride on capacity)
+# 4  new suite             tests/javascript_es5_global_object_rows_tests.rs  (§9 T1-T18)
+# 5  receipts              rows suite + 4 regression files, per-target counts
+# 6  plan lines            .hermes/plans/…:202, :1253  (delete the stale "unknown local" claim,
+#                         corrected M/D notes per §0.6, cite this document)
 ```
 
 ```text
-rg -n 'fn seed_global_property|fn emit_global_property_put|fn enumeration_keys' src/javascript/reference.rs
-rg -n 'fn global_this_property_capacity|fn global_this_request_cells|fn global_this_root' src/javascript/prelude/intrinsics.rs
-rg -n 'fn append_put|fn append_reserve|fn append_keys' src/javascript/prelude/object.rs
-rg -n 'global_this_used' src/javascript                    # every demand gate S1 must respect
-rg -n 'globalThis' tests                                   # existing floors before adding rows
+rg -n 'fn seed_global_property|fn emit_global_property_put|fn enumeration_keys|fn frontend_installs_global' src/javascript/reference.rs
+rg -n 'fn global_this_property_capacity|fn global_this_request_cells|fn global_this_root|fn append_put|fn append_reserve' src/javascript
+rg -n 'assert_stmt.*256|fn append_put|fn append_reserve' src/javascript/prelude/object.rs
+rg -n 'global_this_used|fragment_mode' src/javascript                      # every gate S1n must respect
+rg -n 'globalThis' tests                                                  # existing floors before adding rows
 ```
 
 Recorded but **not** proposed by this slice: any change to `for-in` lowering, to
-`sync_global_this_property_binding`, to the eval `PinnedGlobals` layout, to `global_binding::Plan`,
-to `construct.rs` gates, or to any Core crate.
+`sync_global_this_property_binding`, to the eval `PinnedGlobals` layout, to `global_binding::Plan`, to
+`construct.rs` gates, to any demand flag, or to any Core crate.
+
+---
+
+## 15. Revision log — review blocker → fix
+
+| # | blocker (rev 1 defect) | fix in rev 2 | where |
+|---|---|---|---|
+| 1 | `S1a`'s `demand_installed_globals` forces all five optional errors and `numeric_globals |= 0b1111` whenever `global_this_used`, breaking `tests/javascript_es5_global_object_tests.rs:144-155` (`typeof` missing optional errors must be `undefined`) and `:411-422` (a reassigned alias must not install `__compat_es5_numeric_call`) | `S1a` is **deleted**. `S1n` writes no demand flag; rows exist only for values the program already installed, through an explicit `installed_now` table whose every entry is a *read* of a flag the bootstrap already consumed. The two tests are cited as the reason, and T17 pins "no numeric/env demand from `S1n`" as behaviour | §0.2, §5.1 (table + I1), §5.6, §9.5 |
+| 2 | fragment seeding was not excluded: `scope == graph.script && global_this_used` is also true in a non-foreign fragment; `lower_script_statements → instantiate` at `reference.rs:863-871`; `emit_global_property_put` would write the parent's pinned `global_this` root | explicit `!fragment_mode()` on **both** the seed gate and the capacity formula, with the reachability anchors (`lowerer.rs:8071-8092`, `:9020`, `:10463`, `:10346-10350`) and the "why it is safe for eval/load fragments" argument (fragments keep every value answer and gain no membership; their bootstrap call is suppressed, so a fragment-seeded name could read a root the parent never built). T16 + L15 pin it | §5.2, §11 R4, §9.4 T16 |
+| 3 | the order claims were false: the loop skips script-bound names, then `seed_global_property(only_if_present = false)` **appends**; no prior `Object` row exists to overwrite | order section rewritten: proof (v) that the put path is append-at-`header.count` (`object.rs:2243-2247`, `:2376-2395`, `own.index` semantics `:1193-1199`), the honest `Object.keys` order including shadowed names at their declaration position, corrected L12, and the new L13 (`for-in` over-approximates the row set) | §5.4, §10 L12/L13, §9.3 T10/T12 |
+| 4 | capacity formula overcounted the `globalThis` key already inside `enumeration_keys` and could exceed `append_put`'s `count <= 256` (`object.rs:2382`) around 225 bindings; `request_cells` charges one 6+len key node, not per row | exact `rows = |I_now ∪ B|` (= `32 + |B| - |B ∩ I|` in the static case) with a five-step proof; the leading `1` removed; a fail-closed 256 policy and the 224/225 boundary; and the request-cell correction that the **body does not change** because the seeded key nodes are charged by `begin_node` (`lowerer.rs:5992-6011`, `:981-1006`) while `6 + len` covers only the bootstrap's uncharged self key | §5.3, §6.1, §11 R3/R7, §9.4 T14/T15 |
+| 5 | non-claims missing: the four URI functions are installed realm-internal values absent from both the 32 and `L2`; `global_object_for_in_order_prefix` already records it; `OptionalError::Internal` selection changes `split_fallback_private_proto_live` and thus the caught `InternalError` shape; and the pin cite for `delete` was `:5661-5663` instead of the define path | new `L2b` for the URI four (with `URI_GLOBALS_ABSENT_FROM_PIN`, `reference.rs:1246-1251`, and T9); the InternalError/prototype consequence recorded as a first-class reason `S1v1` fails, citing `intrinsics.rs:1769-1771`, `:1784-1843`, `:1904-1931` and `tests/javascript_es5_regexp_tests.rs:2995-3043`; `delete` re-cited to `mquickjs.c:3084` (varref born detached) with `:3744-3767` and `:5661-5663` kept only for the closure-cell copy-out | §5.6, §10 L2b, §2 P6, §0.5 |
+
+Also corrected in place, without a blocker: `[V]`→`[T]` baseline evidence added (§13.2); the "one
+table, two surfaces agree by construction" claim withdrawn (§5.4, L13); rev 1's §12 label recommendation
+withdrawn (§0.6, §12).
