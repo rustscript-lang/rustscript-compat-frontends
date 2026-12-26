@@ -2,110 +2,375 @@
 """Collect fresh process CPU pairs, preserving acquisition order and failures."""
 
 import argparse
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import statistics
 import subprocess
-import sys
+from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = {"aggregate": 313856, "nosort": 313853, "arith": 65375500.5, "half": 148180}
 MODES = ("off", "default", "observe")
+SELECTOR = ("profile_cpu_matrix", "--exact", "--ignored", "--nocapture", "--test-threads=1")
+TEST_PREFIX = "test profile_cpu_matrix ... "
+TEST_OK = re.compile(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                     r"[0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s")
+COUNTERS = ("attempts", "traces", "compile_ns", "native")
+ORDERS = ("AB", "BA", "AB", "BA")
+LIMIT = Fraction(1, 10)
+SCHEMA = 1
 
 
-def run_child(args, case, mode, label):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("M0_")}
-    cmd = [str(args.driver), "profile_cpu_matrix", "--exact", "--ignored", "--nocapture", "--test-threads=1"]
-    env.update(M0_CASE=case, M0_MODE=mode)
-    if args.run != "reuse":
-        env["M0_COLD_ONLY"] = "1"
-    try:
-        child = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
-    except subprocess.TimeoutExpired as error:
-        emit(dict(label=label, case=case, mode=mode, argv=cmd, cpu=args.cpu,
-                  timeout_seconds=error.timeout, stdout=error.stdout.decode(errors="replace") if error.stdout else "",
-                  stderr=error.stderr.decode(errors="replace") if error.stderr else ""))
-        raise
-    row = dict(label=label, case=case, mode=mode, argv=cmd,
-               env={k: v for k, v in env.items() if k.startswith("M0_")},
-               cpu=args.cpu, exit=child.returncode, stdout=child.stdout, stderr=child.stderr)
-    stages = []
-    try:
-        for line in child.stdout.splitlines():
-            prefix, marker, payload = line.partition("M0\t")
-            if marker and prefix in ("", "test profile_cpu_matrix ... "):
-                task, lane, phase, cpu, wall, rss, *fields = payload.split("\t")
-                stages.append(dict(case=task, mode=lane, phase=phase, cpu_ns=int(cpu),
-                                   wall_ns=int(wall), peak_rss_kib=int(rss),
-                                   details=dict(item.split("=", 1) for item in fields if item)))
-    finally:
-        row["stages"] = stages
-        emit(row)
-    if child.returncode != 0 or "test result: ok. 1 passed; 0 failed" not in child.stdout:
-        raise RuntimeError(f"failed {case}/{mode}/{label}; see raw record")
-    if [stage["phase"] for stage in stages[:3]] != ["compile", "bind", "first"]:
-        raise RuntimeError(f"missing or misordered stages for {case}/{mode}/{label}")
-    if args.run != "reuse" and len(stages) != 3:
-        raise RuntimeError("paired timing included reuse")
-    if any(stage["case"] != case or stage["mode"] != ("-" if stage["phase"] == "compile" else mode)
-           or stage["cpu_ns"] <= 0 or stage["wall_ns"] <= 0 or stage["peak_rss_kib"] <= 0
-           for stage in stages):
-        raise RuntimeError(f"invalid stage data for {case}/{mode}/{label}")
-    if any(float(stage["details"]["result"]) != EXPECTED[case] for stage in stages[2:]):
-        raise RuntimeError(f"wrong results for {case}/{mode}/{label}")
-    return stages[2]["cpu_ns"]
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def artifact(path):
+    info = path.stat()
+    require(stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK), f"not an executable file: {path}")
+    return dict(path=str(path), dev=info.st_dev, inode=info.st_ino, size=info.st_size,
+                mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
+
+
+def fixture_bytes(root, case):
+    path = root / case / "run.lua"
+    require(path.resolve(strict=True) == path and path.is_file(), f"not a regular fixture: {path}")
+    return path.read_bytes().hex()
+
+
+def source(driver, fixture_root, cases) -> dict[str, Any]:
+    return dict(driver=artifact(driver), fixture_root=str(fixture_root),
+                fixtures={case: fixture_bytes(fixture_root, case) for case in cases})
+
+
+def check_source(build, cases):
+    driver = Path(build["driver"]["path"])
+    root = Path(build["fixture_root"])
+    require(artifact(driver) == build["driver"], f"artifact changed: {driver}")
+    for case in cases:
+        require(fixture_bytes(root, case) == build["fixtures"][case],
+                f"fixture changed: {root / case / 'run.lua'}")
+
+
+def unsigned(raw):
+    require(re.fullmatch(r"[0-9]+", raw) is not None, f"invalid unsigned field: {raw!r}")
+    return int(raw)
+
+
+def stage_from_payload(payload):
+    case, mode, phase, cpu, wall, rss, *fields = payload.split("\t")
+    details = {}
+    for field in ([] if fields == [""] else fields):
+        key, sep, value = field.partition("=")
+        require(sep and key and key not in details, f"invalid stage detail: {field!r}")
+        details[key] = value
+    cpu, wall, rss = map(unsigned, (cpu, wall, rss))
+    require(min(cpu, wall, rss) > 0, "non-positive stage CPU/wall/RSS")
+    return dict(case=case, mode=mode, phase=phase, cpu_ns=cpu, wall_ns=wall, peak_rss_kib=rss,
+                details=details)
+
+
+def check_execution(details, case, mode, previous):
+    require(float(details["result"]) == EXPECTED[case], "wrong Lua result")
+    before, after = details["enabled_before"], details["enabled_after"]
+    threshold = unsigned(details["threshold"])
+    counts = tuple(unsigned(details[key]) for key in COUNTERS)
+    deltas = tuple(unsigned(details[key + "_delta"]) for key in COUNTERS)
+    require(counts == tuple(a + b for a, b in zip(previous, deltas)), "inconsistent JIT counters")
+    native_delta = deltas[-1]
+    exits, loopbacks = (unsigned(details[key]) for key in ("exits", "loopbacks"))
+    rejection = details["first_rejection"]
+    if mode == "off":
+        valid = (before, after, threshold) == ("false", "false", 8)
+        classification = "interpreter"
+    elif mode == "observe":
+        valid = (before, after, threshold) == ("true", "true", 100_000_000)
+        classification = "observation"
+    else:
+        valid = (threshold == 8 and before in ("true", "false") and after in ("true", "false")
+                 and (before == "true" or after == "false")
+                 and (after == "true" or rejection not in ("", "None")))
+        classification = ("native" if native_delta else
+                          "disabled-on-path" if after == "false" else "enabled-without-native")
+    if mode != "default":
+        valid = valid and not any(counts) and exits == loopbacks == 0 and rejection == "None"
+    require(valid and details["class"] == classification, f"wrong JIT mode identity for {mode}")
+    return counts
+
+
+def parse_child(row, case, mode, cold):
+    require(type(row["exit"]) is int and row["exit"] == 0, f"child exit {row['exit']}")
+    require(isinstance(row["stdout"], str) and isinstance(row["stderr"], str), "invalid child output type")
+    lines = row["stdout"].splitlines()
+    running = [line for line in lines if re.fullmatch(r"running [0-9]+ tests?", line)]
+    outcomes = [line for line in lines if line.startswith("test result:")]
+    tests = [i for i, line in enumerate(lines) if line.startswith(TEST_PREFIX)]
+    require(running == ["running 1 test"] and len(tests) == len(outcomes) == 1
+            and TEST_OK.fullmatch(outcomes[0]), "selector did not run and pass exactly one test")
+    start, end = tests[0], lines.index(outcomes[0])
+    require(lines.index(running[0]) < start < end, "misordered selector output")
+    stage_lines = []
+    warm = []
+    for i, line in enumerate(lines):
+        if i == start:
+            line = line.removeprefix(TEST_PREFIX)
+        if line.startswith("M0\t"):
+            stage_lines.append((i, stage_from_payload(line[3:])))
+        if line.startswith("M0-WARM\t"):
+            warm.append((i, line.split("\t")[1:]))
+    stages = [stage for _, stage in stage_lines]
+    phases = [stage["phase"] for stage in stages]
+    require(phases[:3] == ["compile", "bind", "first"], "missing or misordered cold stages")
+    last = (warm or stage_lines)[-1][0]
+    # With --test-threads=1 libtest prints the first stage on the selector line
+    # and the test's own status on the line after its stdout.
+    require(start == stage_lines[0][0] and stage_lines[-1][0] <= last < end
+            and [line for line in lines[last + 1:end] if line] == ["ok"], "invalid selector output")
+    if cold:
+        require(len(stages) == 3 and not warm, "cold run included reuse")
+    else:
+        require(len(warm) == 1 and warm[0][1][:2] == [case, mode] and len(warm[0][1]) == 3
+                and warm[0][1][2] in ("warm-batch", "adaptive-batch", "adaptive-warmup-limit"),
+                "missing or invalid reuse status")
+        rest = phases[3:]
+        warmup = 0
+        while warmup < len(rest) and rest[warmup] == f"warmup-{warmup + 1}":
+            warmup += 1
+        require(2 <= warmup <= 10 and
+                (rest[warmup:] == [] and warmup == 10 if warm[0][1][2] == "adaptive-warmup-limit"
+                 else rest[warmup:] == [f"reuse-{i}" for i in range(1, 5)]), "invalid reuse stages")
+    for stage in stages:
+        require(stage["case"] == case and stage["mode"] == ("-" if stage["phase"] == "compile" else mode),
+                "wrong case or mode in stage")
+    require(unsigned(stages[0]["details"]["root_slots"]) >= 0, "invalid root slots")
+    if mode == "default":
+        require(stages[2]["details"]["enabled_before"] == "true", "wrong JIT mode identity for default")
+    previous = (0,) * len(COUNTERS)
+    for stage in stages[2:]:
+        previous = check_execution(stage["details"], case, mode, previous)
+    return stages
 
 
 def emit(row):
-    print(json.dumps(row, ensure_ascii=False), flush=True)
+    print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
 
 
-def pairs(args, case, a, b):
-    for side, mode in (("A", a), ("B", b)):
-        run_child(args, case, mode, f"prerun-{side}")
+def child_fields(build, cpu, case, mode, side, pair, order, cold) -> dict[str, Any]:
+    env = dict(M0_CASE=case, M0_MODE=mode)
+    if cold:
+        env["M0_COLD_ONLY"] = "1"
+    return dict(kind="child", driver=build["driver"], cpu=cpu, case=case, mode=mode, side=side,
+                pair=pair, order=order, argv=[build["driver"]["path"], *SELECTOR], env=env)
+
+
+def run_child(build, cpu, case, mode, side, pair=None, order=None, *, cold=True):
+    check_source(build, (case,))
+    row = child_fields(build, cpu, case, mode, side, pair, order, cold)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("M0_")}
+    env.update(row["env"])
+    row.update(exit=None, stdout="", stderr="")
+    try:
+        child = subprocess.run(row["argv"], env=env, capture_output=True, text=True,
+                               encoding="utf-8", errors="backslashreplace", timeout=900)
+        row.update(exit=child.returncode, stdout=child.stdout, stderr=child.stderr)
+        row["stages"] = parse_child(row, case, mode, cold)
+    except subprocess.TimeoutExpired as error:
+        row.update(timeout_seconds=error.timeout,
+                   stdout=(error.stdout or b"").decode(errors="backslashreplace"),
+                   stderr=(error.stderr or b"").decode(errors="backslashreplace"))
+        raise ValueError("child timed out") from error
+    except OSError as error:
+        row["launch_error"] = str(error)
+        raise
+    finally:
+        emit(row)
+        check_source(build, (case,))
+    return row["stages"][2]["cpu_ns"]
+
+
+def schedule():
+    for side in "AB":
+        yield side, None, None
+    for pair, order in enumerate(ORDERS, 1):
+        for side in order:
+            yield side, pair, order
+
+
+def summarize(case, mode, samples, aa):
     ratios = {"AB": [], "BA": []}
-    for index in range(1, 5):
-        order = "AB" if index % 2 else "BA"
-        ns = {side: run_child(args, case, a if side == "A" else b,
-                              f"{a}-{b}/{index}/{order}/{side}") for side in order}
-        ratios[order].append(ns["B"] / ns["A"])
-    all_ratios = ratios["AB"] + ratios["BA"]
-    epsilon = max(abs(v - 1) for v in all_ratios) if a == b else None
-    emit(dict(case=case, a=a, b=b, pairs=4, ratios=ratios, median=statistics.median(all_ratios),
-              minimum=min(all_ratios), maximum=max(all_ratios), epsilon=epsilon))
-    return epsilon
+    for order, (first, second) in zip(ORDERS, zip(samples[2::2], samples[3::2]), strict=True):
+        ratios[order].append(Fraction(second, first) if order == "AB" else Fraction(first, second))
+    values = ratios["AB"] + ratios["BA"]
+    epsilon = max(abs(value - 1) for value in values) if aa else None
+    return dict(kind="summary", case=case, mode=mode, pairs=len(ORDERS),
+                ratios={order: list(map(float, group)) for order, group in ratios.items()},
+                median=float(statistics.median(values)), minimum=float(min(values)), maximum=float(max(values)),
+                epsilon=None if epsilon is None else float(epsilon)), epsilon
+
+
+def same_record(actual, expected):
+    # JSON equality keeps booleans and integers distinct in receipt fields.
+    return json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True)
+
+
+def object_fields(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def selections(items, allowed):
+    require(isinstance(items, list) and items and
+            all(isinstance(item, str) and item in allowed for item in items), "invalid case or mode selection")
+    return unique(items)
+
+
+def run_header(run, cpu, cases, modes, baseline):
+    return dict(kind="run", schema=SCHEMA, run=run, affinity=[cpu], cases=cases, modes=modes,
+                baseline=baseline)
+
+
+def verify_aa(path, side_name, build, cpu, cases, mode):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            rows = [json.loads(line, object_pairs_hook=object_fields) for line in stream]
+        require(rows, "empty receipt")
+        require(all(isinstance(row, dict) for row in rows), "receipt rows must be JSON objects")
+        header = rows[0]
+        require(header.get("kind") == "run" and header.get("run") == "aa"
+                and same_record(header.get("schema"), SCHEMA), "expected a current A/A receipt header")
+        require(same_record(header.get("affinity"), [cpu]), "CPU affinity mismatch")
+        aa_cases = selections(header.get("cases"), EXPECTED)
+        aa_modes = selections(header.get("modes"), MODES)
+        for case in cases:
+            require(case in aa_cases and mode in aa_modes, f"missing {case}/{mode}")
+        aa_source = source(Path(build["driver"]["path"]), Path(build["fixture_root"]), aa_cases)
+        selected_source = dict(aa_source, fixtures={case: aa_source["fixtures"][case] for case in cases})
+        require(same_record(build, selected_source) and
+                same_record(header.get("baseline"), aa_source), "source identity mismatch")
+        expected_header = run_header("aa", cpu, aa_cases, aa_modes, aa_source)
+        require(same_record(header, expected_header), "invalid A/A receipt header")
+        positions = list(schedule())
+        require(len(rows) == 2 + len(aa_cases) * len(aa_modes) * (len(positions) + 1),
+                "incomplete receipt or unexpected extra records")
+        require(same_record(rows[-1], dict(kind="complete", exit=0)), "invalid or rejected A/A completion")
+        selected = {}
+        records = iter(rows[1:-1])
+        for case in aa_cases:
+            for aa_mode in aa_modes:
+                samples = []
+                for side, pair, order in positions:
+                    row = next(records)
+                    expected = child_fields(aa_source, cpu, case, aa_mode, side, pair, order, True)
+                    require(same_record({key: row.get(key) for key in expected}, expected),
+                            f"child schedule or identity mismatch for {case}/{aa_mode}")
+                    stages = parse_child(row, case, aa_mode, cold=True)
+                    require(same_record(row, dict(expected, exit=0, stdout=row["stdout"],
+                                                  stderr=row["stderr"], stages=stages)), "invalid child stage record")
+                    samples.append(stages[2]["cpu_ns"])
+                summary, epsilon = summarize(case, aa_mode, samples, aa=True)
+                require(epsilon is not None and epsilon <= LIMIT, f"A/A noise exceeds 10% for {case}/{aa_mode}")
+                require(same_record(next(records), summary), f"invalid summary for {case}/{aa_mode}")
+                if case in cases and aa_mode == mode:
+                    selected[case] = summary["epsilon"]
+        check_source(aa_source, aa_cases)
+        return dict(path=str(path), epsilon=selected)
+    except (KeyError, ValueError, TypeError, OSError, OverflowError, RecursionError) as error:
+        raise ValueError(f"A/A {side_name}: {error}") from error
+
+
+def pairs(builds, cpu, case, mode):
+    for build in builds.values():
+        check_source(build, (case,))
+    try:
+        return [run_child(builds[side], cpu, case, mode, side, pair, order)
+                for side, pair, order in schedule()]
+    finally:
+        for build in builds.values():
+            check_source(build, (case,))
+
+
+def unique(items):
+    require(len(items) == len(set(items)), "duplicate case or mode")
+    return items
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("driver", type=lambda p: Path(p).resolve())
+    parser.add_argument("driver", type=Path)
+    parser.add_argument("--fixture-root", required=True, type=Path)
     parser.add_argument("--cpu", required=True, type=int)
     parser.add_argument("--run", required=True, choices=("aa", "ab", "reuse"))
     parser.add_argument("--case", action="append", choices=EXPECTED)
     parser.add_argument("--mode", action="append", choices=MODES)
+    parser.add_argument("--candidate-driver", type=Path)
+    parser.add_argument("--candidate-fixture-root", type=Path)
+    parser.add_argument("--aa-baseline", type=Path)
+    parser.add_argument("--aa-candidate", type=Path)
     args = parser.parse_args()
-    if args.cpu not in os.sched_getaffinity(0):
-        parser.error("CPU outside current affinity")
-    if args.run == "ab" and args.mode:
-        parser.error("AB compares off/default; do not set --mode")
-    if os.environ.get("LD_PRELOAD") or os.environ.get("LD_AUDIT"):
-        parser.error("timing process must not use loader instrumentation")
-    os.sched_setaffinity(0, {args.cpu})
-    emit(dict(run=args.run, affinity=sorted(os.sched_getaffinity(0)), driver=str(args.driver),
-              fixture_root=str(ROOT), argv=sys.argv))
-    qualified = True
-    for case in (args.case or EXPECTED):
+    try:
+        require(args.cpu in os.sched_getaffinity(0), "CPU outside current affinity")
+        require(not (os.environ.get("LD_PRELOAD") or os.environ.get("LD_AUDIT")),
+                "timing process must not use loader instrumentation")
+        cases = unique(args.case or list(EXPECTED))
         if args.run == "ab":
-            pairs(args, case, "off", "default")
+            require(all((args.candidate_driver, args.candidate_fixture_root, args.aa_baseline, args.aa_candidate)),
+                    "AB requires --candidate-driver, --candidate-fixture-root, --aa-baseline and --aa-candidate")
+            require(args.mode and len(args.mode) == 1, "AB requires exactly one --mode")
         else:
-            for mode in (args.mode or MODES):
+            require(not any((args.candidate_driver, args.candidate_fixture_root, args.aa_baseline, args.aa_candidate)),
+                    "candidate and A/A receipt options are only valid with --run ab")
+        modes = unique(args.mode or list(MODES))
+        baseline = source(args.driver.resolve(strict=True), args.fixture_root.resolve(strict=True), cases)
+        builds = {"A": baseline, "B": baseline}
+        aa_a, aa_b = {}, {}
+        header = run_header(args.run, args.cpu, cases, modes, baseline)
+        if args.run == "ab":
+            candidate = source(args.candidate_driver.resolve(strict=True),
+                               args.candidate_fixture_root.resolve(strict=True), cases)
+            a, b = baseline["driver"], candidate["driver"]
+            require(a["path"] != b["path"] and (a["dev"], a["inode"]) != (b["dev"], b["inode"]),
+                    "AB requires distinct driver artifacts")
+            for case in cases:
+                require(baseline["fixtures"][case] == candidate["fixtures"][case], f"fixture bytes differ for {case}")
+            aa_a = verify_aa(args.aa_baseline.absolute(), "baseline", baseline, args.cpu, cases, modes[0])
+            aa_b = verify_aa(args.aa_candidate.absolute(), "candidate", candidate, args.cpu, cases, modes[0])
+            builds["B"] = candidate
+            header.update(candidate=candidate, aa_baseline=aa_a, aa_candidate=aa_b)
+        elif args.run == "reuse":
+            header.update(qualified_for_comparison=False)
+        for build in builds.values():
+            check_source(build, cases)
+        os.sched_setaffinity(0, {args.cpu})
+        require(os.sched_getaffinity(0) == {args.cpu}, "could not bind requested CPU")
+        emit(header)
+        qualified = True
+        for case in cases:
+            for mode in modes:
                 if args.run == "reuse":
-                    run_child(args, case, mode, "reuse")
+                    run_child(baseline, args.cpu, case, mode, "A", cold=False)
+                    continue
+                samples = pairs(builds, args.cpu, case, mode)
+                summary, epsilon = summarize(case, mode, samples, aa=args.run == "aa")
+                if epsilon is not None:
+                    qualified &= epsilon <= LIMIT
                 else:
-                    epsilon = pairs(args, case, mode, mode)
-                    qualified &= epsilon is not None and epsilon <= 0.10
-    return 0 if qualified else 2
+                    summary.update(qualified_for_comparison=True, aa_baseline_epsilon=aa_a["epsilon"][case],
+                                   aa_candidate_epsilon=aa_b["epsilon"][case])
+                emit(summary)
+        for build in builds.values():
+            check_source(build, cases)
+        rc = 0 if qualified else 2
+        emit(dict(kind="complete", exit=rc))
+        return rc
+    except (KeyError, ValueError, OSError, OverflowError) as error:
+        parser.exit(1, f"pairs.py: {error}\n")
 
 
 if __name__ == "__main__":

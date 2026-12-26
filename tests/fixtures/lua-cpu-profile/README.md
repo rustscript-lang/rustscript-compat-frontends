@@ -16,16 +16,29 @@ The `M0` rows contain process CPU and monotonic wall nanoseconds and process pea
 
 ### Fresh-process pairs
 
-Use the executable reported for the above Cargo test as `$DRIVER`. Run A/A first, then A/B, without other builds or profiler runs in the measurement window:
+Use the exact release test executables from two independent builds, `$BASELINE_DRIVER` and `$CANDIDATE_DRIVER`. Point `$BASELINE_FIXTURES` and `$CANDIDATE_FIXTURES` to the `tests/fixtures/lua-cpu-profile` directories **in the respective build checkouts**: the test embeds its build checkout path, so these options identify the inputs and do not redirect the test. Keep both checkouts and executables unchanged from A/A through A/B. Retain the original build receipts binding each executable to its Compat revision, Core pin, toolchain and flags; the runner checks file metadata and fixture bytes, not build provenance or host isolation.
+
+Run A/A first for each build, then A/B, on the same CPU without builds or profiler runs in the measurement window. For example, to compare just `nosort/off`:
 
 ```sh
 STEPS=tests/fixtures/lua-cpu-profile/support/pairs.py
-python3 -B "$STEPS" "$DRIVER" --cpu "$CPU" --run aa > "$TMPDIR/aa.jsonl"
-# Only proceed after a zero exit; otherwise keep the receipt and use a quieter CPU/window.
-python3 -B "$STEPS" "$DRIVER" --cpu "$CPU" --run ab > "$TMPDIR/ab.jsonl"
+python3 -B "$STEPS" "$BASELINE_DRIVER" --fixture-root "$BASELINE_FIXTURES" \
+  --cpu "$CPU" --run aa --case nosort --mode off > "$TMPDIR/aa-baseline.jsonl" &&
+python3 -B "$STEPS" "$CANDIDATE_DRIVER" --fixture-root "$CANDIDATE_FIXTURES" \
+  --cpu "$CPU" --run aa --case nosort --mode off > "$TMPDIR/aa-candidate.jsonl" &&
+python3 -B "$STEPS" "$BASELINE_DRIVER" --fixture-root "$BASELINE_FIXTURES" \
+  --candidate-driver "$CANDIDATE_DRIVER" --candidate-fixture-root "$CANDIDATE_FIXTURES" \
+  --aa-baseline "$TMPDIR/aa-baseline.jsonl" --aa-candidate "$TMPDIR/aa-candidate.jsonl" \
+  --cpu "$CPU" --run ab --case nosort --mode off > "$TMPDIR/ab.jsonl"
 ```
 
-A/A repeats the same mode on both sides. In M0 A/B compares `off` (A) and unmodified `default` (B) with the same artifact and fixture. Each group pre-runs each side, then retains all four AB/BA pairs; ratios always use B/A, and A/A exits 2 when any group's maximum deviation from 1 exceeds 10%. Narrow a rerun with `--case` and (for A/A) `--mode`; record its CPU separately. `--run reuse` collects isolated single-lane warmup/reuse receipts. The paired runner does not build artifacts or enable profiling.
+Each cold group pre-runs A and B, then retains all four adjacent pairs in `AB, BA, AB, BA` order. Ratios always use B/A and use the `first` process-CPU stage; the raw child receipts retain the other stages, wall time, peak RSS, JIT observations and exit. A/A repeats the same mode and artifact and exits 2 if any group's maximum deviation from 1 exceeds 10%. Use `--case` and `--mode` to qualify only selected groups; preserve refused receipts and use a quieter window if needed.
+
+A/B now compares revisions with exactly one explicit mode on both sides. The historical M0 `off` versus `default` A/B receipts are mode diagnostics, not revision comparisons. A/B requires two complete, current-schema A/A JSONL receipts with zero completion status. Before any launch it checks the requested CPU, cases, mode, build identity and exact fixture bytes, replays each receipt's child protocol and order, and recomputes noise from the first-stage CPU values. Older receipts lack the required identity and completion records. `qualified_for_comparison: true` and a zero final exit mean that this cold comparison has valid inputs and data; assess gains, direction agreement and any regressions separately against the two noise bands and the M1 criteria. Keep the JSONL and the controller's actual exit code together; do not use a partial file as a completed run.
+
+`--run reuse` remains a single-artifact diagnostic with `--fixture-root`. It does not supply a noise band or qualification, and `warm-batch` does not imply native execution. The paired runner neither builds artifacts nor enables profiling.
+
+Run the standard-library protocol tests with `python3 -B "$STEPS_DIR/test_pairs.py" -v` (where `STEPS_DIR=tests/fixtures/lua-cpu-profile/support`). They use only synthetic test drivers and do not produce measurement evidence.
 
 ### Independent diagnostics
 
