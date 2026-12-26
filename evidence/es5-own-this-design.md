@@ -850,6 +850,13 @@ enclosing realm *does* select split → real pinned indices → the same body st
 the third row is the same fragment site on an OBJECT receiver, where mode 1 must leave the ordinary
 store untouched (`o.k === 1`).
 
+Residual, recorded: inside such a fragment the split capacity-refusal arm takes the existing
+allocation-based fallback (`append_string_char_code_at`'s `else`), whose fresh `constructor` carries
+`INTERNAL_ERROR_CODE`; the fragment publishes no private-InternalError *call* adapter (its
+prototype/constructor roots are the same unpinned `-1`), so calling `caught.constructor(...)` there
+reaches the terminal dispatch assertion. Reachable only when split capacity pressure fires inside a
+`Function` body.
+
 **W8d computed-key `for-of` target on a primitive receiver** (S3, or S1 if the head is not sealed) —
 `var h=Function("var x='k';for(this[x] of [1]){}return 7");h.call(42)===7` → **true**. The answer is
 route-independent: sealed or not, the base is syntactically `this`, so the write is a no-op either way;
