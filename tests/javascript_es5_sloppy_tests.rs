@@ -222,7 +222,15 @@ fn refuse(source: &str, diagnostic: &str) {
 
 #[test]
 fn sloppy107_refusals_own_activation() {
-    let bodies = [
+    // CEW-54: own `this` inside the root activation is a *delivered* binding,
+    // not sloppy call context, so these 20 shapes are admitted and run (`this`
+    // is the receiver slot the physical contract seeds). The value each one
+    // answers is deliberately not asserted here: 11 of them expose the
+    // receiver, and Node substitutes the global object where this frontend
+    // answers `undefined` (evidence/es5-own-this-design.md §5.1-§5.2); the
+    // receiver answers are witnessed by W1-W14 in
+    // tests/javascript_es5_own_this_tests.rs.
+    let accepted = [
         "return this;",
         "if(this){return 7;}return 0;",
         "while(this){break;}",
@@ -243,6 +251,9 @@ fn sloppy107_refusals_own_activation() {
         "return (7,this);",
         "var x; x=this;return x;",
         "var o={};o.x=this;return 7;",
+    ];
+    // These 8 are the sloppy *call-context* class and stay refused, unchanged.
+    let refused = [
         "return arguments;",
         "return arguments[0];",
         "return typeof arguments;",
@@ -253,7 +264,21 @@ fn sloppy107_refusals_own_activation() {
         "return \\u0065val;",
     ];
     for prefix in ["", "var k=1.5;var p={'1.5':9};p[k];"] {
-        for body in bodies {
+        // Every admitted body is compiled *and called*, in one program per
+        // prefix: the realm-bearing compile dominates the cost on this host
+        // (one source function already pays it), so compiling each body
+        // separately would multiply the same fixed cost by twenty without
+        // adding a single executed shape. Each body still runs; the assertions
+        // that pin the *answers* live in tests/javascript_es5_own_this_tests.rs.
+        let mut admitted = String::from(prefix);
+        for (index, body) in accepted.iter().enumerate() {
+            admitted.push_str(&format!("function own{index}(){{{body}}}"));
+        }
+        for index in 0..accepted.len() {
+            admitted.push_str(&format!("own{index}();"));
+        }
+        execute(&admitted);
+        for body in refused {
             let source = format!("{prefix}function f(){{{body}}}f();");
             refuse(&source, "P0 non-strict functions reject");
         }
@@ -270,21 +295,41 @@ fn sloppy107_refusals_own_activation() {
 }
 
 const SLOPPY107_PREFIXES: &[&str] = &["", "var k=1.5;var p={'1.5':9};p[k];"];
-const SLOPPY107_REFUSALS: &[(&str, &str)] = &[
-    (
+/// One row of the shared shard sweep: a refusal, or a Node-checked acceptance.
+enum Sloppy107Row {
+    Refuse(&'static str, &'static str),
+    /// `(source, boxed tag, number, flag)` — the answer is compared against
+    /// Node, so every acceptance row must be a shape where this frontend and
+    /// Node agree.
+    Accept(&'static str, i64, f64, bool),
+}
+const SLOPPY107_ROWS: &[Sloppy107Row] = &[
+    Sloppy107Row::Refuse(
         "function f(arguments){return 7;}f();",
         "arguments/eval formals",
     ),
-    ("function f(eval){return 7;}f();", "arguments/eval formals"),
-    (
+    Sloppy107Row::Refuse("function f(eval){return 7;}f();", "arguments/eval formals"),
+    // CEW-54: a nested activation that observes `this` is admitted. The
+    // nested-skip property is still proven by row [3], which refuses
+    // `return arguments;` from the *nested* activation.
+    Sloppy107Row::Accept(
         "function f(){function g(){return this;}return 7;}f();",
-        "own this",
+        3,
+        7.0,
+        false,
     ),
-    (
+    Sloppy107Row::Refuse(
         "function f(){function g(){return arguments;}return 7;}f();",
         "arguments/eval observations",
     ),
-    ("function f(){return this.x;}f();", "own this"),
+    // CEW-54: a member read whose base is `this` is admitted; the receiver is
+    // a real object here, so identity and ES5 agree on the answer.
+    Sloppy107Row::Accept(
+        "var o={x:7};o.m=function(){return this.x;};o.m();",
+        3,
+        7.0,
+        false,
+    ),
 ];
 const SLOPPY107_BOXED: &str = "function f(){var k=1;var o={};o[k]=7;return 7;}f();";
 /// Original `sloppy107_refusals_formals_keys_and_nested` covers both shards.
@@ -297,8 +342,14 @@ fn sloppy107_row(index: usize) {
     let prefix = SLOPPY107_PREFIXES[index / 6];
     let item = index % 6;
     if item < 5 {
-        let (source, diagnostic) = SLOPPY107_REFUSALS[item];
-        refuse(&format!("{prefix}{source}"), diagnostic);
+        match &SLOPPY107_ROWS[item] {
+            Sloppy107Row::Refuse(source, diagnostic) => {
+                refuse(&format!("{prefix}{source}"), diagnostic);
+            }
+            Sloppy107Row::Accept(source, tag, number, flag) => {
+                boxed(&format!("{prefix}{source}"), *tag, *number, *flag);
+            }
+        }
     } else {
         boxed(&format!("{prefix}{SLOPPY107_BOXED}"), 3, 7.0, false);
     }

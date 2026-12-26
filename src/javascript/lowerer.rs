@@ -3328,6 +3328,9 @@ impl Lowerer<'_> {
                     Expr::Var(carrier),
                     Expr::Var(reference),
                     Expr::Var(value_slot),
+                    // A Dynamic receiver's numeric key: the base tag is already
+                    // asserted OBJECT above, and `this` is never `Dynamic`.
+                    Expr::Int(super::prelude::object::PUT_MODE_GENERAL),
                 ],
             ),
             TypeSchema::Null,
@@ -3741,7 +3744,15 @@ impl Lowerer<'_> {
         );
         let mut put = Vec::new();
         self.consume_result(
-            Self::guest_call(helper, vec![Expr::Var(carrier), reference, Expr::Var(rhs)]),
+            Self::guest_call(
+                helper,
+                vec![
+                    Expr::Var(carrier),
+                    reference,
+                    Expr::Var(rhs),
+                    Expr::Int(sloppy_this_put_mode(member)),
+                ],
+            ),
             TypeSchema::Null,
             Expr::Null,
             |_| value::undefined(),
@@ -3922,7 +3933,12 @@ impl Lowerer<'_> {
         self.consume_result(
             Self::guest_call(
                 helper,
-                vec![Expr::Var(carrier), reference, Expr::Var(value_slot)],
+                vec![
+                    Expr::Var(carrier),
+                    reference,
+                    Expr::Var(value_slot),
+                    Expr::Int(sloppy_this_put_mode(member)),
+                ],
             ),
             TypeSchema::Null,
             Expr::Null,
@@ -4237,7 +4253,14 @@ impl Lowerer<'_> {
         self.consume_result(
             Self::guest_call(
                 put,
-                vec![Expr::Var(carrier), reference, Expr::Var(rhs_slot)],
+                vec![
+                    Expr::Var(carrier),
+                    reference,
+                    Expr::Var(rhs_slot),
+                    // A `length` write on a call receiver: the base is never
+                    // syntactically `this`, so the general Put contract stays.
+                    Expr::Int(super::prelude::object::PUT_MODE_GENERAL),
+                ],
             ),
             TypeSchema::Null,
             Expr::Null,
@@ -5016,7 +5039,14 @@ impl Lowerer<'_> {
             Expr::Bool(self.enclosing_strict),
         );
         let out = self.consume_result(
-            Self::guest_call(helper, vec![Expr::Var(carrier), reference]),
+            Self::guest_call(
+                helper,
+                vec![
+                    Expr::Var(carrier),
+                    reference,
+                    Expr::Int(sloppy_this_put_mode(member)),
+                ],
+            ),
             TypeSchema::Bool,
             Expr::Bool(false),
             |slot| value::boolean(Expr::Var(slot)),
@@ -6011,7 +6041,7 @@ impl Lowerer<'_> {
         let Some(slot) = self.function_this else {
             return Err(self.error(
                 span,
-                "P0 `this` is admitted only inside closed strict source functions",
+                "P0 `this` requires a receiver slot in this activation",
             ));
         };
         Ok(Lowered {
@@ -8184,6 +8214,33 @@ fn install_foreign_body_imports(
     Ok((receiver_host, args_host))
 }
 
+/// `__compat_es5_ref_put` arm selector for one member Reference, decided by the
+/// *syntax* of the member's base only.
+///
+/// ES5 8.7.2 puts a sloppy property write on a primitive base into a discarded
+/// ToObject temporary, so the write is a silent no-op; this frontend's general
+/// Reference Put raises a TypeError instead, and that TypeError is pinned for
+/// every non-`this` base (`tests/javascript_es5_string_length_tests.rs`, and the
+/// dynamic base `g().k = 1`). Only a base spelled `this` takes mode 1, so the
+/// relaxation is exactly the own-`this` shape and a dynamic base can never be
+/// confused with it. A `this` copied into a binding keeps mode 0 — fail-closed
+/// (an exception, never a silent write to the wrong object); see
+/// evidence/es5-own-this-design.md §6 C2.4.
+pub(super) fn sloppy_this_put_mode(member: &ast::MemberExpr) -> i64 {
+    fn is_this(expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Paren(paren) => is_this(&paren.expr),
+            ast::Expr::This(_) => true,
+            _ => false,
+        }
+    }
+    if is_this(&member.obj) {
+        super::prelude::object::PUT_MODE_SLOPPY_THIS
+    } else {
+        super::prelude::object::PUT_MODE_GENERAL
+    }
+}
+
 fn lower_foreign_function_body(
     lower: &mut Lowerer<'_>,
     base_ir: &mut FrontendIr,
@@ -8206,6 +8263,17 @@ fn lower_foreign_function_body(
         .copied()
         .ok_or_else(|| lower.error(probe_span, "Function body scope was not collected"))?;
     let line = lower.line(probe_span);
+    // A `Function` body's strictness is its own directive only: the fragment has
+    // no enclosing JS activation (see the env note below). Collection already
+    // used this same answer to skip the sloppy scan (`collect_function`), so the
+    // emitter must publish it too: every `this.k = v` Reference stamps `strict`
+    // from `enclosing_strict`, and the mode-1 sloppy Put arm consults exactly
+    // that field. The same bit also selects the strict string-literal codec
+    // (`decode_string_token`), which is correct ES5 for a strict body. Restored
+    // with the other activation fields below, before `lower_function_body`'s
+    // error is propagated.
+    let own_strict = lower.function_own_strict(body);
+    let saved_strict = std::mem::replace(&mut lower.enclosing_strict, own_strict);
     let (receiver_host, args_host) = install_foreign_body_imports(lower, base_ir, context)?;
     let receiver = lower.slot(probe_span)?;
     out.push(Stmt::Let {
@@ -8234,6 +8302,7 @@ fn lower_foreign_function_body(
     let lowered = reference::lower_function_body(lower, &body.stmts, out);
     lower.function_this = saved_this;
     lower.function_args = saved_args;
+    lower.enclosing_strict = saved_strict;
     lower.active_scope = saved_scope;
     lower.global_env = saved_env.0;
     lower.current_env = saved_env.1;

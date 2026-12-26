@@ -17,6 +17,19 @@ pub(crate) fn call(i: u16, args: Vec<E>) -> E {
     E::Call(i, Vec::new(), args, None, None)
 }
 
+/// `__compat_es5_ref_put` / `__compat_es5_delete_property` arm selectors.
+///
+/// `0` is the general Reference Put/Delete: every tag other than OBJECT is a
+/// TypeError, which is the historical contract every non-`this` base keeps.
+/// `1` marks only the write shapes whose base is *syntactically* `this`: a
+/// sloppy Put on a primitive base is ES5 8.7.2's discarded ToObject temporary
+/// (8.7.2 / 10.4.3), so STRING/NUMBER/BOOLEAN succeed with no store. `null`
+/// and `undefined` are not a property base in either mode. The emitter derives
+/// the mode from the member's base AST alone, never from a runtime tag or a
+/// binding kind (`Lowerer::sloppy_this_put_mode`).
+pub(crate) const PUT_MODE_GENERAL: i64 = 0;
+pub(crate) const PUT_MODE_SLOPPY_THIS: i64 = 1;
+
 /// True when `base` is one of the pinned metadata C functions (`eval` or
 /// `load`). They are function-kind nodes (so calls, `typeof`, and reads that
 /// resolve through the hidden Function.prototype chain work), but they are not
@@ -2957,6 +2970,7 @@ fn append_delete(
 ) -> Result<(), ParseError> {
     let carrier = lower.slot(span)?;
     let reference = lower.slot(span)?;
+    let mode = lower.slot(span)?;
     let error = lower.intrinsics.expect("intrinsics").type_error;
     let mut e = Emit::new(lower, span, carrier)?;
     let l = e.line;
@@ -3107,6 +3121,43 @@ fn append_delete(
             l,
         ),
     ];
+    // Same `this`-only sloppy mode as `__compat_es5_ref_put`: ES5 11.4.1's
+    // `delete` on a ToObject temporary succeeds and answers `true`. Only a
+    // syntactically-`this` base passes mode 1; null/undefined keep the TypeError
+    // and so does every mode-0 site.
+    let strict_ref = field(var(reference), "strict");
+    let type_error = vec![assign(
+        out,
+        result(
+            schema.clone(),
+            false,
+            call(error, vec![var(carrier)]),
+            source_span,
+        ),
+        l,
+    )];
+    let sloppy_this_primitive = vec![assign(
+        out,
+        result(schema.clone(), true, E::Bool(true), source_span),
+        l,
+    )];
+    let sloppy_this = and(
+        eq(var(mode), int(PUT_MODE_SLOPPY_THIS)),
+        not(strict_ref),
+    );
+    let primitive_base = or(
+        tag_is(var(object), value::STRING),
+        or(
+            tag_is(var(object), value::NUMBER),
+            tag_is(var(object), value::BOOLEAN),
+        ),
+    );
+    let non_object = vec![branch(
+        and(sloppy_this, primitive_base),
+        sloppy_this_primitive,
+        type_error,
+        l,
+    )];
     body.push(branch(
         tag_is(var(object), value::OBJECT),
         vec![branch(
@@ -3118,16 +3169,7 @@ fn append_delete(
             ordinary,
             l,
         )],
-        vec![assign(
-            out,
-            result(
-                schema.clone(),
-                false,
-                call(error, vec![var(carrier)]),
-                source_span,
-            ),
-            l,
-        )],
+        non_object,
         l,
     ));
     let body = e.finish(body);
@@ -3136,8 +3178,8 @@ fn append_delete(
         stmts,
         "__compat_es5_delete_property",
         h.delete,
-        vec![carrier, reference],
-        vec![carrier_schema.clone(), value::reference_schema()],
+        vec![carrier, reference, mode],
+        vec![carrier_schema.clone(), value::reference_schema(), T::Int],
         schema,
         body,
         var(out),
@@ -3158,6 +3200,7 @@ fn append_put(
     let carrier = lower.slot(span)?;
     let reference = lower.slot(span)?;
     let rhs = lower.slot(span)?;
+    let mode = lower.slot(span)?;
     let error = lower.intrinsics.expect("intrinsics").type_error;
     let heap = lower.heap_ref(span)?.helpers;
     let mut e = Emit::new(lower, span, carrier)?;
@@ -3735,10 +3778,45 @@ fn append_put(
         l,
     ));
     guarded.push(branch(not(var(handled)), ordinary, Vec::new(), l));
+    // ES5 8.7.2 / 10.4.3: a sloppy Put whose base is a primitive ToObjects it
+    // into a temporary wrapper and the store is discarded. `mode == 1` marks
+    // exactly the write shapes whose base is syntactically `this`; null and
+    // undefined are not a property base in either mode. Every other call site
+    // passes mode 0 and keeps the historical TypeError for every non-OBJECT
+    // tag (pinned by tests/javascript_es5_string_length_tests.rs and by the
+    // dynamic-base row `g().k = 1`).
+    let strict_ref = field(var(reference), "strict");
+    let type_error = vec![assign(
+        out,
+        result(schema.clone(), false, call(error, vec![var(carrier)]), source_span),
+        l,
+    )];
+    let sloppy_this_primitive = vec![assign(
+        out,
+        result(schema.clone(), true, E::Null, source_span),
+        l,
+    )];
+    let sloppy_this = and(
+        eq(var(mode), int(PUT_MODE_SLOPPY_THIS)),
+        not(strict_ref),
+    );
+    let primitive_base = or(
+        tag_is(var(object), value::STRING),
+        or(
+            tag_is(var(object), value::NUMBER),
+            tag_is(var(object), value::BOOLEAN),
+        ),
+    );
+    let non_object = vec![branch(
+        and(sloppy_this, primitive_base),
+        sloppy_this_primitive,
+        type_error,
+        l,
+    )];
     body.push(branch(
         tag_is(var(object), value::OBJECT),
         guarded,
-        vec![assign(out, result(schema.clone(), false, call(error, vec![var(carrier)]), source_span), l)],
+        non_object,
         l,
     ));
     let body = e.finish(body);
@@ -3747,11 +3825,12 @@ fn append_put(
         stmts,
         "__compat_es5_ref_put",
         h.put,
-        vec![carrier, reference, rhs],
+        vec![carrier, reference, rhs, mode],
         vec![
             carrier_schema.clone(),
             value::reference_schema(),
             value::schema(),
+            T::Int,
         ],
         schema,
         body,

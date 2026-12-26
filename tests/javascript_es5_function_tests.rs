@@ -656,9 +656,24 @@ fn p0_source_new_expression_constructs_and_returns_the_instance() {
 }
 
 #[test]
+fn p0_source_function_expression_receiver_reads_a_method_base() {
+    // CEW-54 sibling of the positive above for the *sloppy* class: a
+    // function-valued `return this` body is now admitted and answers the
+    // receiver handed by the method call. The shape is Node-agreeing (a real
+    // object base), so it carries no identity divergence to compare against.
+    let (mut machine, _) = function_vm(
+        "var o={k:5};var f=function(){return this.k;};o.m=f;o.m()===5;",
+        false,
+    );
+    assert_eq!(unboxed_bool(&mut machine), Value::Bool(true));
+}
+
+#[test]
 fn p0_source_unimplemented_shapes_reject_precisely() {
     for source in [
-        "var f=function(){return this;};f();",
+        // CEW-54: `var f=function(){return this;};f();` used to refuse here
+        // as "own this"; the body compiles and runs, and the bare-call
+        // receiver is witnessed by W4 in tests/javascript_es5_own_this_tests.rs.
         "var f=function named(){\"use strict\";return;};f();",
         "var x=1;var f=function(){\"use strict\";return x;};f();",
         "var obj={m:1};obj.m=2;",

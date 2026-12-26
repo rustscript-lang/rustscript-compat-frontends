@@ -314,7 +314,11 @@ fn refuse(source: &str, diagnostic: &str) {
 #[test]
 fn immediate111_context_and_shape_refusals() {
     for (source, diagnostic) in [
-        ("(function(){return this;})();", "own this"),
+        // CEW-54: `(function(){return this;})();` used to refuse here as
+        // "own this"; the IIFE own-`this` body compiles and runs, and the
+        // bare-call receiver is witnessed by W4 in
+        // tests/javascript_es5_own_this_tests.rs. The strict IIFE rows below
+        // keep the strict semantics unchanged.
         (
             "(function(){return arguments;})();",
             "arguments/eval observations",

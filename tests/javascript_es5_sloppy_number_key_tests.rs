@@ -282,7 +282,14 @@ fn sloppy_number113_getter_throw() {
 }
 
 const SLOPPY113_CASES: &[(&str, &str)] = &[
-    ("function f(){return this;}f();", "own this"),
+    // CEW-54: the receiver-less `return this` shape is admitted now, so the
+    // slot keeps a member-shaped refusal instead: an `eval` identifier inside a
+    // member base (`member()` -> `expr` -> `identifier()`), the same arm that
+    // refuses `return eval;` below.
+    (
+        "function f(){return eval[0];}f();",
+        "arguments/eval observations",
+    ),
     (
         "function f(){return arguments;}f();",
         "arguments/eval observations",
@@ -308,6 +315,14 @@ const SLOPPY113_CASES: &[(&str, &str)] = &[
     (
         "var f=function self(){return 7;};f();",
         "anonymous function expressions",
+    ),
+    // Tenth entry: the dispatcher's `within < 10` sweep already indexed this
+    // slot (shard `_01` starts at 8), so the array must really hold ten
+    // refused shapes — a parenthesised `eval` expression refuses through the
+    // same `identifier()` arm.
+    (
+        "function f(){return (eval);}f();",
+        "arguments/eval observations",
     ),
 ];
 const SLOPPY113_POSITIVES: &[(&str, i64, f64)] = &[

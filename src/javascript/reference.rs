@@ -2109,10 +2109,14 @@ impl SourceScan<'_> {
 
     fn expr(&mut self, expr: &ast::Expr, deferred: bool) {
         match expr {
-            ast::Expr::This(this) if self.activation_local => self.refuse_activation(
-                this.span,
-                "P0 non-strict functions reject own this observations",
-            ),
+            // Own `this` is a delivered binding, not sloppy call context: every
+            // call form hands the callee a receiver (`undefined` for a bare
+            // call, the base for a method call, the thisArg for `.call/.apply`,
+            // the fresh instance for `new`) and the physical contract carries
+            // it in slot 3 (`function_this`). Sloppy-mode ToObject / global
+            // substitution is not implemented and is not what the pin does
+            // (`.call(42)` answers 42), so identity is the contract; see
+            // evidence/es5-own-this-design.md §5.
             ast::Expr::This(_) => {}
             ast::Expr::Ident(ident) => self.identifier(ident),
             ast::Expr::Lit(ast::Lit::Regex(literal)) => {
@@ -3982,7 +3986,13 @@ fn emit_global_property_put(
     let discarded = lower.consume_result(
         Lowerer::guest_call(
             helpers.put,
-            vec![Expr::Var(carrier), reference, Expr::Var(rhs)],
+            vec![
+                Expr::Var(carrier),
+                reference,
+                Expr::Var(rhs),
+                // The base is the global object, never `this`.
+                Expr::Int(super::prelude::object::PUT_MODE_GENERAL),
+            ],
         ),
         TypeSchema::Null,
         Expr::Null,
@@ -4059,7 +4069,15 @@ fn emit_global_property_delete(
         Expr::Bool(false),
     );
     let discarded = lower.consume_result(
-        Lowerer::guest_call(helpers.delete, vec![Expr::Var(carrier), reference]),
+        Lowerer::guest_call(
+            helpers.delete,
+            vec![
+                Expr::Var(carrier),
+                reference,
+                // The base is the global object, never `this`.
+                Expr::Int(super::prelude::object::PUT_MODE_GENERAL),
+            ],
+        ),
         TypeSchema::Bool,
         Expr::Bool(false),
         Expr::Var,
@@ -8464,16 +8482,37 @@ fn validate_expr(
         }
         ast::Expr::New(construct) => return validate_new_expr(lower, construct, facts),
         ast::Expr::Fn(_) => Kind::Function,
-        ast::Expr::This(this) => match lower.graph.scope(lower.active_scope).kind {
-            super::scope::ScopeKind::Script => Kind::Null,
-            super::scope::ScopeKind::Function => Kind::Object,
-            super::scope::ScopeKind::Catch => {
-                return Err(lower.error(
-                    this.span,
-                    "P0 `this` is admitted only inside closed strict source functions",
-                ));
+        ast::Expr::This(this) => {
+            // `this` belongs to the nearest *function* (or script) activation;
+            // a catch scope owns only its parameter and has no `this` of its
+            // own, so it must not steal the enclosing activation's binding.
+            // Copy kind/parent out per step: the graph borrow never spans a
+            // rebind of `id`.
+            let mut id = lower.active_scope;
+            loop {
+                let (kind, parent) = {
+                    let scope = lower.graph.scope(id);
+                    (scope.kind, scope.parent)
+                };
+                match kind {
+                    super::scope::ScopeKind::Script => {
+                        return Ok(ProfileFact::scalar(Kind::Null));
+                    }
+                    super::scope::ScopeKind::Function => {
+                        return Ok(ProfileFact::scalar(Kind::Object));
+                    }
+                    super::scope::ScopeKind::Catch => match parent {
+                        Some(parent) => id = parent,
+                        None => {
+                            return Err(lower.error(
+                                this.span,
+                                "P0 `this` requires an enclosing activation",
+                            ));
+                        }
+                    },
+                }
             }
-        },
+        }
         ast::Expr::Update(update) => return validate_update(lower, update, facts),
         _ => {
             return Err(lower.error(
@@ -10241,9 +10280,40 @@ mod sloppy107_scanner_tests {
     use super::*;
 
     #[test]
-    fn sloppy107_activation_root_nested_and_computed_key() {
+    fn sloppy107_activation_root_nested_and_computed_key_instruments() {
+        // Instrument: `arguments` in *expression* position. `pat()` ignores
+        // `Pat::Ident` (reference.rs:2393-2398) and only `identifier()`
+        // refuses, so a declarator name would never fire. Three scans: the
+        // control (1) makes the nested-skip assertion (2) non-vacuous, and
+        // (3) keeps the computed-key assertion. Own `this` no longer refuses
+        // anywhere after CEW-54, so a cooperating control is required for
+        // "nested skipped" to mean anything.
+        let (mut control, _) =
+            super::super::parser::parse_script("function f(){return arguments;}", 0).unwrap();
+        let ast::Stmt::Decl(ast::Decl::Fn(control_root)) = &mut control.body[0] else {
+            panic!("control root");
+        };
+        let control_body = control_root.function.body.as_ref().unwrap();
+        let ast::Stmt::Return(control_return) = &control_body.stmts[0] else {
+            panic!("control return");
+        };
+        let instrument = control_return.arg.as_ref().unwrap().span();
+        let mut control_scan = SourceScan {
+            activation_local: true,
+            ..SourceScan::default()
+        };
+        control_scan.statements(&control_body.stmts, false);
+        assert_eq!(
+            control_scan
+                .activation_refusal
+                .expect("control: the instrument is live in this configuration")
+                .0,
+            instrument,
+            "control refusal span is the `arguments` identifier"
+        );
+
         let (mut script, _) = super::super::parser::parse_script(
-            "function f(){var o={get x(){'use strict';return this;}};return 7;}",
+            "function f(){var o={get x(){return arguments;}};return 7;}",
             0,
         )
         .unwrap();
@@ -10251,13 +10321,13 @@ mod sloppy107_scanner_tests {
             panic!("root")
         };
         let body = root.function.body.as_mut().unwrap();
-        let mut scan = SourceScan {
+        let mut nested = SourceScan {
             activation_local: true,
             ..SourceScan::default()
         };
-        scan.statements(&body.stmts, false);
+        nested.statements(&body.stmts, false);
         assert!(
-            scan.activation_refusal.is_none(),
+            nested.activation_refusal.is_none(),
             "nested getter body belongs to itself"
         );
         let ast::Stmt::Decl(ast::Decl::Var(var)) = &mut body.stmts[0] else {
@@ -10277,14 +10347,22 @@ mod sloppy107_scanner_tests {
         // checks the evaluated outer key before skipping the nested body.
         getter.key = ast::PropName::Computed(ast::ComputedPropName {
             span,
-            expr: Box::new(ast::Expr::This(ast::ThisExpr { span })),
+            expr: Box::new(ast::Expr::Ident(ast::Ident::new(
+                "arguments".into(),
+                span,
+                swc_common::SyntaxContext::empty(),
+            ))),
         });
         let mut own = SourceScan {
             activation_local: true,
             ..SourceScan::default()
         };
         own.statements(&body.stmts, false);
-        assert_eq!(own.activation_refusal.unwrap().0, span);
+        assert_eq!(
+            own.activation_refusal.unwrap().0,
+            span,
+            "outer computed key is scanned before the nested body is skipped"
+        );
         let mut original = SourceScan::default();
         original.statements(&body.stmts, false);
         assert!(original.activation_refusal.is_none());

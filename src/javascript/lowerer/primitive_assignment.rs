@@ -1016,7 +1016,10 @@ impl Lowerer<'_> {
                 super::reference::store_local(self, name, *name_span, lowered, stmts)?;
                 Ok(())
             }
-            (_, Saved::Property { reference }) => {
+            (
+                Place::Property { member },
+                Saved::Property { reference },
+            ) => {
                 let carrier = self.active_carrier(span)?;
                 let helper = self
                     .objects
@@ -1025,7 +1028,12 @@ impl Lowerer<'_> {
                 self.consume_result(
                     Self::guest_call(
                         helper,
-                        vec![Expr::Var(carrier), Expr::Var(*reference), Expr::Var(value)],
+                        vec![
+                            Expr::Var(carrier),
+                            Expr::Var(*reference),
+                            Expr::Var(value),
+                            Expr::Int(super::sloppy_this_put_mode(member)),
+                        ],
                     ),
                     TypeSchema::Null,
                     Expr::Null,

@@ -25,8 +25,12 @@ impl Role {
     fn arity(self) -> u8 {
         match self {
             Self::LengthKey => 1,
-            Self::Put => 3,
-            Self::Delete => 2,
+            // `(carrier, reference, rhs, mode)`: the trailing `mode` selects
+            // the sloppy-`this` primitive arm of `__compat_es5_ref_put`
+            // (`prelude::object::PUT_MODE_*`).
+            Self::Put => 4,
+            // `(carrier, reference, mode)`: same `this`-only sloppy selector.
+            Self::Delete => 3,
         }
     }
 }

@@ -1494,6 +1494,7 @@ impl Lowerer<'_> {
                             Expr::Var(carrier),
                             Expr::Var(reference),
                             Expr::Var(value_slot),
+                            Expr::Int(super::sloppy_this_put_mode(member)),
                         ],
                     ),
                     TypeSchema::Null,
@@ -1536,6 +1537,7 @@ impl Lowerer<'_> {
                             Expr::Var(carrier),
                             Expr::Var(reference),
                             Expr::Var(rhs_slot),
+                            Expr::Int(super::sloppy_this_put_mode(member)),
                         ],
                     ),
                     TypeSchema::Null,
@@ -1620,7 +1622,14 @@ impl Lowerer<'_> {
                     .ok_or_else(|| lower.error(span, "ordinary runtime missing"))?
                     .delete;
                 let produced = lower.consume_result(
-                    Self::guest_call(helper, vec![Expr::Var(carrier), Expr::Var(reference)]),
+                    Self::guest_call(
+                        helper,
+                        vec![
+                            Expr::Var(carrier),
+                            Expr::Var(reference),
+                            Expr::Int(super::sloppy_this_put_mode(member)),
+                        ],
+                    ),
                     TypeSchema::Bool,
                     Expr::Bool(false),
                     |slot| value::boolean(Expr::Var(slot)),

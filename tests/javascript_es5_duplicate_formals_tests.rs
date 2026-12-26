@@ -309,7 +309,11 @@ fn duplicate109_strict_and_closed_refusals() {
             "function f(a,a){return eval;}f(1,7);",
             "arguments/eval observations",
         ),
-        ("function f(a,a){return this;}f(1,7);", "own this"),
+        // CEW-54: `function f(a,a){return this;}f(1,7);` used to refuse here
+        // as "own this"; the body now compiles and runs, and the receiver
+        // under a duplicate-formal prologue is witnessed positively by
+        // W14 (`...{var t=this;return t===undefined;}`) in
+        // tests/javascript_es5_own_this_tests.rs.
         (
             "var x=7;function f(a,a){return x;}f(1,7);",
             "P4 free-variable capture",
