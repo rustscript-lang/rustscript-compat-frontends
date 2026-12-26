@@ -83,7 +83,25 @@ fatal/ToString/BOM/undefined/throw/nested 语义按 pinned。保留差异：文�
 
 ## 5. 未改动
 
-`API:Object.keys`、`API:globalThis`、`API:Date.now`、`API:print`、`API:console*`、`API:performance*`、`API:gc`
+`API:Object.keys`、`API:globalThis`、`API:print`、`API:console*`、`API:performance*`、`API:gc`
 及其余 D/M 行标签不变；`Object.prototype.valueOf` 仍为额外 ES5.1 跟踪 D 行；
 `Function.prototype` 键序、`typeof Function.prototype` 等 metadata 差异仍留在
 `evidence/es5-eval-metadata-20261223/SUMMARY.md` 的 Gaps 段，不带入本轮 P 判定。
+
+## 6. 追加（2026-12-26）：`API:Date.now` M→限定 P
+
+此条在 `d121f02` 合入后补测，不属于上文五行：
+
+- 实测：`cargo test --test javascript_es5_date_now_tests --offline --locked
+  -- --test-threads=4` → **16 passed / 0 failed / 0 ignored**，4057.81s，RC=0；
+  日志 `tmp/es5-date-now-20261226/date-now.log`。
+- 覆盖：真实 `SystemTime` 壁钟（`a>1e12` 且后续调用不减，无固定值）、
+  `Date.now.length===0`/`name==='now'`、额外实参、`.call`/`.apply`、遮蔽不选中
+  host、未提及的源不要求 clock catalog、`Date(0)` 共存、length/name/枚举/删除/
+  共享 `Date.prototype`/访问器接收者判别。
+- 未覆盖：`Date` 构造函数解析、`getTime`/`toISOString` 等日历方法、时区、亚毫秒、
+  clock 故障通道（host 不可失败）、动态键/别名观测。
+- 计数：P209→210，M5→4；核心 P206→207、M5→4；双视图总数 238/237 不变，
+  `209+23+1+5=238` → `210+23+1+4=238`；`209+22+1+5=237` → `210+22+1+4=237`。
+- 实现锚点：`src/javascript/date_clock.rs`、`lowerer.rs:9405-9417`、dispatch 码 371、
+  `prelude/values.rs:1145`。
