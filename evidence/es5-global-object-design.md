@@ -259,21 +259,21 @@ bootstrap itself consults when deciding to install it. **`installed_now` is read
 | name(s) | `installed_now` predicate | where the bootstrap consumes it | where a static read demands it |
 |---|---|---|---|
 | `globalThis` | always (the object itself) | `intrinsics.rs:3392-3421` | `reference.rs:6390-6392` |
-| `Object` | always (ordinary-realm base root 4) | `reference.rs:275-300` (`Expr::Int(4)`); base objects `intrinsics.rs:3220-3233` | `:6394` |
+| `Object` | always (ordinary-realm base root 4) | `reference.rs:275-300` (`Expr::Int(4)`, no bootstrap gate) | `:6394` |
 | `TypeError` | always (public constructor allocated unconditionally) | `intrinsics.rs:3480-3496` (`type_error_constructor_root`, no gate); def `:703-707` | `:6394` |
 | `undefined`, `NaN`, `Infinity` | always (literal values; no root involved) | `reference.rs:560-572` | n/a |
 | `Math` | `math_used` | `math.rs:147` (`5 + math_used`) | `:1449-1452` |
 | `JSON` | `json_used` | `intrinsics.rs:699-701` | `:1453-1456` |
 | `Number` | `number_namespace_used` | `intrinsics.rs:2018-2020` | `:1418-1421` |
-| `Boolean` | `boolean_used \|\| primitive_constructor_read` | `intrinsics.rs:1579-1583`; charge gate `lowerer.rs:9914-9918` | `:1443-1446` |
-| `String` | `string_namespace_used` (conservative: not `primitive_constructor_read` alone) | `intrinsics.rs:1609-1613`; `string_constructor_installed` `:2055-2057` | `:1422-1425` |
+| `Boolean` | `boolean_used` **only** (not `primitive_constructor_read`) | `intrinsics.rs:5849-5868`: the `.constructor`-only path publishes the function into `PRIMITIVE_CARRIER_STAGE_SLOT`, while the permanent `boolean_constructor_root` exists only when `boolean_used` | `:1443-1446` |
+| `String` | `string_namespace_used` **only** (not `primitive_constructor_read`) | `intrinsics.rs:1609-1613`: the stage-slot String constructor is not the permanent namespace root | `:1422-1425` |
 | `Array` | `array_namespace_used` | `intrinsics.rs:1616-1620` | `:1436-1441` |
 | `ArrayBuffer` | `array_buffer_used` | `intrinsics.rs:1624-1630` | `:1426-1429` |
 | `Uint8ClampedArray` … `Float64Array` (9) | `typed_array_elements & element.bit()` | `intrinsics.rs:1638-1648`; `lowerer.rs:6393-6395` | `:1430-1435` |
 | `RangeError` | `range_error_realm_used` | `intrinsics.rs:1585-1587`, `:1596-1604` | `:1447-1450` |
 | `EvalError`, `ReferenceError`, `SyntaxError`, `URIError`, `InternalError` | `optional_errors_used & error.bit()` | `OptionalError::selected` `intrinsics.rs:3515-3520`; roots per error | `note_optional_error` `:9601-9613` |
 | `parseInt`, `parseFloat`, `isNaN`, `isFinite` | `numeric_globals & (1 << i)` | `math.rs:45-50`; `global_root` `intrinsics.rs:5531` | `:1406-1412` |
-| `encodeURI`, `encodeURIComponent`, `decodeURI`, `decodeURIComponent` | **excluded from rows** | `reference.rs:1246-1251` (`URI_GLOBALS_ABSENT_FROM_PIN`) | `:1414-1416` (`note_original(i+6)`) — value reads work, no row (L2b) |
+| `encodeURI`, `encodeURIComponent`, `decodeURI`, `decodeURIComponent` | **excluded from rows** | `reference.rs:1246-1251` (`URI_GLOBALS_ABSENT_FROM_PIN`) | `:1412` (`note_original(i + 6)`) — value reads work, no row (L2b) |
 
 Six names are unconditional (`globalThis`, `Object`, `TypeError`, `undefined`, `NaN`, `Infinity`);
 twenty-six are gated. The gate table is exactly `note_global_property_read` (`reference.rs:1398-1493`)
@@ -551,7 +551,7 @@ subset, so `for-in` over-approximates the row set whenever a name is installable
 | `parseInt('3');'parseInt' in globalThis` | `false` | `true` |
 | `globalThis.hasOwnProperty('Number')` with no `Number` in the source | `false` | `false` (membership absent, §5.1) |
 | `delete globalThis.Math;'Math' in globalThis` | `false` (nothing to delete) | `false` (row deleted; `delete` still answers `true`) |
-| `var a=globalThis;Object.keys(a).indexOf('Object')` | `-1` | `0` (index 1) |
+| `var a=globalThis;Object.keys(a).indexOf('Object')` | `-1` | `1` (index 1) |
 | `var j='Math';Math.abs(-1);globalThis[j]===globalThis.Math` | `undefined === function` ⇒ `false` | `true` (a row now exists for the computed read) |
 | `Math.abs(-1);var a=Object.keys(globalThis).length;(1,eval)('1');Object.keys(globalThis).length===a` | `true` | `true` (fragment adds no rows, §5.2) |
 | capacity of a `globalThis`+`Math` program | `1 + \|B\|` | `\|I_now ∪ B\|` = `7 + \|B\|` (`globalThis`, `Object`, `Math`, `TypeError`, `Infinity`, `NaN`, `undefined`) |
@@ -580,7 +580,9 @@ because it changes demand, and demand is a committed contract:
   `getPrototypeOf(e) !== getPrototypeOf(TypeError.prototype)`, `proto.name === "InternalError"`,
   `proto.constructor.prototype === proto`). Selecting `OptionalError::Internal` flips
   `split_fallback_private_proto_live` (`intrinsics.rs:1769-1771`) for any source that also selects
-  `split` and replaces that shape with the public `InternalError.prototype` (`:2528-2560` records the
+  `split` and replaces that shape with the public `InternalError.prototype`
+  (`tests/javascript_es5_regexp_tests.rs:2528-2553` records the public variant;
+  `intrinsics.rs:2528-2531` is cell accounting, not that test):
   public variant as a *different* case).
 * It also pays the realm cost the pin pays for every program (`P3`), for a slice that is not claiming
   P3's membership — so it buys nothing the corrected verdict (§0.6) can use.
@@ -772,7 +774,7 @@ pass/ignore counts in the shape of `evidence/es5-plan-reconcile-20261226.md:73-7
 |---|---|---|---|
 | L1 | **storage identity**: `var x` and `globalThis.x` are a slot plus a mirrored row; a write through an untracked receiver (parameter, derived alias, computed key) updates one and not the other | one `JS_PROP_VARREF` cell (P4) | needs S3 |
 | L2 | **twelve globals stay out of the rows**: `Function`, `Date`, `RegExp`, `Error`, `eval`, `console`, `performance`, `print`, `gc`, `load`, `setTimeout`, `clearTimeout` — not first-class values in this realm (`Error`, `RegExp`, `Date` without its clock) or host-catalog names the CLI adds per source (`eval`, `load`, `Function`, `console`, `print`, `gc`, both timers) | all 44 installed (P3) | demanding host-catalog names on every route is not a frontend-local decision (`src/bin/pd-vm-compat-run.rs:20-40`); the rest need first-class values that do not exist |
-| L2b | **four installed globals stay out of the rows**: `encodeURI`, `encodeURIComponent`, `decodeURI`, `decodeURIComponent` are realm-internal functions this frontend installs (`global_binding.rs:14-17`, `prelude/uri.rs:437`, `reference.rs:1414-1416`), yet they are absent from `PINNED_GLOBAL_KEYS` (`reference.rs:1197-1244`), so `for-in` already excludes them (`URI_GLOBALS_ABSENT_FROM_PIN`, `:1246-1251`, `:1556`). A row would make `Object.keys(globalThis)` enumerate a key the pin's object does not have, i.e. it would *create* a mismatch instead of fixing one | the pin has no URI globals at all | the choice is already made by the pinned prefix; recorded here because revision 1's "32 realm-internal values" wording implied a complete list and did not |
+| L2b | **four installed globals stay out of the rows**: `encodeURI`, `encodeURIComponent`, `decodeURI`, `decodeURIComponent` are realm-internal functions this frontend installs (`global_binding.rs:14-17`, demand at `reference.rs:1412`, value lowering `prelude/uri.rs`), yet they are absent from `PINNED_GLOBAL_KEYS` (`reference.rs:1197-1244`), so `for-in` already excludes them (`URI_GLOBALS_ABSENT_FROM_PIN`, `:1246-1251`, `:1556`). A row would make `Object.keys(globalThis)` enumerate a key the pin's object does not have, i.e. it would *create* a mismatch instead of fixing one | the pin has no URI globals at all | the choice is already made by the pinned prefix; recorded here because revision 1's "32 realm-internal values" wording implied a complete list and did not |
 | L3 | **computed read freshness**: `globalThis[k]` returns the row, a bootstrap snapshot; after a write that did not mirror (L1) it can be stale | live cell | needs S2/S3 |
 | L4 | **computed write sync**: `globalThis[k]=v` writes the row only | writes the cell (P4) | needs S2's symbolic dispatch or S3 |
 | L5 | **additions are not bindings**: `globalThis.probe=41; probe` is a compile refusal `unknown local 'probe'` | `probe` becomes a global (P7) | needs an admission change on the name table, not an object change |
@@ -941,3 +943,20 @@ Also corrected in place, without a blocker: rev 1 had no executed evidence at al
 the targeted baseline that was run at a300501 (and the two assertions that could not be completed, with
 the reason); the "one table, two surfaces agree by construction" claim is withdrawn (§5.4, L13); and rev
 1's §12 label recommendation is withdrawn (§0.6, §12).
+
+---
+
+## 16. Rev 3 — fixes after the second Grok review
+
+Rev 3 keeps S1n, the verdict (`LANG:global_object` M, `API:globalThis` D) and the zero-Core
+claim unchanged. It corrects the three issues the second review found before any code lands.
+
+| # | second-review blocker | fix in rev 3 | where |
+|---|---|---|---|
+| B1 | `Boolean`'s `installed_now` was `boolean_used \|\| primitive_constructor_read`, but `Ident("Boolean")` always reads `boolean_constructor_root`, which exists only when `boolean_used`; a `.constructor`-only read publishes into `PRIMITIVE_CARRIER_STAGE_SLOT`, so `globalThis; (1).constructor;` would seed a missing root and assert | predicate narrowed to `boolean_used` **only**; the unsafe OR is deleted, the stage-slot distinction is stated at `intrinsics.rs:5849-5868`, and T19 adds the `.constructor`-only program as a negative witness (no Boolean row, no assert). `String` stays `string_namespace_used` only for the same reason; `Object` stays unconditional but drops the wrong `:3220-3233` cite and cites only the no-gate root at `reference.rs:275-300` | §5.1 table, §9 T19 |
+| B2 | two blocker-5 anchors were still wrong: URI demand cited `reference.rs:1414-1416` (setTimeout comment) and `prelude/uri.rs:437` (mode comment); InternalError shape cited `intrinsics.rs:2528-2560` (cell accounting) | URI demand corrected to `reference.rs:1412` (`note_original(i + 6)`); `uri.rs` citation reduced to value lowering without a line claim; InternalError public-variant cite corrected to `tests/javascript_es5_regexp_tests.rs:2528-2553`, with the cell-accounting block named and excluded | §5.1 table, §5.6, §10 L2b |
+| B3 (non-blocking) | case table said `indexOf('Object')` becomes `0` while T5 correctly expects `=== 1` | table corrected to `1` | §5.5 |
+
+No source, test, Cargo, Core or skill file is touched by this revision; it is still a design-only
+document. The new T19 is a test-plan entry, not a run receipt. The two guest-heavy baseline
+assertions remain `[S]` exactly as §13 records them.
