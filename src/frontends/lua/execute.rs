@@ -9,8 +9,9 @@ use super::resolve::{self, Resolution};
 use super::runtime::host_owner::{
     self, call_runtime, stdlib_runtime, table_runtime, value_carrier,
 };
+use super::scalar::{self, NumberPlan};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -191,6 +192,7 @@ pub(super) fn lower_production(source: &str) -> Result<FrontendIr, ParseError> {
 struct Lowerer<'a> {
     source: &'a str,
     resolution: &'a Resolution,
+    numbers: Arc<NumberPlan>,
     builder: LocalIrBuilder,
     catalog: Arc<HostApiCatalog>,
     table_catalog: Arc<HostApiCatalog>,
@@ -246,6 +248,9 @@ struct Place {
     slot: LocalSlot,
 }
 
+#[derive(Clone, Copy)]
+struct FloatSlot(LocalSlot);
+
 const LOOP_NORMAL: i64 = 0;
 const LOOP_BREAK: i64 = 1;
 const LOOP_CONTINUE: i64 = 2;
@@ -286,6 +291,7 @@ struct ModuleFrameCheckpoint {
 struct ModuleScope<'a> {
     source: &'a str,
     resolution: &'a Resolution,
+    numbers: Arc<NumberPlan>,
     bindings: Vec<Option<Place>>,
     cell_map: Vec<(Span, Vec<usize>)>,
     func_span: Span,
@@ -298,6 +304,9 @@ struct ModuleScope<'a> {
 /// alias the caller.
 #[derive(Clone, Default)]
 struct FrameScratch {
+    float_bindings: BTreeMap<usize, FloatSlot>,
+    floats_free: Vec<FloatSlot>,
+    floats_created: u16,
     values_free: Vec<Place>,
     values_out: BTreeSet<LocalSlot>,
     values_created: u16,
@@ -335,6 +344,8 @@ enum FrameRoleSlot {
     CodeDiscard,
     CodeOutcome,
     CodeFrameEnv,
+    FrameFloatBinding(u16),
+    FrameFloatScratch(u16),
     FrameValue(u16),
     FrameInstall(u16),
     FramePack(u16),
@@ -354,6 +365,8 @@ impl FrameRoleSlot {
             Self::CodeDiscard => "$lua_discard".to_string(),
             Self::CodeOutcome => "$lua_outcome".to_string(),
             Self::CodeFrameEnv => "$lua_code_frame_env".to_string(),
+            Self::FrameFloatBinding(index) => format!("$lua_float_binding_{index}"),
+            Self::FrameFloatScratch(index) => format!("$lua_float_scratch_{index}"),
             Self::FrameValue(index) => format!("$lua_frame_value_{index}"),
             Self::FrameInstall(index) => format!("$lua_frame_install_{index}"),
             Self::FramePack(index) => format!("$lua_frame_pack_{index}"),
@@ -413,6 +426,7 @@ impl<'a> Lowerer<'a> {
         let mut lower = Self {
             source,
             resolution,
+            numbers: Arc::default(),
             builder,
             catalog,
             table_catalog,
@@ -493,6 +507,7 @@ impl<'a> Lowerer<'a> {
         exclusions: &[ScanExclusion],
     ) -> Result<FrontendIr, ParseError> {
         self.func_span = chunk.span;
+        self.numbers = Arc::new(NumberPlan::analyze(chunk, self.resolution));
         self.prepare_cells(chunk)?;
         self.install_builtins()?;
         let body = self.emit_sequence(&chunk.body)?;
@@ -834,18 +849,12 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let flag = self.fresh_int(LOOP_NORMAL)?;
         let cont = self.fresh_bool(false)?;
-        let cond_place = self.fresh_place()?;
-        let mut out = self.eval(cond, &cond_place)?;
-        out.push(assign(cont, self.truthy(&cond_place, line)?, line));
-        out.extend(self.release(cond_place, line)?);
+        let mut out = self.eval_condition(cond, cont, line)?;
         let mut loop_body = vec![assign(flag, int(LOOP_NORMAL), line)];
         let inner = self.with_loop(flag, |this| this.emit_sequence(body))?;
         loop_body.push(once(inner, line));
         loop_body.push(self.leave_loop(flag, line));
-        let next_cond = self.fresh_place()?;
-        loop_body.extend(self.eval(cond, &next_cond)?);
-        loop_body.push(assign(cont, self.truthy(&next_cond, line)?, line));
-        loop_body.extend(self.release(next_cond, line)?);
+        loop_body.extend(self.eval_condition(cond, cont, line)?);
         out.push(CoreStmt::While {
             condition: and(var(cont), self.running()),
             body: loop_body,
@@ -866,10 +875,7 @@ impl<'a> Lowerer<'a> {
         let inner = self.with_loop(flag, |this| this.emit_sequence(body))?;
         loop_body.push(once(inner, line));
         loop_body.push(self.leave_loop(flag, line));
-        let until_place = self.fresh_place()?;
-        loop_body.extend(self.eval(until, &until_place)?);
-        loop_body.push(assign(done, self.truthy(&until_place, line)?, line));
-        loop_body.extend(self.release(until_place, line)?);
+        loop_body.extend(self.eval_condition(until, done, line)?);
         loop_body.extend(self.close_ended(until.span().end, line)?);
         loop_body.push(CoreStmt::IfElse {
             condition: var(done),
@@ -1133,11 +1139,8 @@ impl<'a> Lowerer<'a> {
             Vec::new()
         };
         for arm in arms.iter().rev() {
-            let place = self.fresh_place()?;
-            let mut head = self.eval(&arm.cond, &place)?;
             let cond = self.fresh_bool(false)?;
-            head.push(assign(cond, self.truthy(&place, line)?, line));
-            head.extend(self.release(place, line)?);
+            let mut head = self.eval_condition(&arm.cond, cond, line)?;
             let then_body = self.emit_sequence(&arm.body)?;
             head.push(CoreStmt::IfElse {
                 condition: var(cond),
@@ -1175,6 +1178,17 @@ impl<'a> Lowerer<'a> {
                 }
             }
             return Ok(out);
+        }
+        let ids = names
+            .iter()
+            .map(|name| self.binding_of_decl(name.name.span))
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.iter().all(|&id| self.numbers.binding(id)) {
+            let dests = ids
+                .into_iter()
+                .map(|id| self.new_float_binding(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            return self.assign_floats(&dests, values, line, false);
         }
         if names.len() == 1 && values.exprs.len() == 1 {
             let binding = self.binding_of_decl(names[0].name.span)?;
@@ -1231,6 +1245,22 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Vec<CoreStmt>, ParseError> {
         let line = self.line(span);
         let mut out = Vec::new();
+        if let Some(ids) = targets
+            .iter()
+            .map(|target| match target {
+                AssignTarget::Name(name) => {
+                    self.numbers.number_use(name.span).map(|id| (id, name.span))
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        {
+            let dests = ids
+                .into_iter()
+                .map(|(id, span)| self.float_binding(id, span))
+                .collect::<Result<Vec<_>, _>>()?;
+            return self.assign_floats(&dests, values, line, true);
+        }
         let mut addresses = Vec::new();
         for target in targets {
             addresses.push(self.capture_address(target, &mut out)?);
@@ -1363,6 +1393,14 @@ impl<'a> Lowerer<'a> {
 
     fn eval(&mut self, expr: &Expr, dest: &Place) -> Result<Vec<CoreStmt>, ParseError> {
         let line = self.line(expr.span());
+        if !matches!(expr, Expr::Name { .. } | Expr::Number { .. }) && self.numbers.expression(expr)
+        {
+            let mut out = Vec::new();
+            let (value, scratch) = self.number_operand(expr, &mut out)?;
+            out.extend(self.store_number_expr(dest, value, line)?);
+            self.recycle_float(scratch);
+            return Ok(out);
+        }
         match expr {
             Expr::Nil { .. } => self.store_nil(dest, line),
             Expr::Bool { value, .. } => self.store_bool(dest, *value, line),
@@ -1379,22 +1417,7 @@ impl<'a> Lowerer<'a> {
             Expr::Vararg { span } => self.eval_vararg(dest, *span),
             Expr::Table { fields, span } => self.eval_table(fields, dest, *span),
             Expr::SuffixChain { base, steps, span } => self.eval_suffix(base, steps, dest, *span),
-            Expr::Name { name, .. } => match self.binding_of_use_opt(name.span)? {
-                Some(binding) => {
-                    if let Some((env, cell)) = self.cell_access(binding) {
-                        let got = self.host_call(
-                            call_runtime::ENV_GET,
-                            vec![var(env), int(i64::from(cell))],
-                            &[call_runtime::env_type(), TypeSchema::Int],
-                            line,
-                        )?;
-                        return self.install(dest, got, line);
-                    }
-                    let src = self.place_of_use(binding, name.span)?;
-                    Ok(self.copy(&src, dest, line)?)
-                }
-                None => self.load_global(name, dest, line),
-            },
+            Expr::Name { name, .. } => self.eval_name_place(name, dest),
             Expr::Paren { inner, .. } => self.eval(inner, dest),
             Expr::Unary { op, expr, span } => self.eval_unary(*op, expr, dest, *span),
             Expr::Binary {
@@ -1446,6 +1469,161 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Function { body, .. } => self.publish_function(body, dest, line),
             other => Err(self.uncomposed_expr(other)),
+        }
+    }
+
+    fn eval_condition(
+        &mut self,
+        expr: &Expr,
+        dest: LocalSlot,
+        line: u32,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        if let Some((op, left, right)) = numeric_comparison(expr)
+            && self.numbers.expression(left)
+            && self.numbers.expression(right)
+        {
+            let mut out = Vec::new();
+            let (left, lhs) = self.number_operand(left, &mut out)?;
+            let (right, rhs) = self.number_operand(right, &mut out)?;
+            use CoreExpr::{Gt, Lt};
+            let compare = match op {
+                BinOp::Eq => eq(left, right),
+                BinOp::Ne => not(eq(left, right)),
+                BinOp::Lt => Lt(Box::new(left), Box::new(right)),
+                BinOp::Gt => Gt(Box::new(left), Box::new(right)),
+                // Ordered inclusive comparisons: !(a > b) treats NaN as ordered.
+                BinOp::Le => or(
+                    Lt(Box::new(left.clone()), Box::new(right.clone())),
+                    eq(left, right),
+                ),
+                BinOp::Ge => or(
+                    Gt(Box::new(left.clone()), Box::new(right.clone())),
+                    eq(left, right),
+                ),
+                _ => unreachable!("not a comparison"),
+            };
+            out.push(assign(dest, compare, self.line(expr.span())));
+            self.recycle_float(rhs);
+            self.recycle_float(lhs);
+            return Ok(out);
+        }
+        if self.numbers.expression(expr) {
+            // Proved Number expressions are pure and total; every result is truthy.
+            return Ok(vec![assign(dest, CoreExpr::Bool(true), line)]);
+        }
+        let place = self.fresh_place()?;
+        let mut out = self.eval(expr, &place)?;
+        out.push(assign(dest, self.truthy(&place, line)?, line));
+        out.extend(self.release(place, line)?);
+        Ok(out)
+    }
+
+    fn assign_floats(
+        &mut self,
+        dests: &[FloatSlot],
+        values: &ast::ExprList,
+        line: u32,
+        reverse_commit: bool,
+    ) -> Result<Vec<CoreStmt>, ParseError> {
+        if dests.len() != values.exprs.len() {
+            return Err(self.fail(values.span, "Number assignment arity differs from proof"));
+        }
+        let mut out = Vec::new();
+        if let [dest] = dests {
+            self.store_float(*dest, &values.exprs[0], line, &mut out)?;
+            return Ok(out);
+        }
+        let mut snapshots = Vec::with_capacity(dests.len());
+        for expr in &values.exprs {
+            let (value, scratch) = self.number_operand(expr, &mut out)?;
+            let snapshot = match scratch {
+                Some(slot) => slot,
+                None => {
+                    let slot = self.checkout_float()?;
+                    out.push(assign(slot.0, value, line));
+                    slot
+                }
+            };
+            snapshots.push(snapshot);
+        }
+        let mut pairs = dests.iter().zip(snapshots);
+        while let Some((dest, snapshot)) = if reverse_commit {
+            pairs.next_back()
+        } else {
+            pairs.next()
+        } {
+            out.push(assign(dest.0, var(snapshot.0), line));
+            self.recycle_float(Some(snapshot));
+        }
+        Ok(out)
+    }
+
+    fn store_float(
+        &mut self,
+        dest: FloatSlot,
+        expr: &Expr,
+        line: u32,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), ParseError> {
+        let (value, scratch) = self.number_operand(expr, out)?;
+        out.push(assign(dest.0, value, line));
+        self.recycle_float(scratch);
+        Ok(())
+    }
+
+    // Scratch operands remain live until the caller emits their last use.
+    // A chain uses one accumulator, preserving rounding and limiting Core
+    // expression depth even for a long Lua operator spine.
+    fn number_operand(
+        &mut self,
+        expr: &Expr,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(CoreExpr, Option<FloatSlot>), ParseError> {
+        let line = self.line(expr.span());
+        match expr {
+            Expr::Number { raw, .. } => {
+                let value = value_carrier::literal_number(raw).ok_or_else(|| {
+                    self.fail(
+                        expr.span(),
+                        format!("number literal is not a Lua number: {raw}"),
+                    )
+                })?;
+                Ok((float(value), None))
+            }
+            Expr::Name { name, .. } => {
+                let id = self
+                    .numbers
+                    .number_use(name.span)
+                    .ok_or_else(|| self.fail(name.span, "missing Number proof for local"))?;
+                Ok((var(self.float_binding(id, name.span)?.0), None))
+            }
+            Expr::Paren { inner, .. } => self.number_operand(inner, out),
+            Expr::Binary {
+                op, left, right, ..
+            } if scalar::arithmetic(*op) => {
+                let (left, lhs) = self.number_operand(left, out)?;
+                let (right, rhs) = self.number_operand(right, out)?;
+                let temp = self.checkout_float()?;
+                out.push(assign(temp.0, float_arithmetic(*op, left, right), line));
+                self.recycle_float(rhs);
+                self.recycle_float(lhs);
+                Ok((var(temp.0), Some(temp)))
+            }
+            Expr::BinaryChain { base, steps, .. } => {
+                let (mut left, lhs) = self.number_operand(base, out)?;
+                let temp = match lhs {
+                    Some(temp) => temp,
+                    None => self.checkout_float()?,
+                };
+                for step in steps {
+                    let (right, rhs) = self.number_operand(&step.expr, out)?;
+                    out.push(assign(temp.0, float_arithmetic(step.op, left, right), line));
+                    self.recycle_float(rhs);
+                    left = var(temp.0);
+                }
+                Ok((left, Some(temp)))
+            }
+            _ => Err(self.fail(expr.span(), "missing Number proof for expression")),
         }
     }
 
@@ -2503,6 +2681,10 @@ impl<'a> Lowerer<'a> {
         let line = self.line(name.span);
         match self.binding_of_use_opt(name.span)? {
             Some(binding) => {
+                if self.numbers.binding(binding) {
+                    let src = self.float_binding(binding, name.span)?;
+                    return self.store_number_expr(dest, var(src.0), line);
+                }
                 if let Some((env, cell)) = self.cell_access(binding) {
                     let got = self.host_call(
                         call_runtime::ENV_GET,
@@ -3579,6 +3761,46 @@ impl<'a> Lowerer<'a> {
         Ok(slot)
     }
 
+    fn alloc_float(&mut self, role: FrameRoleSlot) -> Result<FloatSlot, ParseError> {
+        let slot = self.alloc_role(role)?;
+        self.note_let(self.let_typed(slot, TypeSchema::Float, float(0.0), 1));
+        Ok(FloatSlot(slot))
+    }
+
+    fn new_float_binding(&mut self, id: usize) -> Result<FloatSlot, ParseError> {
+        if let Some(&slot) = self.scratch.float_bindings.get(&id) {
+            return Ok(slot);
+        }
+        let index = u16::try_from(self.scratch.float_bindings.len())
+            .map_err(|_| ParseError::at_line(1, "too many Float bindings"))?;
+        let slot = self.alloc_float(FrameRoleSlot::FrameFloatBinding(index))?;
+        self.scratch.float_bindings.insert(id, slot);
+        Ok(slot)
+    }
+
+    fn float_binding(&self, id: usize, span: Span) -> Result<FloatSlot, ParseError> {
+        self.scratch
+            .float_bindings
+            .get(&id)
+            .copied()
+            .ok_or_else(|| self.fail(span, "Number local is not initialized"))
+    }
+
+    fn checkout_float(&mut self) -> Result<FloatSlot, ParseError> {
+        if let Some(slot) = self.scratch.floats_free.pop() {
+            return Ok(slot);
+        }
+        let index = self.scratch.floats_created;
+        self.scratch.floats_created = index
+            .checked_add(1)
+            .ok_or_else(|| ParseError::at_line(1, "too many Float temporaries"))?;
+        self.alloc_float(FrameRoleSlot::FrameFloatScratch(index))
+    }
+
+    fn recycle_float(&mut self, slot: Option<FloatSlot>) {
+        self.scratch.floats_free.extend(slot);
+    }
+
     fn fresh_place(&mut self) -> Result<Place, ParseError> {
         if let Some(place) = self.scratch.values_free.pop() {
             if !self.scratch.values_out.insert(place.slot) {
@@ -3627,6 +3849,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn place_for(&mut self, binding: usize) -> Result<Place, ParseError> {
+        if self.numbers.binding(binding) {
+            return Err(self.fail(
+                self.resolution.bindings[binding].span,
+                "Number binding requested as a resource",
+            ));
+        }
         if let Some(place) = self.bindings.get(binding).and_then(|place| *place) {
             return Ok(place);
         }
@@ -4598,6 +4826,7 @@ impl<'a> Lowerer<'a> {
         ModuleScope {
             source: self.source,
             resolution: self.resolution,
+            numbers: std::mem::take(&mut self.numbers),
             bindings: std::mem::take(&mut self.bindings),
             cell_map: std::mem::take(&mut self.cell_map),
             func_span: self.func_span,
@@ -4608,6 +4837,7 @@ impl<'a> Lowerer<'a> {
     fn restore_module_scope(&mut self, scope: ModuleScope<'a>) {
         self.source = scope.source;
         self.resolution = scope.resolution;
+        self.numbers = scope.numbers;
         self.bindings = scope.bindings;
         self.cell_map = scope.cell_map;
         self.func_span = scope.func_span;
@@ -4712,6 +4942,7 @@ impl<'a> Lowerer<'a> {
     fn probe_module_cost(
         source: &str,
         unit: &AnalyzedLuaUnit<'_>,
+        numbers: Arc<NumberPlan>,
         catalog: Arc<HostApiCatalog>,
         table_catalog: Arc<HostApiCatalog>,
         call_catalog: Arc<HostApiCatalog>,
@@ -4727,6 +4958,7 @@ impl<'a> Lowerer<'a> {
         std::mem::swap(&mut probe.resolved_calls, shared_calls);
         let result = (|| {
             probe.bindings = vec![None; unit.resolution().bindings.len()];
+            probe.numbers = numbers;
             probe.cell_map = span_cell_plan(unit.resolution(), unit.chunk());
             probe.func_span = unit.chunk().span;
             probe.env_slot = None;
@@ -4794,12 +5026,14 @@ impl<'a> Lowerer<'a> {
                 )?;
                 continue;
             }
+            let numbers = Arc::new(NumberPlan::analyze(unit.chunk(), unit.resolution()));
             let catalog = Arc::clone(&self.catalog);
             let table_catalog = Arc::clone(&self.table_catalog);
             let call_catalog = Arc::clone(&self.call_catalog);
             match Self::probe_module_cost(
                 module.source,
                 unit,
+                Arc::clone(&numbers),
                 catalog,
                 table_catalog,
                 call_catalog,
@@ -4840,6 +5074,7 @@ impl<'a> Lowerer<'a> {
             self.cell_map = span_cell_plan(unit.resolution(), unit.chunk());
             self.source = module.source;
             self.resolution = unit.resolution();
+            self.numbers = numbers;
             self.func_span = unit.chunk().span;
             self.env_slot = None;
             let synthetic = ast::FuncBody {
@@ -8106,6 +8341,37 @@ fn float(value: f64) -> CoreExpr {
     CoreExpr::Float(value)
 }
 
+fn float_arithmetic(op: BinOp, left: CoreExpr, right: CoreExpr) -> CoreExpr {
+    let (left, right) = (Box::new(left), Box::new(right));
+    match op {
+        BinOp::Add => CoreExpr::Add(left, right),
+        BinOp::Sub => CoreExpr::Sub(left, right),
+        BinOp::Mul => CoreExpr::Mul(left, right),
+        _ => unreachable!("not a scalar arithmetic operator"),
+    }
+}
+
+fn numeric_comparison(expr: &Expr) -> Option<(BinOp, &Expr, &Expr)> {
+    let (op, left, right) = match expr {
+        Expr::Paren { inner, .. } => return numeric_comparison(inner),
+        Expr::Binary {
+            op, left, right, ..
+        } => (*op, left.as_ref(), right.as_ref()),
+        Expr::BinaryChain { base, steps, .. } => {
+            let [step] = steps.as_slice() else {
+                return None;
+            };
+            (step.op, base.as_ref(), &step.expr)
+        }
+        _ => return None,
+    };
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
+    )
+    .then_some((op, left, right))
+}
+
 fn value_schema() -> TypeSchema {
     TypeSchema::Resource(value_carrier::LuaValueCarrier::key())
 }
@@ -8352,6 +8618,7 @@ mod feature_exit_stage_tests {
         let err = Lowerer::probe_module_cost(
             &source,
             &unit,
+            Arc::new(NumberPlan::analyze(unit.chunk(), unit.resolution())),
             catalog,
             table_catalog,
             call_catalog,
@@ -8408,6 +8675,7 @@ mod feature_exit_stage_tests {
                     let cost = Lowerer::probe_module_cost(
                         item.source,
                         mod_unit,
+                        Arc::new(NumberPlan::analyze(mod_unit.chunk(), mod_unit.resolution())),
                         Arc::clone(&catalog),
                         Arc::clone(&table_catalog),
                         Arc::clone(&call_catalog),

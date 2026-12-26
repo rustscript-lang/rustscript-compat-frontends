@@ -28,6 +28,8 @@ mod plan;
 #[allow(dead_code)] // The shared heap also defines APIs outside the strict profile.
 pub(super) mod runtime;
 #[cfg(not(test))]
+mod scalar;
+#[cfg(not(test))]
 use runtime::host_owner;
 
 #[cfg(not(test))]

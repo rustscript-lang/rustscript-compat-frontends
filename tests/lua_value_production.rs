@@ -265,7 +265,9 @@ fn fuel_pause_is_not_a_guest_fault_and_resume_finishes() {
         place_bound.saturating_mul(ITERATIONS as usize) > 1_024,
         "leaking one shell per iteration must exceed 1024: places={place_bound}"
     );
-    let chunk = u64::try_from(place_bound.saturating_mul(4_000)).expect("fuel chunk");
+    // Fuel measures executed instructions, not frame slots. Use a slice small
+    // enough to observe repeated yields even when the loop body is scalar.
+    let chunk = 12_000;
     let mut vm = bind(compiled);
     vm.set_fuel(chunk);
     let mut pauses = Vec::new();

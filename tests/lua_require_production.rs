@@ -549,16 +549,16 @@ fn require_module_catalog_local_budget_defers_oversized_sets() {
                     local snap = { n = state.n, child = child }\n\
                     return snap\n\
                   end\n\
-                  local loopy = 0\n\
-                  local i = 0\n\
+                  local loopy = state.n\n\
+                  local i = state.n\n\
                   while i < 3 do\n\
                     loopy = loopy + i\n\
                     i = i + 1\n\
                   end\n\
                   return { make = make, state = state, child = child, sum = loopy }\n";
-    // With FrameRoleSlot sharing temporary slots across module frames, each
-    // module only charges its own lexical bindings and loop flags (~8 locals),
-    // so 24 modules genuinely exceed the 176-local catalog budget.
+    // Keep the loop inputs dynamic so these modules really need distinct
+    // boxed lexical slots even when proved Number bindings share frame roles.
+    // The set therefore still exceeds the unchanged 176-local budget.
     let mut files: Vec<(String, String)> = (0..24)
         .map(|index| (format!("lib/m{index}.lua"), module.to_string()))
         .collect();
