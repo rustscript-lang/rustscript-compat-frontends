@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use vm::{
     Assembler, BytecodeBuilder, CallOutcome, CompileSourceFileOptions, Compiler, Expr,
@@ -41,7 +42,7 @@ pub fn run_runtime_case_with_bindings(case: &RuntimeCase<'_>, bindings: &[HostBi
     let compiled = compile_source_with_flavor_and_options(
         case.source,
         case.flavor,
-        pd_vm_compat_frontends::compile_options(),
+        compile_options_for(case.flavor),
     )
     .expect("compile should succeed");
     if let Some(expected_locals) = case.expected_locals {
@@ -173,12 +174,30 @@ fn unwrap_source_error(err: vm::SourcePathError, case: &str) -> vm::SourceError 
 
 const FROZEN_STRINGS_RSS: &str = include_str!("../fixtures/frozen_stdlib/strings.rss");
 
-pub fn staged_example_path(file_name: &str) -> PathBuf {
-    let root = std::env::var_os("CARGO_TARGET_DIR")
+fn claim_staged_example_root() -> PathBuf {
+    let parent = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("compat-frontends-staged-examples")
-        .join(file_name);
+        .join("compat-frontends-staged-examples");
+    fs::create_dir_all(&parent).expect("staged examples parent");
+    // pid separates processes and the counter separates threads. create_dir is
+    // the claim: an existing name is skipped, not reused. Do not scan a shared
+    // index from zero, and do not use time as the only name.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    loop {
+        let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = parent.join(format!("{pid}-{ticket}"));
+        match fs::create_dir(&root) {
+            Ok(()) => return root,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("claim staged example root: {error}"),
+        }
+    }
+}
+
+pub fn staged_example_path(file_name: &str) -> PathBuf {
+    let root = claim_staged_example_root();
     let examples_dir = root.join("compat").join("examples");
     let stdlib = root
         .join("rustscript")
@@ -253,7 +272,7 @@ pub fn expect_source_error_case(case: &SourceErrorCase<'_>) {
     let err = match compile_source_with_flavor_and_options(
         case.source,
         case.flavor,
-        pd_vm_compat_frontends::compile_options(),
+        compile_options_for(case.flavor),
     ) {
         Ok(_) => panic!("case '{}' should fail to compile", case.name),
         Err(err) => unwrap_source_error(err, case.name),
@@ -343,11 +362,8 @@ pub fn expect_parse_error_contains_any_case(
     flavor: SourceFlavor,
     expected_any: &[&str],
 ) {
-    let err = match compile_source_with_flavor_and_options(
-        source,
-        flavor,
-        pd_vm_compat_frontends::compile_options(),
-    ) {
+    let options = compile_options_for(flavor);
+    let err = match compile_source_with_flavor_and_options(source, flavor, options) {
         Ok(_) => panic!("case '{case_name}' should fail to compile"),
         Err(err) => unwrap_source_error(err, case_name),
     };
@@ -495,6 +511,7 @@ fn common_helpers_are_referenced() {
         run_runtime_case_with_bindings as for<'a, 'b> fn(&RuntimeCase<'a>, &[HostBindingCase<'b>]);
     let _ = run_runtime_cases as for<'a> fn(&[RuntimeCase<'a>]);
     let _ = compile_error_kind as fn(&vm::CompileError) -> CompileErrorKind;
+    let _ = compile_options_for as fn(SourceFlavor) -> CompileSourceFileOptions;
     let _ = expect_source_error_case as for<'a> fn(&SourceErrorCase<'a>);
     let _ = expect_parse_error_case as for<'a> fn(&ParseErrorCase<'a>);
     let _ = expect_parse_error_contains_any_with_flavor as fn(&str, SourceFlavor, &[&str]);
@@ -515,4 +532,18 @@ fn common_helpers_are_referenced() {
     let _ = EchoString;
     let _ = PrintBuiltin;
     let _ = AlwaysAllow;
+}
+
+/// Select options by the flavour a case actually is, never by which module
+/// happens to call the helper.
+///
+/// JavaScript and RustScript keep the public `compile_options()` entry so the
+/// shared helpers still cover public plugin registration; Lua uses the
+/// production `strict_lua_compile_options()` entry.
+pub fn compile_options_for(flavor: SourceFlavor) -> CompileSourceFileOptions {
+    if flavor == pd_vm_compat_frontends::LUA_FLAVOR {
+        pd_vm_compat_frontends::strict_lua_compile_options().expect("strict Lua options")
+    } else {
+        pd_vm_compat_frontends::compile_options()
+    }
 }

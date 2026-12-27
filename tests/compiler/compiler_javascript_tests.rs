@@ -3,6 +3,10 @@ mod common;
 use common::*;
 use std::fs;
 
+/// Flavor of the JavaScript plugin registered by
+/// `pd_vm_compat_frontends::compile_options()`.
+const JS_FLAVOR: SourceFlavor = SourceFlavor::Plugin(vm::FrontendId::new("javascript"));
+
 #[test]
 fn javascript_runtime_namespace_custom_host_calls_are_supported() {
     let unique = format!(
@@ -46,7 +50,7 @@ fn javascript_http_subnamespace_host_calls_are_supported() {
             import * as http from "http";
             http.request.get_header("x-client-id");
         "#,
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::string("x-client-id")],
         expected_locals: None,
     };
@@ -65,7 +69,7 @@ fn javascript_runtime_namespace_host_calls_are_supported() {
             import * as runtime from "runtime";
             runtime.sleep(1);
         "#,
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::Bool(true)],
         expected_locals: None,
     };
@@ -86,7 +90,7 @@ fn javascript_runtime_cases_work() {
                 let text = json.encode("ok");
                 text;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::string("\"ok\"")],
             expected_locals: None,
         },
@@ -96,7 +100,7 @@ fn javascript_runtime_cases_work() {
                 import * as re from "re";
                 re.match("^javascript$", "JAVASCRIPT", "i");
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Bool(true)],
             expected_locals: None,
         },
@@ -112,7 +116,7 @@ fn javascript_runtime_cases_work() {
                     0;
                 }
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(1)],
             expected_locals: None,
         },
@@ -123,7 +127,7 @@ fn javascript_runtime_cases_work() {
                 a = 2;
                 a;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(2)],
             expected_locals: Some(1),
         },
@@ -138,7 +142,7 @@ fn javascript_runtime_cases_work() {
                 let after = ++total;
                 before + after + total;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(13)],
             expected_locals: None,
         },
@@ -148,7 +152,7 @@ fn javascript_runtime_cases_work() {
                 let a=1.1;
                 a;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Float(1.1)],
             expected_locals: None,
         },
@@ -160,7 +164,7 @@ fn javascript_runtime_cases_work() {
                 c;
                 s;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::string("A"), Value::string("B")],
             expected_locals: None,
         },
@@ -170,7 +174,7 @@ fn javascript_runtime_cases_work() {
                 let make = () => 42;
                 make();
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(42)],
             expected_locals: None,
         },
@@ -181,7 +185,7 @@ fn javascript_runtime_cases_work() {
                 let make = () => x + 1;
                 make();
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(42)],
             expected_locals: None,
         },
@@ -191,7 +195,7 @@ fn javascript_runtime_cases_work() {
                 function inc(v) { return v + 1; }
                 inc(41);
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(42)],
             expected_locals: None,
         },
@@ -201,7 +205,7 @@ fn javascript_runtime_cases_work() {
                 const obj = { return: 42 };
                 obj.return;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(42)],
             expected_locals: None,
         },
@@ -215,7 +219,7 @@ fn javascript_runtime_cases_work() {
                 }
                 out
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(42)],
             expected_locals: None,
         },
@@ -230,7 +234,7 @@ fn javascript_runtime_cases_work() {
                 const f = 100 % 7;
                 a + f;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(4)],
             expected_locals: None,
         },
@@ -240,7 +244,7 @@ fn javascript_runtime_cases_work() {
                 const value = null;
                 typeof value == "null";
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Bool(true)],
             expected_locals: None,
         },
@@ -250,7 +254,7 @@ fn javascript_runtime_cases_work() {
                 const obj = { typeof: 42 };
                 obj.typeof;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_stack: vec![Value::Int(42)],
             expected_locals: None,
         },
@@ -266,7 +270,7 @@ fn javascript_parse_rejection_cases_work() {
             source: r#"
                 json.encode("ok");
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_contains_all: &["expected ';' after expression"],
         },
         ParseErrorCase {
@@ -275,7 +279,7 @@ fn javascript_parse_rejection_cases_work() {
                 import * as json from "json";
                 json::encode("ok");
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_contains_all: &["namespace calls use '.' in this language"],
         },
         ParseErrorCase {
@@ -284,7 +288,7 @@ fn javascript_parse_rejection_cases_work() {
                 let inc = (value) => { value + 1; };
                 inc(41);
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_contains_all: &["block bodies are not supported"],
         },
         ParseErrorCase {
@@ -292,7 +296,7 @@ fn javascript_parse_rejection_cases_work() {
             source: r#"
                 add_one(41);
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_contains_all: &["unknown function 'add_one'"],
         },
         ParseErrorCase {
@@ -301,7 +305,7 @@ fn javascript_parse_rejection_cases_work() {
                 let value = "hello";
                 len(value);
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_contains_all: &["unknown function 'len'"],
         },
     ];
@@ -319,7 +323,7 @@ fn javascript_numeric_update_operators_reject_non_numeric_values() {
                 let value = "a";
                 value += "b";
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_kind: SourceErrorKind::Compile(CompileErrorKind::BinaryOperandTypeMismatch),
             expected_contains_all: &["'+=' assignment requires a numeric local"],
         },
@@ -329,7 +333,7 @@ fn javascript_numeric_update_operators_reject_non_numeric_values() {
                 let value = "a";
                 value++;
             "#,
-            flavor: SourceFlavor::JavaScript,
+            flavor: JS_FLAVOR,
             expected_kind: SourceErrorKind::Compile(CompileErrorKind::BinaryOperandTypeMismatch),
             expected_contains_all: &["'++' increment requires a numeric local"],
         },
@@ -342,7 +346,7 @@ fn compile_source_with_javascript_flavor() {
     let case = RuntimeCase {
         name: "compile source with javascript flavor",
         source: include_str!("../../examples/example.js"),
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::Int(6)],
         expected_locals: None,
     };
@@ -370,7 +374,7 @@ fn javascript_allows_omitted_semicolons_with_multiline_calls() {
             )
             value
         "#,
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::Int(42)],
         expected_locals: None,
     };
@@ -388,7 +392,7 @@ fn javascript_console_log_works_without_decl() {
         source: r#"
             console.log(40 + 2);
         "#,
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::Int(42)],
         expected_locals: None,
     };
@@ -406,7 +410,7 @@ fn javascript_print_supports_multiple_arguments_without_decl() {
         source: r#"
             print(40, 2);
         "#,
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::string("40 2")],
         expected_locals: None,
     };
@@ -425,7 +429,7 @@ fn javascript_print_alias_handles_mixed_call_arities() {
             print(1);
             print(2, 3);
         "#,
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::Int(1), Value::string("2 3")],
         expected_locals: None,
     };
@@ -617,6 +621,88 @@ fn compile_source_file_js_complex_replay_break_line_resolves_non_executable_line
 }
 
 #[test]
+fn staged_same_example_second_copy_does_not_overwrite_first_root() {
+    fn frozen_beside(example: &std::path::Path) -> std::path::PathBuf {
+        let examples = example.parent().expect("staged example parent");
+        assert_eq!(
+            examples.file_name().and_then(|name| name.to_str()),
+            Some("examples"),
+            "staged example must stay under compat/examples"
+        );
+        let compat = examples.parent().expect("compat parent");
+        assert_eq!(
+            compat.file_name().and_then(|name| name.to_str()),
+            Some("compat"),
+            "staged example must stay under compat/examples"
+        );
+        let root = compat.parent().expect("staging root");
+        root.join("rustscript")
+            .join("stdlib")
+            .join("rss")
+            .join("strings.rss")
+    }
+
+    let file_name = "example_complex.js";
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = manifest.join("examples").join(file_name);
+    let fixture_bytes = fs::read(&fixture).expect("read example fixture");
+    let frozen_fixture = fs::read(manifest.join("tests/fixtures/frozen_stdlib/strings.rss"))
+        .expect("read frozen strings fixture");
+
+    let first = staged_example_path(file_name);
+    let first_frozen = frozen_beside(&first);
+    assert_ne!(
+        first, fixture,
+        "observation must stay on the staged path, not the repository fixture"
+    );
+    assert_eq!(
+        fs::read(&first).expect("read first staged example"),
+        fixture_bytes,
+        "first staging must copy the complete example before observation"
+    );
+    assert_eq!(
+        fs::read(&first_frozen).expect("read first frozen stdlib"),
+        frozen_fixture,
+        "first staging must write the complete frozen stdlib"
+    );
+
+    let marker = b"staged-example-isolation-marker\n";
+    assert_ne!(marker.as_slice(), fixture_bytes.as_slice());
+    fs::write(&first, marker).expect("mark only the confirmed staged example");
+
+    let second = staged_example_path(file_name);
+    let second_frozen = frozen_beside(&second);
+    assert_eq!(
+        fs::read(&first).expect("read marked example after second staging"),
+        marker,
+        "second staging overwrote the first staged example"
+    );
+    assert_ne!(
+        first_frozen, second_frozen,
+        "second staging reused the first frozen strings.rss"
+    );
+    assert_eq!(
+        fs::read(&first_frozen).expect("read first frozen stdlib after second staging"),
+        frozen_fixture,
+        "second staging overwrote or truncated the first frozen stdlib"
+    );
+    assert_eq!(
+        fs::read(&second).expect("read second staged example"),
+        fixture_bytes,
+        "second staging must equal the complete example fixture"
+    );
+    assert_eq!(
+        fs::read(&second_frozen).expect("read second frozen stdlib"),
+        frozen_fixture,
+        "second staging must equal the complete frozen fixture"
+    );
+    assert_eq!(
+        fs::read(&fixture).expect("repository fixture must stay unchanged"),
+        fixture_bytes
+    );
+}
+
+#[test]
 fn javascript_module_declarations_are_ignored() {
     let case = RuntimeCase {
         name: "module declarations are ignored",
@@ -627,7 +713,7 @@ fn javascript_module_declarations_are_ignored() {
             const { ignored } = require("runtime");
             console.log(add_one(41));
         "#,
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::Int(42)],
         expected_locals: None,
     };
@@ -722,7 +808,7 @@ fn javascript_non_strict_comparisons_and_integer_edge_literals_work() {
                 0;
             }
         "#,
-        flavor: SourceFlavor::JavaScript,
+        flavor: JS_FLAVOR,
         expected_stack: vec![Value::Int(i64::MIN)],
         expected_locals: None,
     };

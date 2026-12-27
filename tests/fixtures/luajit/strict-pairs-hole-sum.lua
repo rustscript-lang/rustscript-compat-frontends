@@ -1,0 +1,8 @@
+local t = {2, 5, 11}
+t[2] = nil
+t[5] = 19
+local sum = 0
+for k, v in pairs(t) do
+    sum = sum + v
+end
+return sum

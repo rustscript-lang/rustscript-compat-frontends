@@ -1,0 +1,18 @@
+do
+    local u = newproxy(true)
+    local function check(proxy)
+        local t = {}
+        local other = newproxy(false)
+        t[1] = proxy
+        assert(rawequal(t[1], proxy))
+        getmetatable(proxy)[1] = proxy
+        error("\000\255", 0)
+    end
+    local mt = getmetatable(u)
+    mt.__gc = check
+end
+collectgarbage("collect")
+do end
+do do end end
+do do do end end end
+return

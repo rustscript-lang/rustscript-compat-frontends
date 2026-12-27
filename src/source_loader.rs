@@ -47,43 +47,11 @@ fn parse_js_import_from_block(block: &str, line: usize) -> Option<ModuleImport> 
         let clause = parse_import_clause_head(head.strip_prefix("import")?.trim())?;
         let tail = &block[from_idx + " from ".len()..];
         let (spec, _) = extract_quoted_literal(tail)?;
-        return Some(ModuleImport {
-            spec: spec.to_string(),
-            clause,
-            line,
-        });
+        return Some(ModuleImport::value(spec, clause, line));
     }
     let tail = block.strip_prefix("import ")?;
-    extract_quoted_literal(tail).map(|(spec, _)| ModuleImport {
-        spec: spec.to_string(),
-        clause: ImportClause::AllPublic,
-        line,
-    })
-}
-
-pub(crate) fn parse_lua_imports(source: &str) -> Vec<ModuleImport> {
-    let mut imports = Vec::new();
-    for (index, raw_line) in source.lines().enumerate() {
-        let line_no = index + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("--") {
-            continue;
-        }
-        if let Some((name, rhs)) = parse_lua_local_assignment(line)
-            && let Some(import) = parse_lua_require_binding(name, rhs, line_no)
-        {
-            imports.push(import);
-            continue;
-        }
-        if let Some(spec) = parse_require_spec(line) {
-            imports.push(ModuleImport {
-                spec,
-                clause: ImportClause::AllPublic,
-                line: line_no,
-            });
-        }
-    }
-    imports
+    extract_quoted_literal(tail)
+        .map(|(spec, _)| ModuleImport::value(spec, ImportClause::AllPublic, line))
 }
 
 fn parse_import_clause_head(head: &str) -> Option<ImportClause> {
@@ -97,12 +65,8 @@ fn parse_import_clause_head(head: &str) -> Option<ImportClause> {
         let named = parse_named_imports(inner)?;
         return Some(ImportClause::Named(named));
     }
-    is_valid_ident(trimmed).then(|| {
-        ImportClause::Named(vec![NamedImport {
-            imported: "default".to_string(),
-            local: trimmed.to_string(),
-        }])
-    })
+    is_valid_ident(trimmed)
+        .then(|| ImportClause::Named(vec![NamedImport::value("default", trimmed)]))
 }
 
 fn parse_named_imports(input: &str) -> Option<Vec<NamedImport>> {
@@ -119,77 +83,17 @@ fn parse_named_imports(input: &str) -> Option<Vec<NamedImport>> {
             if !is_valid_ident(imported) || !is_valid_ident(local) {
                 return None;
             }
-            named.push(NamedImport {
-                imported: imported.to_string(),
-                local: local.to_string(),
-            });
+            named.push(NamedImport::value(imported, local));
             continue;
         }
 
         if !is_valid_ident(entry) {
             return None;
         }
-        named.push(NamedImport {
-            imported: entry.to_string(),
-            local: entry.to_string(),
-        });
+        named.push(NamedImport::value(entry, entry));
     }
 
     Some(named)
-}
-
-fn parse_lua_local_assignment(line: &str) -> Option<(&str, &str)> {
-    let rest = line.strip_prefix("local ")?;
-    let (name, rhs) = rest.split_once('=')?;
-    let name = name.trim();
-    let rhs = rhs.trim();
-    if is_valid_ident(name) {
-        Some((name, rhs))
-    } else {
-        None
-    }
-}
-
-fn parse_lua_require_binding(name: &str, rhs: &str, line: usize) -> Option<ModuleImport> {
-    let require_idx = rhs.find("require(")?;
-    let require_head = rhs[..require_idx].trim();
-    if !require_head.is_empty() {
-        return None;
-    }
-
-    let tail = &rhs[require_idx + "require(".len()..];
-    let (spec, rest) = extract_quoted_literal(tail)?;
-    let rest = rest.trim();
-    if rest.is_empty() || rest == ")" {
-        return Some(ModuleImport {
-            spec: spec.to_string(),
-            clause: ImportClause::Namespace(name.to_string()),
-            line,
-        });
-    }
-
-    if let Some(member) = rest.strip_prefix(").") {
-        let member = member.trim();
-        if is_valid_ident(member) {
-            return Some(ModuleImport {
-                spec: spec.to_string(),
-                clause: ImportClause::Named(vec![NamedImport {
-                    imported: member.to_string(),
-                    local: name.to_string(),
-                }]),
-                line,
-            });
-        }
-    }
-
-    None
-}
-
-fn parse_require_spec(line: &str) -> Option<String> {
-    let require_idx = line.find("require(")?;
-    let tail = &line[require_idx + "require(".len()..];
-    let (spec, _) = extract_quoted_literal(tail)?;
-    Some(spec.to_string())
 }
 
 fn extract_quoted_literal(input: &str) -> Option<(&str, &str)> {

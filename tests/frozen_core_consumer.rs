@@ -2,14 +2,19 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use vm::{
-    SourceFlavor, SourcePathError, Value, Vm, VmStatus, compile_source,
+    FrontendId, SourceFlavor, SourcePathError, Value, Vm, VmStatus, compile_source,
     compile_source_file_with_options, compile_source_with_flavor_and_options, encode_program,
 };
 
-const FROZEN_RUSTSCRIPT_REV: &str = "b1d6cffede77f49410bf63525f30b9a46b02dc01";
+/// Flavor of the JavaScript plugin registered by
+/// `pd_vm_compat_frontends::compile_options()`.
+const JS_FLAVOR: SourceFlavor = SourceFlavor::Plugin(FrontendId::new("javascript"));
+
+const CORE_REV: &str = "898bc47fd90b59171e99b28a1e31d8ca506e1ee2";
+const FROZEN_STRINGS_ORIGIN_REV: &str = "b1d6cffede77f49410bf63525f30b9a46b02dc01";
 const RUSTSCRIPT_GIT: &str = "https://github.com/rustscript-lang/rustscript";
 const FROZEN_STRINGS_RSS: &str = include_str!("fixtures/frozen_stdlib/strings.rss");
 const FROZEN_STRINGS_SHA256: &str =
@@ -28,8 +33,31 @@ fn scratch_root() -> PathBuf {
     root.join("compat-frontends-corpus")
 }
 
+fn exclusive_subroot(owner: &str) -> PathBuf {
+    exclusive_subroot_at(&scratch_root().join(owner))
+}
+
+fn exclusive_subroot_at(parent: &Path) -> PathBuf {
+    fs::create_dir_all(parent).expect("owned scratch parent");
+    let mut index = 0u32;
+    loop {
+        let root = parent.join(index.to_string());
+        match fs::create_dir(&root) {
+            Ok(()) => return root,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                index = index.checked_add(1).expect("owned scratch index");
+            }
+            Err(error) => panic!("create owned scratch {}: {error}", root.display()),
+        }
+    }
+}
+
+fn diagnostic_scratch() -> PathBuf {
+    exclusive_subroot("diagnostics")
+}
+
 fn rustscript_lock_source() -> String {
-    format!("git+{RUSTSCRIPT_GIT}?rev={FROZEN_RUSTSCRIPT_REV}#{FROZEN_RUSTSCRIPT_REV}")
+    format!("git+{RUSTSCRIPT_GIT}?rev={CORE_REV}#{CORE_REV}")
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -49,14 +77,6 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         out.push(path);
     }
-}
-
-fn rust_sources(dir: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    collect_files(dir, &mut paths);
-    paths.retain(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"));
-    paths.sort();
-    paths
 }
 
 fn example_corpus() -> Vec<PathBuf> {
@@ -89,31 +109,25 @@ fn lock_package_source(block: &str) -> Option<&str> {
         .find_map(|line| line.strip_prefix("source = "))
 }
 
-fn prepare_runnable_corpus() -> PathBuf {
-    let root = scratch_root();
-    let _ = fs::remove_dir_all(&root);
+fn stage_examples(corpus: &[PathBuf]) -> PathBuf {
+    // New child only. Do not remove the shared parent: diagnostic probes live beside it.
+    let root = exclusive_subroot("corpus");
     let examples_dir = root.join("compat").join("examples");
     fs::create_dir_all(&examples_dir).expect("corpus examples directory");
-    let stdlib = root
-        .join("rustscript")
-        .join("stdlib")
-        .join("rss")
-        .join("strings.rss");
-    fs::create_dir_all(stdlib.parent().expect("stdlib parent")).expect("stdlib directory");
-    fs::write(&stdlib, FROZEN_STRINGS_RSS).expect("frozen strings.rss");
-
-    for source in example_corpus() {
+    for source in corpus {
         let name = source
             .file_name()
             .expect("example file name")
             .to_str()
             .expect("utf-8 example name");
-        fs::copy(&source, examples_dir.join(name))
+        fs::copy(source, examples_dir.join(name))
             .unwrap_or_else(|error| panic!("copy {}: {error}", source.display()));
     }
     examples_dir
 }
 
+/// Options for one JS corpus example through the public `compile_options()`
+/// entry so the corpus keeps covering plugin registration.
 fn compile_example(path: &Path) -> vm::CompiledProgram {
     compile_source_file_with_options(path, pd_vm_compat_frontends::compile_options())
         .unwrap_or_else(|error| panic!("{} failed to compile: {error}", path.display()))
@@ -130,38 +144,2378 @@ fn runner_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_pd-vm-compat-run"))
 }
 
-fn run_example_cli(path: &Path) -> (String, String) {
-    let output = Command::new(runner_bin())
-        .arg(path)
-        .output()
-        .unwrap_or_else(|error| panic!("run {}: {error}", path.display()));
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(
-        output.status.success(),
-        "{} failed through pd-vm-compat-run (status {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        path.display(),
-        output.status,
+struct CliResult {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_cli(configure: impl FnOnce(&mut Command)) -> CliResult {
+    let mut command = Command::new(runner_bin());
+    configure(&mut command);
+    let output = command.output().expect("launch pd-vm-compat-run");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 CLI stdout");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 CLI stderr");
+    println!(
+        "CLI {command:?}: {}; stdout={stdout:?}; stderr={stderr:?}",
+        output.status
     );
-    (stdout, stderr)
+    CliResult {
+        status: output.status,
+        stdout,
+        stderr,
+    }
+}
+
+fn halted_stack(stdout: &str) -> Option<&str> {
+    let (before_stack, stack) = stdout.trim_end_matches(['\n', '\r']).rsplit_once('\n')?;
+    let mut halt_markers = before_stack.lines().filter(|line| *line == "vm halted");
+    if before_stack.lines().last() != Some("vm halted")
+        || halt_markers.next().is_none()
+        || halt_markers.next().is_some()
+    {
+        return None;
+    }
+    stack.strip_prefix("stack: ")
+}
+
+fn assert_halted(result: &CliResult, expected_stack: &str) {
+    assert!(
+        result.status.success(),
+        "runner failed: {}: {}",
+        result.status,
+        result.stderr,
+    );
+    assert!(
+        result.stderr.is_empty(),
+        "unexpected stderr: {}",
+        result.stderr
+    );
+    assert_eq!(halted_stack(&result.stdout), Some(expected_stack));
 }
 
 fn expected_corpus_output(name: &str) -> &'static str {
     match name {
         "example.js" => "6",
-        "example.lua" => "42",
-        "example_complex.js" | "example_complex.lua" => "12",
+        "example_complex.js" => "12",
         other => panic!("unexpected corpus example {other}"),
     }
 }
 
-#[test]
-fn rustscript_crates_are_pinned_to_the_frozen_full_sha() {
+mod lua_cli {
+    use super::*;
+
+    fn bytes_stack(bytes: &[u8]) -> String {
+        format!("[{:?}]", Value::Bytes(bytes.to_vec().into()))
+    }
+
+    #[test]
+    fn strict_table_length_dispatches_after_collection_but_rawlen_does_not() {
+        let prefix = "local function length(first, second)\n    return first[1] + second[2] + 19\nend\nlocal t = {7, 11}\nlocal m = {}\nm.__len = length\nsetmetatable(t, m)\ncollectgarbage('collect')\n";
+        for (name, observation, expected) in [
+            ("length", "#t", "[Float(37.0)]"),
+            ("raw-length", "rawlen(t)", "[Float(2.0)]"),
+        ] {
+            let source = format!("{prefix}return {observation}\n");
+            let path = control_file(&format!("strict-collect-{name}.lua"), source.as_bytes());
+            let result = run_cli(|cmd| {
+                cmd.arg(&path);
+            });
+            assert_halted(&result, expected);
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_gc_numeric_string_data_matches_oracle() {
+        // These chunks are kept byte-for-byte as given to the locked LuaJIT.
+        let cases = include_str!("fixtures/luajit/gc-data-numeric-strings.lua");
+        let mut counts = (0, 0);
+        for case in cases.split("--- ").skip(1) {
+            let (header, source) = case.split_once('\n').unwrap();
+            let (name, outcome) = header.split_once(' ').unwrap();
+            let path = control_file(&format!("gc-data-{name}.lua"), source.as_bytes());
+            let result = run_cli(|cmd| {
+                cmd.arg(&path);
+            });
+            match outcome {
+                "accept" => {
+                    assert_halted(&result, "[]");
+                    counts.0 += 1;
+                }
+                "refuse" => {
+                    assert_eq!(result.status.code(), Some(1), "{name}: {}", result.stderr);
+                    assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+                    assert!(
+                        result.stderr.contains("lua error:")
+                            && result.stderr.contains("collectgarbage"),
+                        "{name}: {}",
+                        result.stderr
+                    );
+                    counts.1 += 1;
+                }
+                _ => panic!("unexpected oracle outcome: {header}"),
+            }
+        }
+        assert_eq!(counts, (16, 4));
+    }
+
+    #[test]
+    fn strict_file_runner_distinguishes_source_encoding_from_literal_bytes() {
+        fn literal_file(name: &str, literal: &[u8]) -> PathBuf {
+            let prefix = b"local owner = {}\nlocal key = {}\nowner[key] = ";
+            let suffix = b"\nreturn rawget(owner, key)\n";
+            control_file(name, &[prefix.as_slice(), literal, suffix].concat())
+        }
+
+        let raw = literal_file("raw-non-utf8.lua", b"'\xff'");
+        let options = pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options");
+        match compile_source_file_with_options(&raw, options) {
+            Err(SourcePathError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            }
+            Err(other) => panic!("raw source must fail at the file read: {other:?}"),
+            Ok(_) => panic!("raw non-UTF-8 source compiled"),
+        }
+        let result = run_cli(|command| {
+            command.arg(&raw);
+        });
+        assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
+        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        assert!(result.stderr.contains("valid UTF-8"), "{}", result.stderr);
+        assert!(!result.stderr.contains("Plan refusal"), "{}", result.stderr);
+
+        // ASCII source passes the file read; escaped arbitrary bytes are valid
+        // binary-safe Lua strings projected as Value::Bytes.
+        let escaped = literal_file("escaped-non-utf8.lua", br"'\xFF'");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&escaped);
+            }),
+            &bytes_stack(&[0xFF]),
+        );
+
+        let valid = literal_file("escaped-utf8.lua", br"'\xC3\xA9'");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&valid);
+            }),
+            &bytes_stack("é".as_bytes()),
+        );
+    }
+
+    #[test]
+    fn strict_float_producer_halts_at_all_widths() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-float-producer");
+        for (file, expected) in [
+            ("w1.lua", bytes_stack(b"producer-float:w1")),
+            ("w2.lua", bytes_stack(b"producer-float:w2")),
+            ("w3.lua", bytes_stack(b"producer-float:w3")),
+        ] {
+            assert_halted(
+                &run_cli(|cmd| {
+                    cmd.arg(fixtures.join(file));
+                }),
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_float_producer_stages_ordered_effects_once() {
+        let source = include_str!("fixtures/luajit/strict-float-producer/order.lua");
+        let path = manifest_dir().join("tests/fixtures/luajit/strict-float-producer/order.lua");
+        assert_halted(
+            &run_cli(|cmd| {
+                cmd.arg(path);
+            }),
+            &bytes_stack(b"producer-float:order"),
+        );
+        let failed = bytes_stack(b"producer-float:failed");
+        for (case, args) in [
+            ("reversed", r#"collectgarbage("collect"), rawlen(weak)"#),
+            ("late", r#"collectgarbage("collect") + rawlen(weak), 0"#),
+            (
+                "duplicated",
+                r#"rawlen(weak) + rawlen(weak), collectgarbage("collect")"#,
+            ),
+            ("suppressed", "rawlen(weak), 0"),
+        ] {
+            let changed = source.replace(r#"rawlen(weak), collectgarbage("collect")"#, args);
+            assert_ne!(changed, source);
+            let path = control_file(&format!("producer-{case}.lua"), changed.as_bytes());
+            assert_halted(
+                &run_cli(|cmd| {
+                    cmd.arg(path);
+                }),
+                &failed,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_float_producer_width_controls_halt_with_failure() {
+        let source = include_str!("fixtures/luajit/strict-float-producer/w3.lua");
+        let failed = bytes_stack(b"producer-float:failed");
+        for (case, before, after) in [
+            (
+                "first-result",
+                "return state - phase,",
+                "return state - phase + 1,",
+            ),
+            ("argument-order", "produce(10, phase)", "produce(phase, 10)"),
+            ("missing-break", "        break", "        ;"),
+        ] {
+            let changed = source.replace(before, after);
+            assert_ne!(changed, source);
+            let path = control_file(&format!("producer-{case}.lua"), changed.as_bytes());
+            assert_halted(
+                &run_cli(|cmd| {
+                    cmd.arg(path);
+                }),
+                &failed,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_terminal_string_length() {
+        for (name, source, stack) in [
+            ("literal", "return #'abc'", "[Float(3.0)]"),
+            (
+                "shadow",
+                r#"local rawlen = 99; local s = "é\0"; return #s"#,
+                "[Float(3.0)]",
+            ),
+            ("empty", "return #''", "[Float(0.0)]"),
+        ] {
+            let path = control_file(&format!("length-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_rawlen_counts_decoded_utf8_literal_bytes() {
+        for (name, source, stack) in [
+            ("utf8", r#"return rawlen("é")"#, "[Float(2.0)]"),
+            ("ascii", r#"return rawlen("abc")"#, "[Float(3.0)]"),
+            ("long-crlf", "return rawlen([[a\r\nb]])", "[Float(3.0)]"),
+            ("empty", r#"return rawlen("")"#, "[Float(0.0)]"),
+            ("escaped", r#"return rawlen("\xC3\xA9\0")"#, "[Float(3.0)]"),
+            (
+                "expired-env",
+                r#"do local _ENV = {} end; return rawlen("é")"#,
+                "[Float(2.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("rawlen-literal-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_rawlen_literal_initializes_one_number_local() {
+        for (name, source, stack) in [
+            (
+                "utf8-nul",
+                r#"local n = rawlen("é\0"); return n"#,
+                "[Float(3.0)]",
+            ),
+            ("empty", r#"local n = rawlen(""); return n"#, "[Float(0.0)]"),
+            (
+                "long-crlf",
+                "local n = rawlen([[\r\na\r\nb]]); return n",
+                "[Float(3.0)]",
+            ),
+            (
+                "expired-env-and-delayed-use",
+                r#"do local _ENV = {} end; local n = rawlen("\xC3\xA9\0"); local m = 2; n = n + m; return n"#,
+                "[Float(5.0)]",
+            ),
+            (
+                "binding-starts-after-initializer",
+                r#"local rawlen = rawlen("abcd"); return rawlen"#,
+                "[Float(4.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("rawlen-local-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_rawlen_local_initializer_and_runtime_errors() {
+        for (name, source, expected) in [
+            (
+                "nested-block",
+                r#"do local n = rawlen("abc") end; return 7"#,
+                "[Float(7.0)]",
+            ),
+            (
+                "string-local",
+                r#"local s = "abc"; local n = rawlen(s); return n"#,
+                "[Float(3.0)]",
+            ),
+            (
+                "table-local",
+                r#"local t = {}; local n = rawlen(t); return n"#,
+                "[Float(0.0)]",
+            ),
+            (
+                "extra-argument",
+                r#"local n = rawlen("abc", nil); return n"#,
+                "[Float(3.0)]",
+            ),
+            (
+                "parenthesized-callee",
+                r#"local n = (rawlen)("abc"); return n"#,
+                "[Float(3.0)]",
+            ),
+            (
+                "parenthesized-argument",
+                r#"local n = rawlen(("abc")); return n"#,
+                "[Float(3.0)]",
+            ),
+            (
+                "multiple-destinations",
+                r#"local n, m = rawlen("abc"); return n"#,
+                "[Float(3.0)]",
+            ),
+            (
+                "visible-env",
+                r#"local _ENV = {}; local n = rawlen("abc"); return n"#,
+                "[Float(3.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("rawlen-local-exec-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                expected,
+            );
+        }
+
+        for (name, source, marker) in [
+            (
+                "shadowed",
+                r#"local rawlen = 1; local n = rawlen("abc"); return n"#,
+                "attempt to call",
+            ),
+            ("no-argument", "local n = rawlen(); return n", "rawlen"),
+        ] {
+            let path = control_file(&format!("rawlen-local-err-{name}.lua"), source.as_bytes());
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}");
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            assert!(
+                result.stderr.contains("lua error:") && result.stderr.contains(marker),
+                "{name}: {}",
+                result.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_rawlen_scope_shadowing_and_for_limit() {
+        for (name, source, expected) in [
+            ("statement", r#"rawlen("abc"); return 7"#, "[Float(7.0)]"),
+            (
+                "for-limit",
+                r#"local n = 0; for i = 1, rawlen("abc") do n = n + 1 end; return n"#,
+                "[Float(3.0)]",
+            ),
+            (
+                "lexical-env",
+                r#"local _ENV = {}; return rawlen("abc")"#,
+                "[Float(3.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("rawlen-exec-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                expected,
+            );
+        }
+
+        for (name, source) in [("shadowed", r#"local rawlen = 1; return rawlen("abc")"#)] {
+            let path = control_file(&format!("rawlen-err-{name}.lua"), source.as_bytes());
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}");
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            assert!(
+                result.stderr.contains("lua error:") && result.stderr.contains("attempt to call"),
+                "{name}: {}",
+                result.stderr
+            );
+        }
+    }
+
+    fn assert_custom_iteration(name: &str) {
+        for suffix in ["custom", "custom-post-collect"] {
+            let path = manifest_dir().join(format!("tests/fixtures/luajit/{name}-{suffix}.lua"));
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(&path);
+                }),
+                "[Float(13.0)]",
+            );
+            if suffix == "custom" {
+                let original = std::fs::read_to_string(path).unwrap();
+                for (label, changed, stack) in [
+                    (
+                        "initial",
+                        original.replace("return step, self, 3", "return step, self, 4"),
+                        "[Float(11.0)]",
+                    ),
+                    (
+                        "yielded",
+                        original.replace("return 4, state[1]", "return 4, 7"),
+                        "[Float(18.0)]",
+                    ),
+                    (
+                        "keys",
+                        original.replace("sum = sum + v", "sum = sum + k"),
+                        "[Float(9.0)]",
+                    ),
+                ] {
+                    assert_ne!(original, changed);
+                    let path =
+                        control_file(&format!("{name}-changed-{label}.lua"), changed.as_bytes());
+                    assert_halted(
+                        &run_cli(|command| {
+                            command.arg(path);
+                        }),
+                        stack,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_dispatches_pairs_metamethod() {
+        assert_custom_iteration("pairs");
+    }
+
+    #[test]
+    fn strict_file_runner_dispatches_ipairs_metamethod() {
+        assert_custom_iteration("ipairs");
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_terminal_table_length() {
+        for (name, source, stack) in [
+            (
+                "dense",
+                "local rawlen = 99; local t = {1, 2}; return #t",
+                "[Float(2.0)]",
+            ),
+            ("empty", "local t = {}; return #t", "[Float(0.0)]"),
+            (
+                "suffix",
+                "local t = {1, 2, 3}; t[3] = nil; return #t",
+                "[Float(2.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("table-length-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+
+        // A table with a hole returns a valid Lua border at runtime.
+        let hole = control_file(
+            "table-length-hole.lua",
+            b"local t = {1, 2, 3, 4}; t[2] = nil; return #t",
+        );
+        let hole_res = run_cli(|command| {
+            command.arg(hole);
+        });
+        assert_eq!(hole_res.status.code(), Some(0), "{}", hole_res.stderr);
+        assert!(hole_res.stderr.is_empty(), "{}", hole_res.stderr);
+        let border = halted_stack(&hole_res.stdout).expect("halted border");
+        assert!(
+            border == "[Float(1.0)]" || border == "[Float(4.0)]",
+            "unexpected Lua table border: {border}"
+        );
+
+        // A non-callable `__len` metamethod fails at runtime.
+        let bad_meta = control_file(
+            "table-length-bad-meta.lua",
+            b"local t = {1, 2}; local m = {}; setmetatable(t, m); m.__len = false; return #t",
+        );
+        let meta_res = run_cli(|command| {
+            command.arg(bad_meta);
+        });
+        assert_eq!(meta_res.status.code(), Some(1), "{}", meta_res.stderr);
+        assert!(meta_res.stdout.is_empty(), "{}", meta_res.stdout);
+        assert!(
+            meta_res.stderr.contains("lua error:") && meta_res.stderr.contains("attempt to call"),
+            "{}",
+            meta_res.stderr
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_absent_length_metamethod() {
+        for (name, prefix) in [
+            ("empty", ""),
+            ("cleared", r#"m.__len = false; m["__l\x65n"] = nil;"#),
+        ] {
+            let source = format!(
+                "local t = {{1, 2}}; local m = {{}}; setmetatable(t, m); {prefix} return #t"
+            );
+            let path = control_file(
+                &format!("absent-length-metamethod-{name}.lua"),
+                source.as_bytes(),
+            );
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                "[Float(2.0)]",
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_reads_table_length_after_collect() {
+        let path = manifest_dir().join("tests/fixtures/luajit/table-length-after-collect.lua");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&path);
+            }),
+            "[Float(2.0)]",
+        );
+
+        let artifact = exclusive_subroot("table-length-after-collect").join("length.vmbc");
+        let emitted = run_cli(|command| {
+            command.arg("--emit-vmbc").arg(&artifact).arg(&path);
+        });
+        assert!(
+            emitted.status.success() && emitted.stderr.is_empty(),
+            "{}",
+            emitted.stderr
+        );
+        let compiled = compile_source_file_with_options(
+            &path,
+            pd_vm_compat_frontends::strict_lua_compile_options().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(artifact).unwrap(),
+            encode_program(&compiled.program).unwrap()
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_uses_local_length_after_collect_in_arithmetic() {
+        let path = manifest_dir().join("tests/fixtures/luajit/local-length-after-collect.lua");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&path);
+            }),
+            "[Float(42.0)]",
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_detached_length_metamethod() {
+        for (case, prefix, stack) in [
+            (
+                "numeric",
+                "local t={10,20}\nlocal m={}\nm.__len=41\nsetmetatable(t,m)\nsetmetatable(t,nil)\n",
+                "[Float(2.0)]",
+            ),
+            (
+                "false",
+                "local t={10,20}\nlocal m={}\nm.__len=false\nsetmetatable(t,m)\nsetmetatable(t,nil)\n",
+                "[Float(2.0)]",
+            ),
+            (
+                "append",
+                "local t={10,20}\nlocal m={}\nsetmetatable(t,m)\nsetmetatable(t,nil)\nt[3]=30\n",
+                "[Float(3.0)]",
+            ),
+        ] {
+            for (reader, expression) in [("raw", "rawlen(t)"), ("operator", "#t")] {
+                let source = format!("{prefix}return {expression}\n");
+                let path = control_file(
+                    &format!("detached-length-{case}-{reader}.lua"),
+                    source.as_bytes(),
+                );
+                assert_halted(
+                    &run_cli(|command| {
+                        command.arg(path);
+                    }),
+                    stack,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_local_table_length() {
+        for (name, source, stack) in [
+            (
+                "arithmetic",
+                "local t = {10,20}; local n = #t; n = n + 1; return n",
+                "[Float(3.0)]",
+            ),
+            (
+                "shadow",
+                "local rawlen = 99; local t = {1, 2}; local n = #t; return n",
+                "[Float(2.0)]",
+            ),
+            (
+                "empty",
+                "local t = {}; local n = #t; return n",
+                "[Float(0.0)]",
+            ),
+        ] {
+            let path = control_file(&format!("local-table-length-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_unpacks_sparse_packed_local_with_nil_start() {
+        let path = control_file(
+            "unpack-sparse-packed-local-nil-start.lua",
+            b"local t = table.pack(11, nil, 33)\nlocal a, b, c = table.unpack(t, nil, 3)\nreturn c\n",
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(33.0)]",
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_unpacks_sparse_packed_local() {
+        let path = control_file(
+            "unpack-sparse-packed-local.lua",
+            b"local t = table.pack(11, nil, 33)\nlocal a = table.unpack(t, 3, 3)\nreturn a\n",
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(33.0)]",
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_unpacks_a_single_packed_text_slot() {
+        let path = control_file(
+            "unpack-single-packed-text.lua",
+            b"local t = table.pack(nil, 'a\\0b', nil)\ncollectgarbage('collect')\nlocal text = table.unpack(t, 2, 2)\nreturn text\n",
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            &bytes_stack(b"a\0b"),
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_unpacks_three_locals() {
+        let source = b"\
+            local t = {1, 2, 30, 400, 5}\n\
+            local t, b, c = table.unpack(t, 2, 4)\n\
+            local n = t + t\n\
+            n = n + t\n\
+            n = n + b\n\
+            n = n + b\n\
+            n = n + c\n\
+            return n\n";
+        let path = control_file("unpack-three-locals.lua", source);
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(466.0)]",
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_unpacks_two_locals() {
+        let prefix = "collectgarbage('stop')\nlocal t = {10, 20}\nlocal weak = {}\nlocal mt = {}\nmt.__mode = 'v'\nsetmetatable(weak, mt)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\n";
+        for (action, collect, stack) in [
+            ("omit", "", "[Float(-10.0)]"),
+            ("collect", "collectgarbage('collect')\n", "[Float(9990.0)]"),
+        ] {
+            for (reader, declaration) in [
+                ("direct", "local a = t[1]\nlocal b = t[2]"),
+                ("default", "local a, b = table.unpack(t)"),
+                ("explicit", "local a, b = table.unpack(t, nil, 4)"),
+            ] {
+                let source = format!(
+                    "{prefix}{collect}{declaration}\nlocal n = a - b\nif next(weak) == nil then\n  n = n + 10000\nend\nreturn n\n"
+                );
+                let path = control_file(
+                    &format!("unpack-two-locals-{action}-{reader}.lua"),
+                    source.as_bytes(),
+                );
+                assert_halted(
+                    &run_cli(|command| {
+                        command.arg(path);
+                    }),
+                    stack,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_unpacks_a_local_before_and_after_collection() {
+        let prefix = "collectgarbage('stop')\nlocal t = {10, 20}\nlocal weak = {}\nlocal mt = {}\nmt.__mode = 'v'\nsetmetatable(weak, mt)\ndo\n  local orphan = {}\n  weak[1] = orphan\nend\n";
+        for (action, collect, stack) in [
+            ("omit", "", "[Float(10.0)]"),
+            ("collect", "collectgarbage('collect')\n", "[Float(110.0)]"),
+        ] {
+            for (reader, value) in [
+                ("direct", "t[1]"),
+                ("default", "table.unpack(t)"),
+                ("explicit", "table.unpack(t, nil, 4)"),
+            ] {
+                let source = format!(
+                    "{prefix}{collect}local n = {value}\nif next(weak) == nil then\n  n = n + 100\nend\nreturn n\n"
+                );
+                let path = control_file(
+                    &format!("unpack-local-{action}-{reader}.lua"),
+                    source.as_bytes(),
+                );
+                assert_halted(
+                    &run_cli(|command| {
+                        command.arg(path);
+                    }),
+                    stack,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_packs_a_local_with_named_and_number_reads() {
+        let path = control_file("pack-local.lua", b"local t = table.pack(10, nil, 20, nil)\nlocal n = t.n\nlocal v = t[3]\nlocal result = n + v\nreturn result\n");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(24.0)]",
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_packs_text_and_keeps_the_full_count() {
+        let path = manifest_dir().join("tests/fixtures/luajit/strict-pack-text.lua");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(6.0)]",
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_halts_after_reading_named_number_field() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/luajit/strict-named-read/live.lua");
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(42.0)]",
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_halts_after_assigning_table_length() {
+        for (name, source, want) in [
+            (
+                "live-dense",
+                "local t = {10, 20}\nlocal n = 90\nt[3] = 30\nn = #t\nn = n + 1\nreturn n\n",
+                "[Float(4.0)]",
+            ),
+            (
+                "branch",
+                "local t = {10, 20}\nlocal n = 90\nif n < 100 then\n  n = #t\nend\nreturn n\n",
+                "[Float(2.0)]",
+            ),
+            (
+                "empty-shadow",
+                "local rawlen = 99\nlocal t = {}\nlocal n = 90\nlocal n = 80\nn = #t\nreturn n\n",
+                "[Float(0.0)]",
+            ),
+            (
+                "match-initializer",
+                "local t = {10, 20}\nlocal n = #t\nreturn n\n",
+                "[Float(2.0)]",
+            ),
+        ] {
+            let path = control_file(
+                &format!("assigned-table-length-{name}.lua"),
+                source.as_bytes(),
+            );
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                want,
+            );
+        }
+
+        // Reassigning a previously boolean local with `#t` is legal dynamic Lua.
+        let bool_target = control_file(
+            "assigned-table-length-bool-target.lua",
+            b"local t = {10, 20}\nlocal n = false\nn = #t\nreturn n\n",
+        );
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(bool_target);
+            }),
+            "[Float(2.0)]",
+        );
+
+        let hole = control_file(
+            "assigned-table-length-hole.lua",
+            b"local t = {10, 20, 30, 40}\nt[2] = nil\nlocal n = 90\nn = #t\nreturn n\n",
+        );
+        let hole_res = run_cli(|command| {
+            command.arg(hole);
+        });
+        assert_eq!(hole_res.status.code(), Some(0), "{}", hole_res.stderr);
+        assert!(hole_res.stderr.is_empty(), "{}", hole_res.stderr);
+        let border = halted_stack(&hole_res.stdout).expect("halted border");
+        assert!(
+            border == "[Float(1.0)]" || border == "[Float(4.0)]",
+            "unexpected assigned Lua table border: {border}"
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_halts_after_saving_gc_count() {
+        // The weak controls match the locked LuaJIT baseline byte for byte.
+        // The delta cases use a local because strict returns do not admit arithmetic.
+        let weak_prefix = "collectgarbage('stop')\nlocal weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local item = {}\n  weak[1] = item\nend\n";
+        let sampled =
+            format!("{weak_prefix}local n = collectgarbage('count')\nreturn rawlen(weak)\n");
+        let unsampled = format!("{weak_prefix}return rawlen(weak)\n");
+        let collected = format!("{weak_prefix}collectgarbage('collect')\nreturn rawlen(weak)\n");
+        for (name, source, expected) in [
+            (
+                "two-samples-idle",
+                "collectgarbage('stop')\nlocal before = collectgarbage('count')\nlocal after = collectgarbage('count')\nlocal delta = after - before\nreturn delta\n",
+                Some("[Float(0.0)]"),
+            ),
+            (
+                "two-samples-allocated",
+                "collectgarbage('stop')\nlocal before = collectgarbage('count')\nlocal holder = {}\nholder.payload = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'\nlocal after = collectgarbage('count')\nlocal delta = after - before\nreturn delta\n",
+                None,
+            ),
+            ("weak-no-collection", sampled.as_str(), Some("[Float(1.0)]")),
+            (
+                "weak-no-sample-control",
+                unsampled.as_str(),
+                Some("[Float(1.0)]"),
+            ),
+            (
+                "weak-collect-control",
+                collected.as_str(),
+                Some("[Float(0.0)]"),
+            ),
+        ] {
+            let path = control_file(&format!("{name}.lua"), source.as_bytes());
+            let result = run_cli(|cmd| {
+                cmd.arg(&path);
+            });
+            if let Some(stack) = expected {
+                assert_halted(&result, stack);
+            } else {
+                assert!(result.status.success(), "{name}: {}", result.stderr);
+                assert!(result.stderr.is_empty(), "{name}: {}", result.stderr);
+                let delta = halted_stack(&result.stdout)
+                    .and_then(|s| s.strip_prefix("[Float("))
+                    .and_then(|s| s.strip_suffix(")]"))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .expect("one Float on the Halt stack");
+                assert!(delta.is_finite() && delta > 0.0, "{name}: {delta}");
+            }
+        }
+
+        let source = "collectgarbage('stop')\nlocal n = collectgarbage('count', 0)\nreturn n\n";
+        let path = control_file("second-count-argument.lua", source.as_bytes());
+        let result = run_cli(|cmd| {
+            cmd.arg(path);
+        });
+        // The retired sealed planner refused this program with a plan refusal. Pinned
+        // LuaJIT accepts the extra argument and returns a number, which the product
+        // path now matches.
+        assert!(result.status.success(), "{}", result.stderr);
+        assert!(result.stderr.is_empty(), "{}", result.stderr);
+        let count = halted_stack(&result.stdout)
+            .and_then(|s| s.strip_prefix("[Float("))
+            .and_then(|s| s.strip_suffix(")]"))
+            .and_then(|s| s.parse::<f64>().ok())
+            .expect("one Float on the Halt stack");
+        assert!(count.is_finite() && count > 0.0, "count: {count}");
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_terminal_decimal_literal() {
+        // A bare unsuffixed decimal token is the only numeric literal shape a
+        // terminal return admits. Integer, fraction, exponent and leading-dot
+        // spellings all reach the same binary64 conversion.
+        for (name, source, stack) in [
+            ("integer", "return 42", "[Float(42.0)]"),
+            ("fraction", "return 42.5", "[Float(42.5)]"),
+            ("exponent", "return 4.2e1", "[Float(42.0)]"),
+            ("leading-dot", "return .5", "[Float(0.5)]"),
+        ] {
+            let path = control_file(&format!("decimal-return-{name}.lua"), source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+
+        // Legal Lua expressions, literals, multi-returns, and block returns now
+        // execute through the general strict Lua pipeline.
+        for (name, source, stack) in [
+            ("expression", "return 1 + 1", "[Float(2.0)]"),
+            ("parenthesized", "return (42)", "[Float(42.0)]"),
+            ("unary", "return -42", "[Float(-42.0)]"),
+            ("binary", "return 0b11", "[Float(3.0)]"),
+            ("hexfloat", "return 0x1p1", "[Float(2.0)]"),
+            ("overflow", "return 1e999", "[Float(inf)]"),
+            ("width", "return 1, 2", "[Float(1.0), Float(2.0)]"),
+            ("placement", "do return 42 end", "[Float(42.0)]"),
+        ] {
+            let path = control_file(
+                &format!("decimal-return-exec-{name}.lua"),
+                source.as_bytes(),
+            );
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                stack,
+            );
+        }
+
+        // Unsupported LuaJIT cdata literals remain refused during strict lowering
+        // with the actual production diagnostic reason and source token bounds.
+        for (name, source, needle) in [
+            ("cdata", "return 1LL", "1LL"),
+            ("imaginary", "return 1.5i", "1.5i"),
+        ] {
+            let filename = format!("decimal-return-refuse-{name}.lua");
+            let path = control_file(&filename, source.as_bytes());
+            let result = run_cli(|command| {
+                command.arg(&path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            let reason = format!("number literal is not a Lua number: {needle}");
+            assert!(
+                result.stderr.contains(&reason),
+                "{name}: expected lowering diagnostic '{reason}': {}",
+                result.stderr
+            );
+            assert!(
+                result.stderr.contains(&filename),
+                "{name}: expected filename '{filename}': {}",
+                result.stderr
+            );
+            let start = source
+                .find(needle)
+                .unwrap_or_else(|| panic!("{name}: missing {needle}"));
+            let end = start + needle.len();
+            // Core master spans the refused literal itself, so the reported
+            // column is the literal's one-based offset on this single-line source.
+            let line_loc = format!("{filename}:1:{}", start + 1);
+            assert!(
+                result.stderr.contains(&line_loc) && result.stderr.contains(source),
+                "{name}: expected line location '{line_loc}' and source snippet '{source}': {}",
+                result.stderr
+            );
+            // Core's file loader widens ParseError spans to the full line; verify
+            // that StrictLuaPlugin::parse_source itself reports exact token bounds.
+            let context = vm::SourceFrontendContext {
+                source_id: 0,
+                original_path: None,
+                phase: vm::ParsePhase::Standalone,
+                host_api_catalog: None,
+                imports: &[],
+            };
+            let err = vm::SourcePlugin::parse_source(
+                &pd_vm_compat_frontends::STRICT_LUA_PLUGIN,
+                source,
+                &context,
+            )
+            .expect_err("strict plugin must refuse cdata literal");
+            assert_eq!(err.line, 1, "{name}: expected line 1, got {err:?}");
+            assert!(
+                err.message.contains(&reason),
+                "{name}: expected '{reason}' in {err:?}"
+            );
+            let span = err
+                .span
+                .unwrap_or_else(|| panic!("{name}: expected source span on {err:?}"));
+            assert_eq!(
+                (span.lo, span.hi),
+                (start, end),
+                "{name}: token span bounds"
+            );
+            assert_eq!(&source[span.lo..span.hi], needle, "{name}: token slice");
+        }
+    }
+
+    /// The public strict CLI file runner observes the six saved
+    /// `strict-weak-next-local` fixtures exactly once each, in default mode,
+    /// with no new harness and no sub-tests. Only `local-after-collect.lua`
+    /// carries the true `next(weak)` cleanup snapshot; the other five keep the
+    /// saved snapshot false. This entry claims only the saved Boolean snapshot
+    /// semantics of these files: it does not claim general `next`, arbitrary
+    /// weak-table reads, dynamic weak modes, or new syntax.
+    #[test]
+    fn strict_file_runner_halts_with_weak_next_cleanup_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-next-local");
+        let cases = [
+            ("local-after-collect.lua", "[Bool(true)]"),
+            ("local-before-collect.lua", "[Bool(false)]"),
+            ("local-before-default-collect.lua", "[Bool(false)]"),
+            ("local-before-nil-collect.lua", "[Bool(false)]"),
+            ("local-without-collect.lua", "[Bool(false)]"),
+            ("local-strong-after-collect.lua", "[Bool(false)]"),
+        ];
+        // One string table: the sole true cleanup observation is the first file.
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(_, expected)| *expected == "[Bool(true)]")
+                .count(),
+            1,
+            "local-after-collect.lua is the only true next-cleanup snapshot"
+        );
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: exactly two lines"
+            );
+            assert_eq!(halted_stack(&result.stdout), Some(expected), "{file}");
+        }
+    }
+
+    /// Saved scalar snapshots only: `collect.lua` clears its v-mode orphan while
+    /// keeping the strong edge, and `signed-pack.lua` keeps the packed table intact.
+    /// Multi-phase weak-value public observations (numeric key 2, refill, recollect,
+    /// second write, saved scalar `next`, and exact `table.pack` elements) live in
+    /// `tests/lua_weak_value_observation_production.rs`; the separate private
+    /// witness-boundary check for omitted/nil default collection lives in
+    /// `tests/lua_plan_ir_spike/production.rs::strict_default_collect_preserves_the_weak_entry_witness_boundary`.
+    #[test]
+    fn strict_file_runner_halts_with_weak_value_entry_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-value-entry");
+        let cases = [
+            ("collect.lua", "[Float(1.0)]"),
+            ("signed-pack.lua", "[Float(0.0)]"),
+        ];
+        // Exactly one lane observes the cleared v-mode orphan with the retained strong edge.
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(_, expected)| *expected == "[Float(1.0)]")
+                .count(),
+            1,
+            "collect.lua is the only cleared-orphan snapshot"
+        );
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_halted(&result, expected);
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: exactly two lines"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_weak_object_key_presence_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-object-key");
+        for (file, empty) in [
+            ("plain-k-collect.lua", true),
+            ("plain-k-omitted.lua", false),
+            ("plain-strong-collect.lua", false),
+            ("backref-k-collect.lua", false),
+            ("backref-kv-collect.lua", true),
+            ("backref-kv-omitted.lua", false),
+        ] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: [Bool({empty})]\n"),
+                "{file}"
+            );
+        }
+
+        let source = fs::read_to_string(fixtures.join("backref-k-collect.lua")).unwrap();
+        let edge = "  value.key = key\n";
+        assert_eq!(source.matches(edge).count(), 1);
+        let control = control_file(
+            "backref-k-without-backref.lua",
+            source.replacen(edge, "", 1).as_bytes(),
+        );
+        let result = run_cli(|command| {
+            command.arg(control);
+        });
+        assert_halted(&result, "[Bool(true)]");
+    }
+
+    /// The k/kv fixtures differ by one inserted byte and keep the same strong
+    /// value back-reference to the weak key. The default presence matrix stays
+    /// in the test above; this entry adds the two backends that are otherwise
+    /// unobserved for the same two files: a real `--fuel 1` recovery, and
+    /// source AOT on the evidenced Linux x86_64 native platform.
+    #[test]
+    fn strict_file_runner_preserves_weak_key_back_reference_across_backends() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-object-key");
+        let k_bytes = fs::read(fixtures.join("backref-k-collect.lua")).unwrap();
+        let kv_bytes = fs::read(fixtures.join("backref-kv-collect.lua")).unwrap();
+        assert_eq!(kv_bytes.len(), k_bytes.len() + 1, "kv fixture width");
+        let at = k_bytes
+            .iter()
+            .zip(&kv_bytes)
+            .position(|(plain, weak)| plain != weak)
+            .expect("kv fixture must add one byte to the k fixture");
+        assert!(at > 0, "the added byte must follow the mode byte");
+        assert_eq!(
+            (k_bytes[at - 1], kv_bytes[at]),
+            (b'k', b'v'),
+            "the only difference is the single mode byte"
+        );
+        assert_eq!(
+            &kv_bytes[at + 1..],
+            &k_bytes[at..],
+            "identical bytes after the added byte"
+        );
+
+        let refill = "vm yielded, recharged 1 fuel, resuming...";
+        for (file, empty) in [
+            ("backref-k-collect.lua", false),
+            ("backref-kv-collect.lua", true),
+        ] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file)).args(["--fuel", "1"]);
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                halted_stack(&result.stdout),
+                Some(if empty {
+                    "[Bool(true)]"
+                } else {
+                    "[Bool(false)]"
+                }),
+                "low-fuel halt: {file}: {}",
+                result.stdout
+            );
+            assert!(
+                result.stdout.lines().filter(|line| *line == refill).count() >= 1,
+                "{file}: no fuel recovery: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result
+                    .stdout
+                    .lines()
+                    .filter(|line| line.starts_with("stack: "))
+                    .count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            for line in result.stdout.lines() {
+                assert!(
+                    line == refill || line == "vm halted" || line.starts_with("stack: "),
+                    "{file}: unexpected stdout line {line:?}"
+                );
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        for (file, empty) in [
+            ("backref-k-collect.lua", false),
+            ("backref-kv-collect.lua", true),
+        ] {
+            let result = run_cli(|command| {
+                command
+                    .arg(fixtures.join(file))
+                    .args(["--aot", "--aot-dump"]);
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            let halted = format!("vm halted\nstack: [Bool({empty})]\n");
+            assert!(
+                result.stdout.starts_with(&halted),
+                "{file}: {}",
+                result.stdout
+            );
+            assert!(
+                result
+                    .stdout
+                    .contains("whole-program aot: enabled\n  native codegen backend: native\n"),
+                "{file}: {}",
+                result.stdout
+            );
+            let executions = result
+                .stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("  aot executions: "))
+                .expect("AOT dump must report executions");
+            let executions: u64 = executions.parse().expect("AOT execution count");
+            assert!(
+                executions > 0,
+                "{file}: source AOT ran no native instructions: {}",
+                result.stdout
+            );
+        }
+    }
+
+    /// The two long-term fixture files keep the exact bytes replayed from the
+    /// LuaJIT baseline: `weak-kv.lua` differs from `weak-v.lua` by the single
+    /// `k` added to `__mode`. Both feed the public strict Lua file runner and
+    /// are observed in exactly three modes: default, `--fuel 1` recovery, and
+    /// source AOT on the evidenced Linux x86_64 native platform. The readback
+    /// value is the weak-table string only; the out-of-scope orphan self-cycle
+    /// is not observed here, so this entry makes no claim about cycle sweeping.
+    #[test]
+    fn strict_file_runner_halts_with_weak_string_file_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-weak-string");
+        let v_bytes = fs::read(fixtures.join("weak-v.lua")).unwrap();
+        let kv_bytes = fs::read(fixtures.join("weak-kv.lua")).unwrap();
+        assert_eq!(v_bytes.len(), 268, "weak-v.lua width");
+        assert_eq!(kv_bytes.len(), 269, "weak-kv.lua width");
+        assert_eq!(kv_bytes.len(), v_bytes.len() + 1, "kv fixture width");
+        let at = v_bytes
+            .iter()
+            .zip(&kv_bytes)
+            .position(|(narrow, wide)| narrow != wide)
+            .expect("weak-kv.lua must add one byte to weak-v.lua");
+        assert!(at > 0, "the added byte must follow the mode byte");
+        assert_eq!(
+            (v_bytes[at], kv_bytes[at], kv_bytes[at + 1]),
+            (b'v', b'k', b'v'),
+            "the only difference is the inserted k of __mode"
+        );
+        assert_eq!(
+            &kv_bytes[at + 2..],
+            &v_bytes[at + 1..],
+            "identical bytes after the added byte"
+        );
+
+        let stack = bytes_stack(b"a\0b");
+        let stack = stack.as_str();
+        let refill = "vm yielded, recharged 1 fuel, resuming...";
+
+        for file in ["weak-v.lua", "weak-kv.lua"] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_halted(&result, stack);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {stack}\n"),
+                "{file}: exactly one halted stack"
+            );
+        }
+
+        for file in ["weak-v.lua", "weak-kv.lua"] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file)).args(["--fuel", "1"]);
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                halted_stack(&result.stdout),
+                Some(stack),
+                "{file}: {}",
+                result.stdout
+            );
+            assert!(
+                result.stdout.lines().filter(|line| *line == refill).count() >= 1,
+                "{file}: no fuel recovery: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result
+                    .stdout
+                    .lines()
+                    .filter(|line| line.starts_with("stack: "))
+                    .count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            for line in result.stdout.lines() {
+                assert!(
+                    line == refill || line == "vm halted" || line.starts_with("stack: "),
+                    "{file}: unexpected stdout line {line:?}"
+                );
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        for file in ["weak-v.lua", "weak-kv.lua"] {
+            let result = run_cli(|command| {
+                command
+                    .arg(fixtures.join(file))
+                    .args(["--aot", "--aot-dump"]);
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert!(
+                result
+                    .stdout
+                    .starts_with(&format!("vm halted\nstack: {stack}\n")),
+                "{file}: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result
+                    .stdout
+                    .lines()
+                    .filter(|line| line.starts_with("stack: "))
+                    .count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            let native = "  native codegen backend: native";
+            let ssa = "  lowering=ssa";
+            assert_eq!(
+                result.stdout.lines().filter(|line| *line == native).count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result.stdout.lines().filter(|line| *line == ssa).count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            assert_eq!(
+                result
+                    .stdout
+                    .lines()
+                    .filter(|line| line.starts_with("  aot executions: "))
+                    .count(),
+                1,
+                "{file}: {}",
+                result.stdout
+            );
+            let executions = result
+                .stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("  aot executions: "))
+                .expect("AOT dump must report executions");
+            let executions: u64 = executions.parse().expect("AOT execution count");
+            assert!(
+                executions > 0,
+                "{file}: source AOT ran no native instructions: {}",
+                result.stdout
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_collects_mixed_weak_object_key_chains() {
+        let source = include_str!("fixtures/luajit/strict-weak-object-key/mixed-chains.lua");
+        let collect = "collectgarbage('collect')\n";
+        let (seed, tail) = source.split_once(collect).expect("collection boundary");
+        assert_eq!(tail, "return next(discarded) == nil\n");
+        let check = |case: &str, seed: &str, cycles: usize, tail: &str, stack: &str| {
+            let source = format!("{seed}{}{tail}", collect.repeat(cycles));
+            let path = control_file(&format!("mixed-weak-keys-{case}.lua"), source.as_bytes());
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_eq!(result.status.code(), Some(0), "{case}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{case}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {stack}\n"),
+                "{case}"
+            );
+        };
+
+        let kv = seed.replacen("mode.__mode = 'k'", "mode.__mode = 'kv'", 1);
+        let strong = seed.replacen("mode.__mode = 'k'", "mode.__mode = ''", 1);
+        let cut = seed.replacen("  link.key = key\n", "", 1);
+        let forward = "  owner[key] = value\n  owner[other] = payload\n";
+        let reversed = seed.replacen(
+            forward,
+            "  owner[other] = payload\n  owner[key] = value\n",
+            1,
+        );
+        // LuaJIT marks values through k entries even when the key will die in
+        // that cycle. Once that entry is gone, its payload dies next cycle.
+        // Each column is a separate process so reading an observer never roots it.
+        for (case, seed, cycles, empty) in [
+            ("no-collect", seed, 0, [false, false, false, false]),
+            ("k-first", seed, 1, [false, true, false, false]),
+            ("k-second", seed, 2, [false, true, true, false]),
+            (
+                "k-reversed",
+                reversed.as_str(),
+                2,
+                [false, true, true, false],
+            ),
+            ("kv-first", kv.as_str(), 1, [true, true, true, true]),
+            (
+                "strong-second",
+                strong.as_str(),
+                2,
+                [false, false, false, false],
+            ),
+            ("k-cut-link", cut.as_str(), 1, [true, true, false, true]),
+        ] {
+            for ((name, tail), empty) in [
+                ("chain", "return next(chain) == nil\n"),
+                ("discarded", "return next(discarded) == nil\n"),
+                ("delayed", "return next(delayed) == nil\n"),
+                (
+                    "unrooted-entries",
+                    "owner[held] = nil\nreturn next(owner) == nil\n",
+                ),
+            ]
+            .into_iter()
+            .zip(empty)
+            {
+                check(
+                    &format!("{case}-{name}"),
+                    seed,
+                    cycles,
+                    tail,
+                    &format!("[Bool({empty})]"),
+                );
+            }
+        }
+
+        // Read the independently rooted entry by its exact key, not next's order.
+        let held_stack = bytes_stack(b"held");
+        for (case, seed) in [("k-held", seed), ("kv-held", kv.as_str())] {
+            check(case, seed, 2, "return rawget(owner, held)\n", &held_stack);
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_object_key_rawget_matrix() {
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-object-key");
+        let original_val = bytes_stack(b"original-value");
+        let other_val = bytes_stack(b"other-value");
+        for (file, stack) in [
+            ("original.lua", original_val.as_str()),
+            ("other.lua", other_val.as_str()),
+            ("absent.lua", "[Null]"),
+            ("deleted-original.lua", "[Null]"),
+            ("deleted-other.lua", other_val.as_str()),
+        ] {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {stack}\n"),
+                "{file}"
+            );
+        }
+    }
+
+    fn weak_cycle_file() -> PathBuf {
+        manifest_dir().join("tests/fixtures/luajit/file-entry-weak-self-cycle.lua")
+    }
+
+    fn control_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = exclusive_subroot_at(&std::env::temp_dir().join("g5-lua-cli")).join(name);
+        fs::write(&path, bytes).expect("write CLI control file");
+        path
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_collection_and_omission() {
+        let collected = weak_cycle_file();
+        let program = compile_source_file_with_options(
+            &collected,
+            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+        )
+        .expect("strict weak-cycle program")
+        .program;
+        assert!(
+            !program.imports.is_empty(),
+            "expected production Lua imports"
+        );
+        assert!(
+            program.imports.iter().all(|import| {
+                import.name.starts_with("lua_value::")
+                    || import.name.starts_with("lua_table::")
+                    || import.name.starts_with("lua_call::")
+            }),
+            "unexpected non-production import namespace: {:?}",
+            program
+                .imports
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>()
+        );
+        let schemas = program.host_import_schemas();
+        assert_eq!(schemas.len(), program.imports.len());
+        for (import, schema) in program.imports.iter().zip(schemas) {
+            let schema = schema.as_ref().expect("each Lua import must bind exactly");
+            assert_eq!(schema.name, import.name);
+        }
+        let source = fs::read(&collected).expect("checked-in weak-cycle fixture");
+        let lines: Vec<_> = source.split_inclusive(|byte| *byte == b'\n').collect();
+        let removed = b"collectgarbage('collect')\n";
+        let positions: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| (*line == removed).then_some(index))
+            .collect();
+        assert_eq!(positions, [12], "delete only the collection statement");
+        let [before, after] = [&lines[..12], &lines[13..]].map(|part| part.concat());
+        let omitted = control_file(
+            "weak-self-cycle-omitted.lua",
+            &[&before[..], &after].concat(),
+        );
+        let control = fs::read(&omitted).expect("read raw control bytes");
+        assert_eq!(
+            [&control[..before.len()], removed, &control[before.len()..]].concat(),
+            source
+        );
+
+        for (path, stack) in [(&collected, "[Float(1.0)]"), (&omitted, "[Float(2.0)]")] {
+            let result = run_cli(|command| {
+                command.arg(path);
+            });
+            assert_halted(&result, stack);
+        }
+    }
+
+    const FIXED_MODULE_NAME: &str = "pd_fixed_bundle_fixture";
+
+    fn fixed_module_fixtures() -> PathBuf {
+        manifest_dir().join("tests/fixtures/luajit/strict-fixed-module")
+    }
+
+    #[test]
+    fn strict_fixed_module_plain_runner_halts_without_require() {
+        let path = fixed_module_fixtures().join("unused-registration.lua");
+        let artifact = exclusive_subroot_at(&std::env::temp_dir().join("g5-lua-fixed-module"))
+            .join("unused-registration.vmbc");
+        let emission = run_cli(|command| {
+            command.arg("--emit-vmbc").arg(&artifact).arg(&path);
+        });
+        assert_eq!(emission.status.code(), Some(0), "{}", emission.stderr);
+        assert!(emission.stderr.is_empty(), "{}", emission.stderr);
+        assert!(artifact.is_file(), "default Strict emit produced no VMBC");
+        let result = run_cli(|command| {
+            command.arg(&path);
+        });
+        assert_halted(&result, "[Float(17.0)]");
+    }
+
+    fn run_fixed_module_fixture(main: &str) -> CliResult {
+        let fixtures = fixed_module_fixtures();
+        run_cli(|command| {
+            command
+                .arg("--strict-module")
+                .arg(FIXED_MODULE_NAME)
+                .arg(fixtures.join("module.lua"))
+                .arg(fixtures.join(main));
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_fixed_module_file_boundary_rejects_bad_input_without_artifact() {
+        let fixtures = fixed_module_fixtures();
+        let temp = exclusive_subroot_at(&std::env::temp_dir().join("g5-module-boundary"));
+        let main = fixtures.join("write-first-read-second.lua");
+        let module = fixtures.join("module.lua");
+        let artifact = temp.join("unwanted.vmbc");
+        let result = run_cli(|c| {
+            c.arg("--emit-vmbc")
+                .arg(&artifact)
+                .args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&module)
+                .arg(&main);
+        });
+        assert!(!result.status.success() && !artifact.exists());
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&module)
+                .arg(&main)
+                .args(["--fuel", "0"]);
+        });
+        assert!(!result.status.success());
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&module)
+                .arg(&main)
+                .args(["--fuel", "1"])
+                .current_dir(&temp);
+        });
+        assert_halted(&result, "[Float(73.0)]");
+
+        let bad_main = temp.join("main.lua");
+        let missing = temp.join("missing.lua");
+        std::fs::write(&bad_main, "local a = require('pd_fixed_bundle_fixture')\nlocal b = require('wrong')\nreturn b[1]\n").unwrap();
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&missing)
+                .arg(&bad_main);
+        });
+        let error = result.stderr;
+        assert!(
+            !result.status.success()
+                && error.contains("request name is not registered")
+                && error.contains("(line 2)")
+                && !error.contains("missing.lua"),
+            "{error}"
+        );
+
+        let alias = temp.join("alias.lua");
+        std::fs::hard_link(&main, &alias)
+            .or_else(|_| std::os::unix::fs::symlink(&main, &alias))
+            .unwrap();
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&alias)
+                .arg(&main);
+        });
+        assert!(!result.status.success() && result.stderr.contains("distinct files"));
+        let bad_module = temp.join("badmodule.lua");
+        std::fs::write(
+            &bad_module,
+            "local t = {41}\ncollectgarbage('collect')\nreturn 41\n",
+        )
+        .unwrap();
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&bad_module)
+                .arg(&main);
+        });
+        let error = result.stderr;
+        assert!(
+            !result.status.success()
+                && error.contains("badmodule.lua: Plan refusal at bytes 48..50 (line 3)"),
+            "{error}"
+        );
+        std::fs::write(&bad_module, vec![b'x'; 16 * 1024 + 1]).unwrap();
+        let result = run_cli(|c| {
+            c.args(["--strict-module", "pd_fixed_bundle_fixture"])
+                .arg(&bad_module)
+                .arg(&main);
+        });
+        assert!(!result.status.success() && result.stderr.contains("source exceeds 16384 bytes"));
+    }
+
+    #[test]
+    fn strict_fixed_module_second_request_observes_first_write() {
+        let result = run_fixed_module_fixture("write-first-read-second.lua");
+        assert_halted(&result, "[Float(73.0)]");
+    }
+
+    #[test]
+    fn strict_fixed_module_first_alias_observes_second_write() {
+        let result = run_fixed_module_fixture("write-second-read-first.lua");
+        assert_halted(&result, "[Float(74.0)]");
+    }
+
+    #[test]
+    fn strict_fixed_module_cache_survives_collection_after_alias_scope() {
+        let result = run_fixed_module_fixture("after-last-local-and-collect.lua");
+        assert_halted(&result, "[Float(73.0)]");
+    }
+
+    #[test]
+    fn strict_fixed_module_cache_retains_negative_write_after_collection() {
+        let result = run_fixed_module_fixture("after-negative-write-and-collect.lua");
+        assert_halted(&result, "[Float(-73.5)]");
+    }
+
+    const LEXICAL_TABLE_RESULT: &str = "\
+local function make()
+  local t = {41}
+  collectgarbage('collect')
+  return t
+end
+local result = make()
+collectgarbage('collect')
+return result[1]
+";
+
+    #[test]
+    fn strict_file_runner_halts_after_lexical_table_result_collection() {
+        let path = control_file(
+            "child-returns-table-across-collection.lua",
+            LEXICAL_TABLE_RESULT.as_bytes(),
+        );
+        let artifact = path.with_extension("vmbc");
+        let emission = run_cli(|command| {
+            command.arg("--emit-vmbc").arg(&artifact).arg(&path);
+        });
+        if !emission.status.success() {
+            assert!(!artifact.exists(), "refused source emitted an artifact");
+            panic!("source failed to compile: {}", emission.stderr);
+        }
+        assert!(emission.stderr.is_empty(), "{}", emission.stderr);
+        assert!(artifact.is_file());
+        let result = run_cli(|command| {
+            command.arg(&path);
+        });
+        assert_halted(&result, "[Float(41.0)]");
+    }
+
+    #[test]
+    fn strict_file_runner_refuses_invalid_syntax_without_emitting_vmbc() {
+        let path = control_file(
+            "invalid-syntax-no-artifact.lua",
+            b"local t = {41\nreturn t\n",
+        );
+        let artifact = path.with_extension("vmbc");
+        let result = run_cli(|command| {
+            command.arg("--emit-vmbc").arg(&artifact).arg(&path);
+        });
+        assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
+        assert!(
+            result.stdout.is_empty() && !artifact.exists(),
+            "invalid syntax must not emit VMBC: {}",
+            result.stdout
+        );
+        assert!(!result.stderr.is_empty(), "expected parse diagnostic");
+    }
+
+    #[test]
+    fn strict_file_runner_halts_after_zero_arg_collect_value_call() {
+        // A lexical zero-parameter local function collects once through the
+        // ordinary adapter and returns a finite decimal value. Its caller
+        // passes the currently visible caller tables as one internal roots
+        // packet, so the strong child edge survives while the independent
+        // weak-only orphan is swept. The terminal `return sweep()` is the
+        // complete guest result.
+        let source = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local function sweep()
+  collectgarbage('collect')
+  return 41
+end
+return sweep()
+";
+        let path = control_file("zero-arg-collect-value.lua", source.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(41.0)]",
+        );
+
+        // The same admitted shape with exactly the frozen sixteen caller
+        // tables also runs through the real strict `.lua` file entry, so the
+        // full packet width is exercised by production execution, not only by
+        // the planner-width assertion.
+        let mut sixteen = String::new();
+        for index in 0..16 {
+            sixteen.push_str(&format!("local t{index} = {{}}\n"));
+        }
+        sixteen.push_str(
+            "local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n",
+        );
+        let sixteen_path = control_file("zero-arg-collect-value-sixteen.lua", sixteen.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(sixteen_path);
+            }),
+            "[Float(41.0)]",
+        );
+
+        // A nominated lexical function may carry a builtin spelling: the
+        // terminal direct zero-argument call is the proof, so `rawlen` here is
+        // a nominal name and not a shadowed builtin use.
+        let nominal = source
+            .replace("local function sweep", "local function rawlen")
+            .replace("return sweep()", "return rawlen()");
+        let nominal_path = control_file("zero-arg-collect-value-nominal.lua", nominal.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(nominal_path);
+            }),
+            "[Float(41.0)]",
+        );
+
+        // Calling a non-callable table local named `rawlen` fails at runtime.
+        let shadowed = source.replacen(
+            "local weak = {}",
+            "local rawlen = {}\nrawlen(root)\nlocal weak = {}",
+            1,
+        );
+        let shadowed_path =
+            control_file("zero-arg-collect-value-shadowed.lua", shadowed.as_bytes());
+        let refused = run_cli(|command| {
+            command.arg(shadowed_path);
+        });
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "shadowed rawlen must fail at runtime"
+        );
+        assert!(
+            refused.stdout.is_empty(),
+            "unexpected stdout: {}",
+            refused.stdout
+        );
+        assert!(
+            refused.stderr.contains("lua error:") && refused.stderr.contains("attempt to call"),
+            "unexpected runtime error: {}",
+            refused.stderr
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_halts_after_single_entry_allocation_safepoint() {
+        let source = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local t = {7.0}
+return 9.0
+";
+        let path = control_file("allocation-safepoint-single-entry.lua", source.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(weak_cycle_file());
+            }),
+            "[Float(1.0)]",
+        );
+
+        let branch = "\
+local root = {}
+local child = {}
+root.child = child
+if 1.0 < 2.0 then
+  local ok = {}
+end
+local t = {7.0}
+return 9.0
+";
+        let branch_path = control_file("allocation-safepoint-branch.lua", branch.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(branch_path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        for count in [16usize, 17usize] {
+            let mut tables = String::new();
+            for index in 0..count {
+                tables.push_str(&format!("local t{index} = {{}}\n"));
+            }
+            tables.push_str("local t = {7.0}\nreturn 9.0\n");
+            let tables_path = control_file(
+                &format!("allocation-safepoint-{count}-tables.lua"),
+                tables.as_bytes(),
+            );
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(tables_path);
+                }),
+                "[Float(9.0)]",
+            );
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_halts_after_pending_table_argument_collection() {
+        // The earlier-evaluated `rawget(weak, 1)` is staged before the real
+        // child call and appended to the child's one internal root packet, so
+        // the first collection keeps the issued target and its strong child
+        // while the independent weak-only orphan is swept. The consumer then
+        // receives the retained table, the second independent source collection
+        // runs with lexical roots only, and the guest observes Float(41).
+        let prefix = "\
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local target = {}
+  local child = {}
+  local orphan = {}
+  target.child = child
+  weak[1] = target
+  weak[2] = child
+  weak[3] = orphan
+end
+";
+        let suffix = |argument: &str| {
+            format!(
+                "local function sweep()\n  collectgarbage('collect')\n  return nil\nend\nsetmetatable(rawget(weak, 1), {argument})\ncollectgarbage('collect')\nreturn 41\n"
+            )
+        };
+
+        // Both admitted spellings execute the real child call exactly once.
+        for (name, argument) in [
+            ("pending-table-bare.lua", "sweep()"),
+            ("pending-table-paren.lua", "(sweep())"),
+        ] {
+            let source = format!("{prefix}{}", suffix(argument));
+            let path = control_file(name, source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                "[Float(41.0)]",
+            );
+        }
+
+        // Both 13 and 14 extra lexical tables execute cleanly in production.
+        for extra in [13usize, 14usize] {
+            let mut source = String::new();
+            for index in 0..extra {
+                source.push_str(&format!("local fill{index} = {{}}\n"));
+            }
+            source.push_str(prefix);
+            source.push_str(&suffix("sweep()"));
+            let path = control_file(
+                &format!("pending-table-width-{extra}.lua"),
+                source.as_bytes(),
+            );
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                "[Float(41.0)]",
+            );
+        }
+
+        // Dynamic weak keys and post-install `__mode` writes are legal Lua.
+        for (name, prefix) in [
+            (
+                "pending-table-indirect-key.lua",
+                "local weak = {}\nlocal mode = {}\nmode.__mode = 'v'\nsetmetatable(weak, mode)\ndo\n  local target = {}\n  weak[1] = target\n  local key = 1\n  weak[key] = {}\nend\n",
+            ),
+            (
+                "pending-table-mode-after-install.lua",
+                "local weak = {}\nlocal mode = {}\nsetmetatable(weak, mode)\nmode.__mode = 'v'\ndo\n  local target = {}\n  weak[1] = target\nend\n",
+            ),
+        ] {
+            let source = format!("{prefix}{}", suffix("sweep()"));
+            let path = control_file(name, source.as_bytes());
+            assert_halted(
+                &run_cli(|command| {
+                    command.arg(path);
+                }),
+                "[Float(41.0)]",
+            );
+        }
+
+        let mut sixteen = String::new();
+        for index in 0..16 {
+            sixteen.push_str(&format!("local t{index} = {{}}\n"));
+        }
+        sixteen.push_str(
+            "local function sweep()\n  collectgarbage('collect')\n  return 41\nend\nreturn sweep()\n",
+        );
+        let path = control_file("zero-arg-collect-value-sixteen-old.lua", sixteen.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(path);
+            }),
+            "[Float(41.0)]",
+        );
+    }
+
+    #[test]
+    fn strict_file_runner_halts_after_scheduler_auto_pulse() {
+        let source = "\
+local root = {}
+local child = {}
+root.child = child
+local weak = {}
+local mode = {}
+mode.__mode = 'v'
+setmetatable(weak, mode)
+do
+  local orphan = {}
+  weak[1] = orphan
+end
+local t = {7.0}
+return 9.0
+";
+        let path = control_file("scheduler-auto-pulse.lua", source.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        let collecting = source.replace(
+            "end\nlocal t = {7.0}",
+            "end\ncollectgarbage('collect')\nlocal t = {7.0}",
+        );
+        assert_ne!(collecting, source);
+        let collected_path = control_file("scheduler-collect.lua", collecting.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&collected_path);
+            }),
+            "[Float(9.0)]",
+        );
+
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(weak_cycle_file());
+            }),
+            "[Float(1.0)]",
+        );
+
+        let stopped = source.replace(
+            "end\nlocal t = {7.0}",
+            "end\ndo\n  collectgarbage('stop')\nend\nlocal t = {7.0}",
+        );
+        assert_ne!(stopped, source);
+        let stopped_path = control_file("scheduler-stopped.lua", stopped.as_bytes());
+        assert_halted(
+            &run_cli(|command| {
+                command.arg(&stopped_path);
+            }),
+            "[Float(9.0)]",
+        );
+    }
+
+    #[test]
+    fn epoch_yield_does_not_qualify_as_a_halt() {
+        let result = run_cli(|command| {
+            command
+                .args(["--epoch-deadline", "0", "--epoch-check-interval", "1"])
+                .arg(weak_cycle_file());
+        });
+        assert!(
+            result.status.success(),
+            "{}: {}",
+            result.status,
+            result.stderr
+        );
+        assert!(
+            result.stderr.is_empty(),
+            "unexpected stderr: {}",
+            result.stderr
+        );
+        assert!(
+            result
+                .stdout
+                .lines()
+                .any(|line| line.starts_with("vm yielded at epoch deadline ("))
+        );
+        assert!(
+            !result
+                .stdout
+                .lines()
+                .any(|line| line == "vm halted" || line.starts_with("stack: "))
+        );
+        assert_eq!(halted_stack(&result.stdout), None);
+    }
+
+    #[test]
+    fn file_runner_requires_a_source_and_declines_repl() {
+        for args in [&[][..], &["--repl"], &["--epoch-deadline", "0"]] {
+            let result = run_cli(|command| {
+                command.args(args);
+            });
+            assert_eq!(
+                result.status.code(),
+                Some(1),
+                "unexpected result for {args:?}"
+            );
+            assert!(
+                result.stdout.is_empty(),
+                "unexpected stdout: {}",
+                result.stdout
+            );
+            assert!(result.stderr.contains("file runner mode requires"));
+            assert!(result.stderr.contains("source path"));
+            if args.len() < 2 {
+                assert!(result.stderr.contains("REPL mode is not available"));
+            }
+        }
+    }
+
+    #[test]
+    fn rss_file_runner_preserves_core_cli_hosts() {
+        let path = control_file(
+            "core-cli-hosts.rss",
+            b"fn add_one(x);\nfn echo(x);\necho(add_one(41));\n",
+        );
+        let result = run_cli(|command| {
+            command.arg(path);
+        });
+        assert_halted(&result, "[Int(42)]");
+    }
+
+    #[test]
+    fn retired_lua_examples_preserve_strict_language_boundaries() {
+        let corpus: Vec<_> = example_corpus()
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "lua"))
+            .collect();
+        let cases = [
+            ("example.lua", "expected '='"),
+            ("example_complex.lua", "safe navigation"),
+        ];
+        assert_eq!(
+            corpus
+                .iter()
+                .map(|path| path.file_name().unwrap())
+                .collect::<Vec<_>>(),
+            cases.map(|(name, _)| name),
+        );
+        let runnable = stage_examples(&corpus);
+        // The short sample ends in a bare expression; the legacy complex
+        // sample uses safe navigation and nonstandard RSS/host modules.
+        for (name, diagnostic) in cases {
+            let path = runnable.join(name);
+            let default_err = expect_err(
+                compile_source_file_with_options(&path, pd_vm_compat_frontends::compile_options()),
+                "default JS-only compile_options() must reject .lua examples",
+            );
+            assert!(matches!(
+                default_err,
+                SourcePathError::UnsupportedExtension(ref ext) if ext == "lua"
+            ));
+            let result = run_cli(|command| {
+                command.arg(&path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            assert!(
+                result.stderr.contains(name) && result.stderr.contains(diagnostic),
+                "{name}: missing file or language diagnostic: {}",
+                result.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn rustscript_crates_are_pinned_to_the_frozen_full_sha() {
+        assert_rustscript_pin();
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_table_field_callable_matrix() {
+        // Scope: only the single-value result of a closure held in a table
+        // field. This lane does not claim table-receiver `__call` metamethods,
+        // variadic arguments, multiple returns, or new syntax.
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-table-field-callable");
+        let cases = [
+            ("named.lua", "[Float(42.0)]"),
+            ("bracket-write.lua", "[Float(42.0)]"),
+            ("bracket-call.lua", "[Float(42.0)]"),
+        ];
+        assert_eq!(cases.map(|(_, expected)| expected), ["[Float(42.0)]"; 3]);
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_halted(&result, expected);
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: {:?}",
+                result.stdout
+            );
+            let lines: Vec<&str> = result.stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{file}: {:?}", result.stdout);
+            assert_eq!(lines[1], format!("stack: {expected}"), "{file}");
+        }
+    }
+
+    /// Scope: only a local receiver that a rooted weak lookup produced, plus
+    /// the `rawlen` snapshot taken after its delete. This lane does not claim
+    /// a general `rawget` receiver, arbitrary weak modes, or new syntax; the
+    /// four near-miss refusals stay covered by
+    /// `tests/lua_plan_ir_spike/weak_lookup_rooted_delete.rs` and are not
+    /// repeated here.
+    #[test]
+    fn strict_file_runner_halts_with_rooted_lookup_delete_matrix() {
+        let fixtures =
+            manifest_dir().join("tests/fixtures/luajit/strict-weak-lookup-rooted-delete");
+        let cases = [
+            ("child-direct-delete.lua", "[Float(0.0)]"),
+            ("child-keep.lua", "[Float(1.0)]"),
+            ("child-direct-delete-no-second-collect.lua", "[Float(1.0)]"),
+            ("child-lookup-delete.lua", "[Float(0.0)]"),
+        ];
+        // Two files halt at zero: the rooted lookup delete and the direct delete.
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(_, expected)| *expected == "[Float(0.0)]")
+                .count(),
+            2,
+            "the matrix keeps two zero shells and two one shells"
+        );
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert_halted(&result, expected);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: {:?}",
+                result.stdout
+            );
+            let lines: Vec<&str> = result.stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{file}: {:?}", result.stdout);
+            assert_eq!(lines[1], format!("stack: {expected}"), "{file}");
+        }
+    }
+
+    #[test]
+    fn strict_file_runner_halts_with_isrunning_matrix() {
+        // Scope: only the no-data `collectgarbage('isrunning')` terminal return,
+        // observed once with GC running and once directly after
+        // `collectgarbage('stop')`. This lane does not claim `restart` recovery
+        // values, `step` counting, automatic GC timing, or new syntax.
+        let fixtures = manifest_dir().join("tests/fixtures/luajit/strict-isrunning");
+        let cases = [
+            ("isrunning-default.lua", "[Bool(true)]"),
+            ("isrunning-stopped.lua", "[Bool(false)]"),
+        ];
+        // The matrix only means something while the two expectations differ and
+        // exactly one of them is the stopped-state shell.
+        assert_ne!(
+            cases[0].1, cases[1].1,
+            "the two expectations must stay distinct"
+        );
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(_, expected)| *expected == "[Bool(false)]")
+                .count(),
+            1,
+            "exactly one fixture observes the stopped state"
+        );
+        for (file, expected) in cases {
+            let result = run_cli(|command| {
+                command.arg(fixtures.join(file));
+            });
+            assert_eq!(result.status.code(), Some(0), "{file}: {}", result.stderr);
+            assert_halted(&result, expected);
+            assert!(result.stderr.is_empty(), "{file}: {}", result.stderr);
+            assert_eq!(
+                result.stdout,
+                format!("vm halted\nstack: {expected}\n"),
+                "{file}: {:?}",
+                result.stdout
+            );
+            let lines: Vec<&str> = result.stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{file}: {:?}", result.stdout);
+            assert_eq!(lines[0], "vm halted", "{file}");
+            assert_eq!(lines[1], format!("stack: {expected}"), "{file}");
+        }
+    }
+}
+
+fn assert_rustscript_pin() {
     let cargo_toml = fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("Cargo.toml");
     let cargo_lock = fs::read_to_string(manifest_dir().join("Cargo.lock")).expect("Cargo.lock");
 
     assert!(
-        cargo_toml.contains(&format!("rev = \"{FROZEN_RUSTSCRIPT_REV}\"")),
+        cargo_toml.contains(&format!("rev = \"{CORE_REV}\"")),
         "Cargo.toml must pin the frozen full SHA"
     );
     assert!(
@@ -211,30 +2565,6 @@ fn rustscript_crates_are_pinned_to_the_frozen_full_sha() {
 }
 
 #[test]
-fn production_sources_are_consumer_only() {
-    let sources = rust_sources(&manifest_dir().join("src"));
-    assert!(!sources.is_empty(), "expected Rust sources under src/");
-    for path in sources {
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        for token in [
-            "HostApiBuilder",
-            "HostApiCatalog",
-            "HostFunctionRegistry",
-            "HostModuleDescriptor",
-            "HostFunctionDescriptor",
-            "pd_host_function",
-        ] {
-            assert!(
-                !source.contains(token),
-                "{} is a consumer frontend and must not define hosts ({token})",
-                path.display()
-            );
-        }
-    }
-}
-
-#[test]
 fn example_corpus_has_the_exact_checked_in_count() {
     let corpus = example_corpus();
     assert_eq!(
@@ -245,10 +2575,21 @@ fn example_corpus_has_the_exact_checked_in_count() {
 }
 
 #[test]
-fn example_corpus_compiles_emits_vmbc_and_runs_through_the_runner() {
-    let corpus = example_corpus();
-    assert_eq!(corpus.len(), EXPECTED_JS_LUA_EXAMPLES);
-    let runnable = prepare_runnable_corpus();
+fn javascript_rss_example_corpus_compiles_emits_vmbc_and_runs_through_the_runner() {
+    let corpus: Vec<_> = example_corpus()
+        .into_iter()
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("js" | "mjs")
+            )
+        })
+        .collect();
+    assert_eq!(corpus.len(), 2, "JS/RSS corpus count drifted: {corpus:?}");
+    let runnable = stage_examples(&corpus);
+    let stdlib = runnable.join("../../rustscript/stdlib/rss/strings.rss");
+    fs::create_dir_all(stdlib.parent().expect("stdlib parent")).expect("stdlib directory");
+    fs::write(&stdlib, FROZEN_STRINGS_RSS).expect("frozen strings.rss");
 
     for source in corpus {
         let name = source
@@ -289,18 +2630,38 @@ fn example_corpus_compiles_emits_vmbc_and_runs_through_the_runner() {
             );
         }
 
-        let (stdout, stderr) = run_example_cli(&runnable_path);
+        let result = run_cli(|command| {
+            command.arg(&runnable_path);
+        });
+        assert!(result.status.success(), "{name}: {}", result.stderr);
+        let CliResult { stdout, stderr, .. } = result;
+
         assert!(
             stderr.trim().is_empty(),
             "{} produced unexpected stderr:\n{stderr}",
             source.display()
         );
+        // Core's CLI print sink does not append a newline to guest output.
+        let printed = expected_corpus_output(name);
         assert!(
-            stdout.contains(expected_corpus_output(name)),
-            "{} stdout should contain {}: {stdout:?}",
-            source.display(),
-            expected_corpus_output(name)
+            stdout
+                .strip_prefix(printed)
+                .and_then(halted_stack)
+                .is_some(),
+            "{name} must print {printed:?} and halt: {stdout:?}"
         );
+        if name == "example_complex.js" {
+            let strict = compile_source_file_with_options(
+                &runnable_path,
+                pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+            )
+            .expect("strict-runner options must also accept JS importing RSS");
+            assert_eq!(strict.program.imports, compiled.program.imports);
+            assert_eq!(
+                strict.program.host_import_schemas(),
+                compiled.program.host_import_schemas(),
+            );
+        }
     }
 }
 
@@ -315,7 +2676,7 @@ fn javascript_map_array_and_callable_semantics_survive_the_frozen_core() {
             const arr = [1, 2, 3];
             add(obj.score, arr[1]);
         "#,
-        SourceFlavor::JavaScript,
+        JS_FLAVOR,
         pd_vm_compat_frontends::compile_options(),
     )
     .expect("map/array/callable fixture should compile");
@@ -343,29 +2704,146 @@ fn lua_map_array_and_callable_semantics_survive_the_frozen_core() {
             end
             local obj = { score = 7 }
             local arr = {1, 2, 3}
-            add(obj.score, arr[2])
+            return add(obj.score, arr[2])
         "#,
-        SourceFlavor::Lua,
-        pd_vm_compat_frontends::compile_options(),
+        pd_vm_compat_frontends::LUA_FLAVOR,
+        pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
     )
     .expect("lua map/array/callable fixture should compile");
     assert!(
         !compiled.program.callable_prototypes.is_empty()
-            || !compiled.program.script_functions.is_empty()
-            || !compiled.functions.is_empty(),
-        "callable provenance should be recorded for a Lua function"
+            && !compiled.program.script_functions.is_empty()
+            && !compiled.functions.is_empty(),
+        "callable provenance must be recorded for a Lua function: prototypes={}, script_functions={}, functions={}",
+        compiled.program.callable_prototypes.len(),
+        compiled.program.script_functions.len(),
+        compiled.functions.len()
     );
-    let mut vm = Vm::new(compiled.program);
+    assert!(
+        compiled.program.callable_prototypes.iter().any(|proto| {
+            matches!(proto.target, vm::CallableTarget::ScriptFunction(idx)
+                if compiled
+                    .program
+                    .script_functions
+                    .get(idx as usize)
+                    .is_some_and(|sf| sf.end_ip > sf.entry_ip))
+                && proto.arity == 2
+                && proto.parameter_slots.len() == 2
+        }),
+        "expected emitted Lua user-callable prototype backed by a non-empty ScriptFunction, got prototypes={:?} script_functions={:?}",
+        compiled.program.callable_prototypes,
+        compiled.program.script_functions
+    );
+    assert!(
+        compiled
+            .functions
+            .iter()
+            .any(|func| func.name == "lua_call::resolve_guest"),
+        "expected guest callable dispatch provenance in compiled.functions"
+    );
+    let vmbc = encode_program(&compiled.program).expect("lua VMBC encode");
+    assert!(!vmbc.is_empty());
+    let mut vm = Vm::new(compiled.program.with_local_count(compiled.locals));
+    let mut registry = vm::HostFunctionRegistry::empty();
+    pd_vm_compat_frontends::register_lua_hosts(&mut registry).expect("register lua hosts");
+    registry.bind_vm_cached(&mut vm).expect("bind lua hosts");
+    pd_vm_compat_frontends::install_lua_runtime(
+        &mut vm,
+        pd_vm_compat_frontends::LuaCollection::Enabled,
+    )
+    .expect("install lua runtime");
     let status = vm.run().expect("fixture should run");
     assert_eq!(status, VmStatus::Halted);
-    // Compatibility Lua arrays are 0-indexed, matching JS: arr[2] is 3.
-    assert_eq!(vm.stack(), &[Value::Int(10)]);
+    let values =
+        pd_vm_compat_frontends::LuaCollection::product_values(&mut vm).expect("project lua values");
+    // Standard Lua arrays are 1-indexed: arr[2] is 2, 7 + 2 = 9.
+    assert_eq!(values, vec![Value::Float(9.0)]);
+}
+
+#[test]
+fn second_diagnostic_probe_does_not_overwrite_the_first() {
+    let first_marker = "print(1)\n";
+    let second_marker = "print(2)\n";
+    assert_ne!(first_marker, second_marker);
+
+    let first = diagnostic_scratch();
+    let first_probe = first.join("probe.py");
+    fs::write(&first_probe, first_marker).expect("write first diagnostic probe");
+    assert_eq!(
+        fs::read_to_string(&first_probe).expect("read first diagnostic probe"),
+        first_marker,
+        "first staging must write the complete probe before the second write"
+    );
+
+    let second = diagnostic_scratch();
+    let second_probe = second.join("probe.py");
+    fs::write(&second_probe, second_marker).expect("write second diagnostic probe");
+
+    assert_eq!(
+        fs::read_to_string(&first_probe).expect("read first diagnostic probe after second write"),
+        first_marker,
+        "second same-name write overwrote {}; second path is {}",
+        first_probe.display(),
+        second_probe.display()
+    );
+    assert_ne!(
+        first_probe, second_probe,
+        "second diagnostic staging reused the first probe path"
+    );
+    assert_eq!(
+        fs::read_to_string(&second_probe).expect("read second diagnostic probe"),
+        second_marker,
+        "second diagnostic probe must keep its own marker"
+    );
+    let diagnostics_parent = scratch_root().join("diagnostics");
+    assert!(
+        first.starts_with(&diagnostics_parent),
+        "first diagnostic root must stay under scratch_root()/diagnostics: {}",
+        first.display()
+    );
+    assert!(
+        second.starts_with(&diagnostics_parent),
+        "second diagnostic root must stay under scratch_root()/diagnostics: {}",
+        second.display()
+    );
+}
+
+#[test]
+fn corpus_staging_preserves_diagnostic_probe_files() {
+    let diagnostics = diagnostic_scratch();
+    let kept = diagnostics.join("kept.txt");
+    fs::write(&kept, "diagnostic-owner\n").expect("write diagnostic marker");
+
+    let examples = stage_examples(&example_corpus());
+
+    let python = diagnostics.join("probe.py");
+    fs::write(&python, "print(1)\n").expect("write unsupported source");
+    assert_eq!(
+        fs::read_to_string(&kept).expect("diagnostic marker survives corpus staging"),
+        "diagnostic-owner\n",
+        "corpus staging must keep the diagnostic owner directory"
+    );
+    assert_eq!(
+        fs::read_to_string(&python).expect("diagnostic probe survives corpus staging"),
+        "print(1)\n"
+    );
+    assert!(
+        examples.join("example.lua").is_file(),
+        "staged corpus must survive the diagnostic probe write"
+    );
+    assert!(
+        !examples.starts_with(&diagnostics),
+        "corpus staging must not live inside the diagnostic owner"
+    );
+    assert!(
+        !diagnostics.starts_with(&examples),
+        "diagnostic probes must not live inside the staged corpus"
+    );
 }
 
 #[test]
 fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
-    let tmp = scratch_root().join("diagnostics");
-    fs::create_dir_all(&tmp).expect("diagnostics directory");
+    let tmp = diagnostic_scratch();
     let python = tmp.join("probe.py");
     fs::write(&python, "print(1)\n").expect("write unsupported source");
     let error = expect_err(
@@ -392,7 +2870,7 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
     let js_error = expect_err(
         compile_source_with_flavor_and_options(
             "function (",
-            SourceFlavor::JavaScript,
+            JS_FLAVOR,
             pd_vm_compat_frontends::compile_options(),
         ),
         "invalid JS should fail",
@@ -407,8 +2885,8 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
     let lua_error = expect_err(
         compile_source_with_flavor_and_options(
             "function (",
-            SourceFlavor::Lua,
-            pd_vm_compat_frontends::compile_options(),
+            pd_vm_compat_frontends::LUA_FLAVOR,
+            pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
         ),
         "invalid Lua should fail",
     );
@@ -425,14 +2903,43 @@ fn unsupported_language_and_invalid_sources_produce_portable_diagnostics() {
 }
 
 #[test]
-fn frozen_strings_fixture_matches_pinned_core_revision() {
+fn public_entry_rejects_a_lua_path_with_missing_lua_frontend() {
+    let tmp = diagnostic_scratch();
+    let lua = tmp.join("withdrawn.lua");
+    let source = "local value = 41\nreturn value + 1\n";
+    fs::write(&lua, source).expect("write lua source");
+
+    // The file itself is valid Lua: the production strict Lua entry lowers it.
+    compile_source_file_with_options(
+        &lua,
+        pd_vm_compat_frontends::strict_lua_compile_options().expect("strict options"),
+    )
+    .expect("the production strict Lua entry must lower this source");
+
+    // The default public entry serves JavaScript only, so the frozen Core recognises
+    // `.lua`, reads the file, and rejects it before any frontend runs.
+    let error = expect_err(
+        compile_source_file_with_options(&lua, pd_vm_compat_frontends::compile_options()),
+        "the public entry must not serve Lua",
+    );
+    assert!(
+        matches!(
+            error,
+            SourcePathError::UnsupportedExtension(ref ext) if ext == "lua"
+        ),
+        "a .lua path through compile_options() must fail with UnsupportedExtension(lua): {error:?}"
+    );
+}
+
+#[test]
+fn frozen_strings_fixture_matches_recorded_origin() {
     let bytes = include_bytes!("fixtures/frozen_stdlib/strings.rss");
     assert_eq!(bytes.len(), FROZEN_STRINGS_BYTES);
     let origin = fs::read_to_string(manifest_dir().join("tests/fixtures/frozen_stdlib/ORIGIN"))
         .expect("frozen strings ORIGIN");
     assert!(
-        origin.contains(FROZEN_RUSTSCRIPT_REV),
-        "ORIGIN must record the frozen rustscript revision"
+        origin.contains(FROZEN_STRINGS_ORIGIN_REV),
+        "ORIGIN must record the original strings.rss source revision"
     );
     assert!(
         origin.contains(FROZEN_STRINGS_SHA256),
