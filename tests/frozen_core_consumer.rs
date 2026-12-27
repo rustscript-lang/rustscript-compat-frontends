@@ -13,7 +13,7 @@ use vm::{
 /// `pd_vm_compat_frontends::compile_options()`.
 const JS_FLAVOR: SourceFlavor = SourceFlavor::Plugin(FrontendId::new("javascript"));
 
-const CORE_REV: &str = "11c9ee908a29365bd02573311f56e9308eb7dbe6";
+const CORE_REV: &str = "898bc47fd90b59171e99b28a1e31d8ca506e1ee2";
 const FROZEN_STRINGS_ORIGIN_REV: &str = "b1d6cffede77f49410bf63525f30b9a46b02dc01";
 const RUSTSCRIPT_GIT: &str = "https://github.com/rustscript-lang/rustscript";
 const FROZEN_STRINGS_RSS: &str = include_str!("fixtures/frozen_stdlib/strings.rss");

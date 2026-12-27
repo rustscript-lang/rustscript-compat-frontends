@@ -3214,3 +3214,269 @@ fn obs4_host_pin_userdata_module_closure_and_stdlib_callback_adapted() {
         "close_vm must invalidate the live userdata Core token"
     );
 }
+
+#[test]
+fn metered_native_userdata_finalizer_preserves_bracket_and_error_identity() {
+    use std::task::{Context, Poll, Waker};
+    use vm::{JitTraceTerminal, VmYieldReason};
+
+    // Use lexical userdata bindings to keep the emitted program eligible for
+    // native tracing. The scalar work callable finishes before the first
+    // collection and has an uncaptured body. Return the live object to root
+    // it through Halt and close.
+    let source = r#"local function work(n)
+  local a = 1.0
+  local b = 2.0
+  local c = 3.0
+  local s = 0.0
+  local ticks = 0.0
+  local balance = 0.0
+  for i = 1, n do
+    a = a + 1.5
+    ticks = ticks + 1.0
+    balance = balance + 0.5
+    b = b * 0.5 + 0.25
+    c = a - b
+    s = s + c
+    if s > 1000.0 then
+      s = s - 1000.0
+    end
+  end
+  return a + b + c + s + ticks + balance
+end
+local sum = work(10000)
+local callback_sum = 0
+local sentinel = {}
+local live = __host_new_userdata(true)
+getmetatable(live).__gc = function()
+  __host_record_close("close")
+  error(sentinel)
+end
+do
+  local dead = __host_new_userdata(true)
+  getmetatable(dead).__gc = function()
+    __host_record_close("collect-entry")
+    for i = 1, 10000 do callback_sum = callback_sum + i end
+    __host_record_close("collect-exit")
+    error(sentinel)
+  end
+end
+local first = collectgarbage("collect")
+local second = collectgarbage("collect")
+return sum, callback_sum, first, second, live, sentinel
+"#;
+    let path = write_scratch_lua("a3-metered-native-userdata-finalizer.lua", source);
+    let mut vms = [VmYieldReason::Fuel, VmYieldReason::Epoch].map(|reason| {
+        (
+            reason,
+            build_bound_vm(&path, Collection::Enabled, None, true),
+        )
+    });
+    std::fs::remove_file(path).unwrap();
+    for (reason, vm) in &mut vms {
+        let config = *vm.jit_config();
+        assert!(config.enabled);
+        let mut old_live = None;
+        for pass in 0..2 {
+            let markers = close_markers_handle(vm);
+            match *reason {
+                VmYieldReason::Fuel => {
+                    vm.set_fuel_check_interval(1).unwrap();
+                    vm.set_fuel(12_000);
+                }
+                VmYieldReason::Epoch => {
+                    vm.set_epoch_check_interval(12_000).unwrap();
+                    vm.set_epoch_deadline(0).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let mut yields = 0;
+            let mut native_pauses_before_collect = 0;
+            let mut bracket_pauses = 0;
+            let mut peak = 0;
+            let mut native_headers = 0;
+            let mut native_trace = None;
+            let mut last_execs = vm.jit_native_exec_count();
+            loop {
+                let status = Collection::run_vm(vm, None).expect("metered collect and finalizer");
+                assert_eq!(*vm.jit_config(), config);
+                if status == VmStatus::Halted {
+                    break;
+                }
+                assert_eq!(status, VmStatus::Yielded);
+                assert_eq!(vm.last_yield_reason(), Some(*reason));
+                yields += 1;
+                assert!(
+                    yields < 256,
+                    "metered finalizer did not finish: {reason:?}, pass={pass}"
+                );
+                let live = vm.execution_scope().resources().len();
+                peak = peak.max(live);
+                assert!(peak < 192, "too many live resources: {peak}");
+                let bracket =
+                    heap::with_heap(&mut vm.host_context(), |h| Ok(h.scheduler_finalizer_open()))
+                        .unwrap();
+                let marks = close_markers(vm);
+                if marks.is_empty() && vm.jit_native_exec_count() > last_execs {
+                    let snapshot = vm.jit_snapshot();
+                    if let Some(trace) = snapshot.traces.iter().find(|t| {
+                        t.start_line == Some(8)
+                            && t.terminal == JitTraceTerminal::LoopBack
+                            && t.frame_key != u64::MAX
+                            && t.executions > 0
+                    }) {
+                        let previous_executions = if let Some((id, executions)) = native_trace {
+                            assert_eq!(trace.id, id);
+                            executions
+                        } else {
+                            0
+                        };
+                        if trace.executions > previous_executions {
+                            native_pauses_before_collect += 1;
+                            if vm.ip() == trace.root_ip {
+                                native_headers += 1;
+                            }
+                        }
+                        native_trace = Some((trace.id, trace.executions));
+                    }
+                }
+                if marks == ["collect-entry"] {
+                    assert!(bracket, "fuel/epoch yield unwound the active finalizer");
+                    bracket_pauses += 1;
+                    if bracket_pauses == 1 {
+                        let frames = vm.call_depth();
+                        assert!(
+                            Collection::close_vm(vm).is_err(),
+                            "close admitted an active finalizer"
+                        );
+                        assert_eq!(vm.call_depth(), frames);
+                        assert_eq!(vm.execution_scope().resources().len(), live);
+                        assert_eq!(close_markers(vm), ["collect-entry"]);
+                    }
+                }
+                last_execs = vm.jit_native_exec_count();
+                if *reason == VmYieldReason::Fuel {
+                    vm.recharge_fuel(12_000).unwrap();
+                }
+            }
+            assert!(
+                native_pauses_before_collect >= 2 && native_headers > 0,
+                "expected metered native execution before collect: {reason:?}, pass={pass}, yields={yields}, native_pauses={native_pauses_before_collect}, native_headers={native_headers}, attempts={:?}",
+                vm.jit_snapshot().attempts
+            );
+            assert!(
+                bracket_pauses >= 2,
+                "expected multiple pauses inside the finalizer"
+            );
+            assert_eq!(close_markers(vm), ["collect-entry", "collect-exit"]);
+            assert!(
+                !heap::with_heap(&mut vm.host_context(), |h| Ok(h.scheduler_finalizer_open()))
+                    .unwrap()
+            );
+            let values = Collection::product_values(vm).unwrap();
+            let [
+                Value::Float(sum),
+                Value::Float(callback_sum),
+                Value::Float(first),
+                Value::Float(second),
+                Value::Int(live_result),
+                Value::Int(sentinel_token),
+            ] = values.as_slice()
+            else {
+                panic!("wrong terminal result: {values:?}");
+            };
+            assert_eq!(
+                (*sum, *callback_sum, *first, *second),
+                (65_390_500.5, 50_005_000.0, 0.0, 0.0)
+            );
+            assert_eq!(Collection::product_values(vm).unwrap(), values);
+            let records = call_runtime::finalizer_error_records(vm);
+            let [record] = records.as_slice() else {
+                panic!("unexpected collect errors: {records:?}")
+            };
+            let Payload::Table { table, token } = &record.payload else {
+                panic!("unexpected error payload: {:?}", record.payload)
+            };
+            assert_eq!(token, sentinel_token);
+            let identity = call_runtime::DetachedFinalizerPayload::Table {
+                slot: table.slot(),
+                generation: table.generation(),
+            };
+            let created = created_userdata(vm);
+            let [(live, live_raw), (dead, dead_raw)] = created.as_slice() else {
+                panic!("wrong userdata inventory: {created:?}")
+            };
+            assert_eq!(live_raw, live_result);
+            let dead_token = ResourceHandle::from_raw(*dead_raw as u64).unwrap();
+            let live_token = ResourceHandle::from_raw(*live_raw as u64).unwrap();
+            let key = heap::LuaUserdataResource::key();
+            assert!(
+                heap::with_heap(&mut vm.host_context(), |h| Ok(
+                    !h.userdata_alive(*dead) && h.userdata_alive(*live)
+                ))
+                .unwrap()
+            );
+            let resources = vm.execution_scope().resources();
+            assert!(
+                resources
+                    .validate_resource_type_key(dead_token, &key)
+                    .is_err()
+            );
+            assert!(
+                resources
+                    .validate_resource_type_key(live_token, &key)
+                    .is_ok()
+            );
+            assert!(old_live.map_or(true, |old| {
+                resources.validate_resource_type_key(old, &key).is_err()
+            }));
+            println!(
+                "{reason:?} pass={pass}: yields={yields} native_pauses_before_collect={native_pauses_before_collect} native_headers={native_headers} trace={native_trace:?} bracket_pauses={bracket_pauses} resource_peak={peak} halted_resources={}",
+                resources.len()
+            );
+            if pass == 0 {
+                old_live = Some(live_token);
+                vm.reset_for_reuse().unwrap();
+                assert!(matches!(
+                    vm.poll_reset_for_reuse(&mut Context::from_waker(Waker::noop())),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(vm.execution_scope().resources().len(), 0);
+                assert_eq!(*markers.lock().unwrap(), ["collect-entry", "collect-exit"]);
+                install(vm, Collection::Enabled).unwrap();
+                vm.host_context()
+                    .scope_state_or_insert_with(TestUserdataHostAdapter::default)
+                    .unwrap();
+            } else {
+                vm.clear_fuel();
+                vm.clear_epoch_deadline();
+                let errors = Collection::close_vm_with_error_log(vm).expect("close of a halted VM");
+                assert_eq!(errors.len(), 2);
+                assert_eq!(errors[0].payload, identity);
+                assert_eq!(errors[1], errors[0]);
+                assert_eq!(
+                    *markers.lock().unwrap(),
+                    ["collect-entry", "collect-exit", "close"]
+                );
+                assert_eq!(vm.execution_scope().resources().len(), 0);
+                assert!(
+                    vm.execution_scope()
+                        .resources()
+                        .validate_resource_type_key(live_token, &key)
+                        .is_err()
+                );
+                assert!(Collection::close_vm_with_error_log(vm).unwrap().is_empty());
+                println!(
+                    "{reason:?} pass={pass}: markers={:?} error_payload={identity:?} close_errors={} closed_resources={}",
+                    *markers.lock().unwrap(),
+                    errors.len(),
+                    vm.execution_scope().resources().len()
+                );
+                assert_eq!(
+                    *markers.lock().unwrap(),
+                    ["collect-entry", "collect-exit", "close"]
+                );
+            }
+        }
+    }
+}

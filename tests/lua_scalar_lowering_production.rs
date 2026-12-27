@@ -124,7 +124,6 @@ fn proved_local_arithmetic_and_branch_avoid_guest_completion() {
 }
 
 #[test]
-#[ignore = "requires the accepted J5/J6 Core for native numeric-for admission"]
 fn original_numeric_for_executes_a_complete_native_loop() {
     let original = include_str!("fixtures/lua-cpu-profile/arith/run.lua");
     assert_eq!(original.len(), 276);
@@ -539,51 +538,81 @@ fn float_frames_survive_calls_epoch_and_single_fuel_step_then_reset() {
         "return f(4), total\n",
     ));
     let want = [Value::Float(25.0), Value::Float(121.0)];
-    let mut vm = bind(program, true);
-    pd_vm_compat_frontends::install_lua_runtime(&mut vm, LuaCollection::Enabled).unwrap();
-    vm.set_fuel_check_interval(1).unwrap();
-    vm.set_epoch_check_interval(1).unwrap();
-    // Step to the compiled loop, then interrupt while its Float locals are live.
-    let mut yielded = 0;
-    let mut epoch_seen = false;
-    let mut halted = false;
-    for _ in 0..100_000 {
-        if !epoch_seen
-            && vm
-                .program()
-                .debug
-                .as_ref()
-                .and_then(|debug| debug.line_for_offset(vm.ip()))
-                == Some(10)
-        {
-            vm.clear_fuel();
-            vm.set_epoch_deadline(0).unwrap();
-            assert_eq!(
-                LuaCollection::run_vm(&mut vm, None).unwrap(),
-                VmStatus::Yielded
-            );
-            assert_eq!(vm.last_yield_reason(), Some(vm::VmYieldReason::Epoch));
-            vm.clear_epoch_deadline();
-            epoch_seen = true;
-        }
-        vm.set_fuel(1);
-        match LuaCollection::run_vm(&mut vm, None).unwrap() {
-            VmStatus::Yielded => {
-                assert_eq!(vm.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
-                yielded += 1;
+    for enabled in [true, false] {
+        let mut vm = bind(program.clone(), enabled);
+        let config = *vm.jit_config();
+        assert_eq!(config.enabled, enabled);
+        pd_vm_compat_frontends::install_lua_runtime(&mut vm, LuaCollection::Enabled).unwrap();
+        vm.set_fuel_check_interval(1).unwrap();
+        vm.set_epoch_check_interval(1).unwrap();
+        // Step to the compiled loop, then interrupt while its Float locals are live.
+        let mut yielded = 0;
+        let mut epoch_seen = false;
+        let mut halted = false;
+        for _ in 0..100_000 {
+            if !epoch_seen
+                && vm
+                    .program()
+                    .debug
+                    .as_ref()
+                    .and_then(|debug| debug.line_for_offset(vm.ip()))
+                    == Some(10)
+            {
+                vm.clear_fuel();
+                vm.set_epoch_deadline(0).unwrap();
+                assert_eq!(
+                    LuaCollection::run_vm(&mut vm, None).unwrap(),
+                    VmStatus::Yielded
+                );
+                assert_eq!(vm.last_yield_reason(), Some(vm::VmYieldReason::Epoch));
+                vm.clear_epoch_deadline();
+                epoch_seen = true;
             }
-            VmStatus::Halted => {
-                halted = true;
-                break;
+            assert_eq!(*vm.jit_config(), config);
+            vm.set_fuel(1);
+            match LuaCollection::run_vm(&mut vm, None).unwrap() {
+                VmStatus::Yielded => {
+                    assert_eq!(vm.last_yield_reason(), Some(vm::VmYieldReason::Fuel));
+                    yielded += 1;
+                }
+                VmStatus::Halted => {
+                    halted = true;
+                    break;
+                }
+                status => panic!("unexpected status: {status:?}"),
             }
-            status => panic!("unexpected status: {status:?}"),
         }
+        assert!(halted && epoch_seen && yielded > 1);
+        assert_eq!(*vm.jit_config(), config);
+        if !config.enabled {
+            assert_eq!(vm.jit_native_exec_count(), 0);
+        }
+        assert_eq!(LuaCollection::product_values(&mut vm).unwrap(), want);
+        let resources = vm.execution_scope().resources().len();
+        vm.reset_for_reuse().unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            vm.poll_reset_for_reuse(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert_eq!(vm.execution_scope().resources().len(), 0);
+        vm.clear_fuel();
+        assert_eq!(
+            LuaCollection::run_vm(&mut vm, None).unwrap(),
+            VmStatus::Halted
+        );
+        assert_eq!(LuaCollection::product_values(&mut vm).unwrap(), want);
+        assert_eq!(vm.execution_scope().resources().len(), resources);
+        eprintln!(
+            "default JIT={}: fuel=1: {yielded} pauses, epoch={epoch_seen}, resources={resources}, native={}",
+            config.enabled,
+            vm.jit_native_exec_count()
+        );
+        assert_eq!(*vm.jit_config(), config);
     }
-    assert!(halted && epoch_seen && yielded > 1);
-    assert!(vm.jit_config().enabled);
-    assert_eq!(vm.jit_native_exec_count(), 0);
-    assert_eq!(LuaCollection::product_values(&mut vm).unwrap(), want);
-    let resources = vm.execution_scope().resources().len();
+}
+
+fn poll_reset(vm: &mut Vm) {
     vm.reset_for_reuse().unwrap();
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
@@ -591,11 +620,150 @@ fn float_frames_survive_calls_epoch_and_single_fuel_step_then_reset() {
         std::task::Poll::Ready(Ok(()))
     ));
     assert_eq!(vm.execution_scope().resources().len(), 0);
-    vm.clear_fuel();
-    assert_eq!(
-        LuaCollection::run_vm(&mut vm, None).unwrap(),
-        VmStatus::Halted
-    );
-    assert_eq!(LuaCollection::product_values(&mut vm).unwrap(), want);
-    assert_eq!(vm.execution_scope().resources().len(), resources);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NativeMeter {
+    Fuel,
+    Epoch,
+}
+
+fn run_metered_numeric_for(
+    vm: &mut Vm,
+    meter: NativeMeter,
+    loop_line: u32,
+    callable: bool,
+    want: &[Value],
+) {
+    use vm::{JitTraceTerminal, VmYieldReason};
+    let config = *vm.jit_config();
+    let reason = match meter {
+        NativeMeter::Fuel => {
+            vm.set_fuel_check_interval(1).unwrap();
+            vm.set_fuel(12_000);
+            VmYieldReason::Fuel
+        }
+        NativeMeter::Epoch => {
+            // An already reached deadline with a nontrivial polling interval
+            // interrupts reproducibly and is rearmed by Core on every resume.
+            vm.set_epoch_check_interval(12_000).unwrap();
+            vm.set_epoch_deadline(0).unwrap();
+            VmYieldReason::Epoch
+        }
+    };
+    let wanted_trace = |t: &&vm::JitTrace| {
+        t.terminal == JitTraceTerminal::LoopBack
+            && t.start_line == Some(loop_line)
+            && (t.frame_key != u64::MAX) == callable
+    };
+    let initial_execs = vm.jit_native_exec_count();
+    let mut last_execs = initial_execs;
+    let mut last_trace = vm
+        .jit_snapshot()
+        .traces
+        .iter()
+        .find(wanted_trace)
+        .map(|trace| (trace.id, trace.executions));
+    let mut native_pauses = 0;
+    let mut native_headers = 0;
+    let mut peak = 0;
+    let mut slices = Vec::new();
+    for slice in 0..256 {
+        let status = LuaCollection::run_vm(vm, None).unwrap();
+        assert_eq!(*vm.jit_config(), config);
+        let snapshot = vm.jit_snapshot();
+        let trace = snapshot.traces.iter().find(wanted_trace);
+        if let Some((id, executions)) = last_trace {
+            let trace = trace.expect("metered entry discarded the numeric-for trace");
+            assert_eq!(trace.id, id);
+            assert!(trace.executions >= executions);
+        }
+        let native = vm.jit_native_exec_count();
+        let live = vm.execution_scope().resources().len();
+        peak = peak.max(live);
+        assert!(peak < 128, "metered {meter:?} leaked resources: {slices:?}");
+        slices.push((
+            vm.ip(),
+            vm.call_depth(),
+            native - last_execs,
+            live,
+            vm.get_fuel(),
+        ));
+        match status {
+            VmStatus::Halted => {
+                assert_eq!(LuaCollection::product_values(vm).unwrap(), want);
+                assert_eq!(LuaCollection::product_values(vm).unwrap(), want);
+                println!(
+                    "{meter:?} callable={callable}: slices={} native_pauses={native_pauses} native_headers={native_headers} native_delta={} peak={peak} first={:?}",
+                    slices.len(),
+                    native - initial_execs,
+                    &slices[..slices.len().min(12)]
+                );
+                assert!(
+                    slices.len() > 2 && native_pauses >= 2 && native_headers > 0,
+                    "expected repeated metered native execution and a native header interrupt: {meter:?}, callable={callable}, slices={slices:?}"
+                );
+                assert!(live > 0 && trace.is_some_and(|t| t.executions > 0));
+                return;
+            }
+            VmStatus::Yielded => {
+                assert_eq!(vm.last_yield_reason(), Some(reason));
+                if native > last_execs {
+                    native_pauses += 1;
+                    if trace.is_some_and(|t| t.root_ip == vm.ip() && t.executions > 0) {
+                        native_headers += 1;
+                    }
+                }
+                match meter {
+                    NativeMeter::Fuel => {
+                        // Force instruction-granular progress after native has
+                        // already interrupted; then return to ordinary slices.
+                        let refill = if (1..=3).contains(&slice) { 1 } else { 12_000 };
+                        vm.recharge_fuel(refill).unwrap();
+                    }
+                    NativeMeter::Epoch => assert_eq!(vm.epoch_deadline(), Some(vm.current_epoch())),
+                }
+            }
+            other => panic!("unexpected status {other:?}"),
+        }
+        last_execs = native;
+        last_trace = trace.map(|t| (t.id, t.executions));
+    }
+    panic!("{meter:?} callable={callable} failed to finish: {slices:?}");
+}
+
+#[test]
+fn numeric_for_runs_native_under_fuel_and_epoch_on_cold_and_reset() {
+    let original = include_str!("fixtures/lua-cpu-profile/arith/run.lua");
+    assert_eq!(original.len(), 276);
+    let callable = compile(original);
+    let root_source = original
+        .trim_end()
+        .strip_prefix("local function work(n)\n")
+        .unwrap()
+        .strip_suffix("\nend\nreturn work(10000)")
+        .unwrap()
+        .replace("1, n do", "1, 10000 do")
+        .replace("return a + b + c + s", "return a + b + c + s, c");
+    let root = compile(&root_source);
+    let root_want = [Value::Float(65_375_500.5), Value::Float(15_000.5)];
+    let callable_want = [Value::Float(65_375_500.5)];
+    for (program, line, is_callable, want) in [
+        (callable, 6, true, callable_want.as_slice()),
+        (root, 5, false, root_want.as_slice()),
+    ] {
+        assert_eq!(execute(&program), want);
+        for meter in [NativeMeter::Fuel, NativeMeter::Epoch] {
+            let mut vm = bind(program.clone(), true);
+            for pass in 0..2 {
+                if pass > 0 {
+                    poll_reset(&mut vm);
+                }
+                pd_vm_compat_frontends::install_lua_runtime(&mut vm, LuaCollection::Enabled)
+                    .unwrap();
+                run_metered_numeric_for(&mut vm, meter, line, is_callable, want);
+            }
+            poll_reset(&mut vm);
+        }
+    }
 }

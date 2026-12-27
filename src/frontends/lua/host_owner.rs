@@ -70,33 +70,11 @@ impl Collection {
     /// mode remains the one installed on the VM (or its lazy default).
     ///
     /// Embedders must use this boundary, rather than calling Core directly,
-    /// for sealed Lua finalizers to be unwound on errors and invoke-only Halt,
-    /// and for metered scalar numeric-for execution to resume at VM instructions.
+    /// for sealed Lua finalizers to be unwound on errors and invoke-only Halt.
+    /// Execution and resumption use Core's configured debugger and metering.
     pub fn run_vm(vm: &mut Vm, debugger: Option<&mut Debugger>) -> Result<VmStatus, VmError> {
         let outcome = match debugger {
             Some(debugger) => vm.run_with_debugger(debugger),
-            // Core's native interrupt check at a LoopBack can yield without
-            // materializing the carried scalar locals. A refuel then re-enters
-            // with the same values. Use Core's instruction interpreter entry
-            // for metered programs with this lowering. Restore the caller's
-            // settings afterward; Core discards traces on a config change.
-            None if vm.jit_config().enabled
-                && (vm.get_fuel().is_some() || vm.epoch_deadline().is_some())
-                && vm
-                    .program()
-                    .imports
-                    .iter()
-                    .any(|import| import.name == numeric_for_payload::ADMITTED) =>
-            {
-                let config = *vm.jit_config();
-                vm.set_jit_config(vm::JitConfig {
-                    enabled: false,
-                    ..config
-                });
-                let result = vm.run();
-                vm.set_jit_config(config);
-                result
-            }
             None => vm.run(),
         };
         if matches!(outcome, Err(_) | Ok(VmStatus::Halted)) {
