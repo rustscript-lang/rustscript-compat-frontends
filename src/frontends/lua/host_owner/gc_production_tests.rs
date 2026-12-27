@@ -3427,9 +3427,10 @@ return sum, callback_sum, first, second, live, sentinel
                     .validate_resource_type_key(live_token, &key)
                     .is_ok()
             );
-            assert!(old_live.map_or(true, |old| {
-                resources.validate_resource_type_key(old, &key).is_err()
-            }));
+            assert!(
+                old_live
+                    .is_none_or(|old| { resources.validate_resource_type_key(old, &key).is_err() })
+            );
             println!(
                 "{reason:?} pass={pass}: yields={yields} native_pauses_before_collect={native_pauses_before_collect} native_headers={native_headers} trace={native_trace:?} bracket_pauses={bracket_pauses} resource_peak={peak} halted_resources={}",
                 resources.len()

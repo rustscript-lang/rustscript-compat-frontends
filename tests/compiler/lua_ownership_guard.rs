@@ -8,6 +8,7 @@ const OWNER_FILES: &[&str] = &[
     "src/bin/pd-vm-compat-run.rs",
     "src/frontends/lua/heap.rs",
     "src/frontends/lua/host_owner.rs",
+    "src/frontends/lua/host_owner/numeric_for_payload.rs",
     "src/lib.rs",
 ];
 
@@ -145,6 +146,7 @@ fn runtime_owner_allowlist_is_exact_files() {
             "src/bin/pd-vm-compat-run.rs",
             "src/frontends/lua/heap.rs",
             "src/frontends/lua/host_owner.rs",
+            "src/frontends/lua/host_owner/numeric_for_payload.rs",
             "src/lib.rs",
         ]
     );
@@ -160,6 +162,8 @@ fn runtime_owner_allowlist_is_exact_files() {
             "src/frontends/lua/consumer.rs",
             "src/frontends/lua/heap/table.rs",
             "src/frontends/lua/heap/consumer.rs",
+            "src/frontends/lua/host_owner/consumer.rs",
+            "src/frontends/lua/host_owner/numeric_for_payload_extra.rs",
             "src/other/host_owner.rs",
             "src/bin/other-runner.rs",
         ] {

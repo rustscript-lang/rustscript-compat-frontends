@@ -62,7 +62,9 @@ fn halt(vm: &mut Vm) {
 fn value_carrier_compiles_binds_clones_and_rejects_stale_handles() {
     let compiled = compile_chunk(
         "clone-zero.lua",
-        "local n = 0\nlocal copy = n\nif copy == 0 then\n  copy = n\nend\nreturn copy\n",
+        // A table read is dynamically typed, so the assignment must copy a
+        // boxed Lua value even though this particular input yields zero.
+        "local t = {0}\nlocal n = t[1]\nlocal copy = n\nif copy == 0 then\n  copy = n\nend\nreturn copy\n",
     );
     let completion_key = ResourceTypeKey::new("lua.completion").expect("lua.completion key");
     assert!(

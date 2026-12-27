@@ -109,26 +109,18 @@ fn lock_package_source(block: &str) -> Option<&str> {
         .find_map(|line| line.strip_prefix("source = "))
 }
 
-fn prepare_runnable_corpus() -> PathBuf {
+fn stage_examples(corpus: &[PathBuf]) -> PathBuf {
     // New child only. Do not remove the shared parent: diagnostic probes live beside it.
     let root = exclusive_subroot("corpus");
     let examples_dir = root.join("compat").join("examples");
     fs::create_dir_all(&examples_dir).expect("corpus examples directory");
-    let stdlib = root
-        .join("rustscript")
-        .join("stdlib")
-        .join("rss")
-        .join("strings.rss");
-    fs::create_dir_all(stdlib.parent().expect("stdlib parent")).expect("stdlib directory");
-    fs::write(&stdlib, FROZEN_STRINGS_RSS).expect("frozen strings.rss");
-
-    for source in example_corpus() {
+    for source in corpus {
         let name = source
             .file_name()
             .expect("example file name")
             .to_str()
             .expect("utf-8 example name");
-        fs::copy(&source, examples_dir.join(name))
+        fs::copy(source, examples_dir.join(name))
             .unwrap_or_else(|error| panic!("copy {}: {error}", source.display()));
     }
     examples_dir
@@ -2350,8 +2342,46 @@ return 9.0
     }
 
     #[test]
-    fn example_corpus_compiles_emits_vmbc_and_runs_through_the_runner() {
-        assert_example_corpus_boundaries();
+    fn retired_lua_examples_preserve_strict_language_boundaries() {
+        let corpus: Vec<_> = example_corpus()
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "lua"))
+            .collect();
+        let cases = [
+            ("example.lua", "expected '='"),
+            ("example_complex.lua", "safe navigation"),
+        ];
+        assert_eq!(
+            corpus
+                .iter()
+                .map(|path| path.file_name().unwrap())
+                .collect::<Vec<_>>(),
+            cases.map(|(name, _)| name),
+        );
+        let runnable = stage_examples(&corpus);
+        // The short sample ends in a bare expression; the legacy complex
+        // sample uses safe navigation and nonstandard RSS/host modules.
+        for (name, diagnostic) in cases {
+            let path = runnable.join(name);
+            let default_err = expect_err(
+                compile_source_file_with_options(&path, pd_vm_compat_frontends::compile_options()),
+                "default JS-only compile_options() must reject .lua examples",
+            );
+            assert!(matches!(
+                default_err,
+                SourcePathError::UnsupportedExtension(ref ext) if ext == "lua"
+            ));
+            let result = run_cli(|command| {
+                command.arg(&path);
+            });
+            assert_eq!(result.status.code(), Some(1), "{name}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{name}: {}", result.stdout);
+            assert!(
+                result.stderr.contains(name) && result.stderr.contains(diagnostic),
+                "{name}: missing file or language diagnostic: {}",
+                result.stderr
+            );
+        }
     }
 
     #[test]
@@ -2544,10 +2574,22 @@ fn example_corpus_has_the_exact_checked_in_count() {
     );
 }
 
-fn assert_example_corpus_boundaries() {
-    let corpus = example_corpus();
-    assert_eq!(corpus.len(), EXPECTED_JS_LUA_EXAMPLES);
-    let runnable = prepare_runnable_corpus();
+#[test]
+fn javascript_rss_example_corpus_compiles_emits_vmbc_and_runs_through_the_runner() {
+    let corpus: Vec<_> = example_corpus()
+        .into_iter()
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("js" | "mjs")
+            )
+        })
+        .collect();
+    assert_eq!(corpus.len(), 2, "JS/RSS corpus count drifted: {corpus:?}");
+    let runnable = stage_examples(&corpus);
+    let stdlib = runnable.join("../../rustscript/stdlib/rss/strings.rss");
+    fs::create_dir_all(stdlib.parent().expect("stdlib parent")).expect("stdlib directory");
+    fs::write(&stdlib, FROZEN_STRINGS_RSS).expect("frozen strings.rss");
 
     for source in corpus {
         let name = source
@@ -2556,38 +2598,6 @@ fn assert_example_corpus_boundaries() {
             .to_str()
             .expect("utf-8 example name");
         let runnable_path = runnable.join(name);
-        if matches!(name, "example.lua" | "example_complex.lua") {
-            let default_err = expect_err(
-                compile_source_file_with_options(
-                    &runnable_path,
-                    pd_vm_compat_frontends::compile_options(),
-                ),
-                "default JS-only compile_options() must reject .lua examples",
-            );
-            assert!(matches!(
-                default_err,
-                SourcePathError::UnsupportedExtension(ref ext) if ext == "lua"
-            ));
-            let result = run_cli(|command| {
-                command.arg(&runnable_path);
-            });
-            assert_eq!(
-                result.status.code(),
-                Some(1),
-                "strict CLI must refuse retired permissive fixture {name}"
-            );
-            assert!(
-                result.stdout.is_empty(),
-                "unexpected stdout for {name}: {}",
-                result.stdout
-            );
-            assert!(
-                result.stderr.contains(name),
-                "missing file diagnostic: {}",
-                result.stderr
-            );
-            continue;
-        }
         let compiled = compile_example(&runnable_path);
         let vmbc = encode_program(&compiled.program)
             .unwrap_or_else(|error| panic!("{} VMBC encode failed: {error}", source.display()));
@@ -2623,27 +2633,7 @@ fn assert_example_corpus_boundaries() {
         let result = run_cli(|command| {
             command.arg(&runnable_path);
         });
-        match name {
-            "example.lua" | "example_complex.lua" => {
-                assert_eq!(
-                    result.status.code(),
-                    Some(1),
-                    "strict CLI must refuse {name}"
-                );
-                assert!(
-                    result.stdout.is_empty(),
-                    "unexpected stdout for {name}: {}",
-                    result.stdout
-                );
-                assert!(
-                    result.stderr.contains(name),
-                    "missing file diagnostic: {}",
-                    result.stderr
-                );
-                continue;
-            }
-            _ => assert!(result.status.success(), "{name}: {}", result.stderr),
-        }
+        assert!(result.status.success(), "{name}: {}", result.stderr);
         let CliResult { stdout, stderr, .. } = result;
 
         assert!(
@@ -2824,7 +2814,7 @@ fn corpus_staging_preserves_diagnostic_probe_files() {
     let kept = diagnostics.join("kept.txt");
     fs::write(&kept, "diagnostic-owner\n").expect("write diagnostic marker");
 
-    let examples = prepare_runnable_corpus();
+    let examples = stage_examples(&example_corpus());
 
     let python = diagnostics.join("probe.py");
     fs::write(&python, "print(1)\n").expect("write unsupported source");

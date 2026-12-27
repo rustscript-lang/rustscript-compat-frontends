@@ -8876,11 +8876,20 @@ mod feature_exit_stage_tests {
 
     #[test]
     fn obs7_near_limit_module_set_measures_real_lowering_budget_and_env_discovery() {
-        let mut module = String::from("local base = 1\n");
-        for i in 0..32 {
-            module.push_str(&format!("local b{i} = {i}\n"));
+        use std::fmt::Write as _;
+
+        // Keep all boxed table reads live until calc sums them. Literal
+        // locals no longer create the intended pressure under scalar lowering.
+        const TERMS: usize = 32;
+        let mut module = String::from("local function calc(input)\n");
+        for i in 1..=TERMS {
+            writeln!(module, "  local b{i} = input[{i}]").unwrap();
         }
-        module.push_str("local function calc(x)\n  return base + b0 + b28 + x\nend\nreturn { calc = calc, base = base }\n");
+        module.push_str("  return b1");
+        for i in 2..=TERMS {
+            write!(module, " + b{i}").unwrap();
+        }
+        module.push_str("\nend\nreturn { calc = calc, base = 1 }\n");
         let module = module.as_str();
 
         let measure_entry = |label: &str, entry_source: &str, module_count: usize| {
@@ -9145,14 +9154,14 @@ mod feature_exit_stage_tests {
                 "{tag}: deferred failure detail must record budget exhaustion, got: {}",
                 deferred[0].1
             );
+            let frame_limit = SHORT_OPERAND_LIMIT.min(vm::MAX_FRAME_LOCAL_COUNT);
             assert!(
-                root_slots <= SHORT_OPERAND_LIMIT && root_slots <= vm::MAX_FRAME_LOCAL_COUNT,
-                "{tag}: final Core root physical frame must stay <= {SHORT_OPERAND_LIMIT}, got {root_slots}"
+                root_slots <= frame_limit,
+                "{tag}: final Core root physical frame must stay <= {frame_limit}, got {root_slots}"
             );
             assert!(
-                max_proto_slots <= SHORT_OPERAND_LIMIT
-                    && max_proto_slots <= vm::MAX_FRAME_LOCAL_COUNT,
-                "{tag}: final Core prototype physical frame must stay <= {SHORT_OPERAND_LIMIT}, got {max_proto_slots}"
+                max_proto_slots <= frame_limit,
+                "{tag}: final Core prototype physical frame must stay <= {frame_limit}, got {max_proto_slots}"
             );
         }
     }

@@ -34,3 +34,5 @@ mod parser;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/frontends/lua/resolve.rs"]
 mod resolve;
+#[path = "../src/frontends/lua/scalar.rs"]
+mod scalar;

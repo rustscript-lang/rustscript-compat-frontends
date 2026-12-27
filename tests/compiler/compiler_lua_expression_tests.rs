@@ -484,37 +484,59 @@ fn production_cli_matches_luajit_expression_and_control_matrix() {
 
 #[test]
 fn production_disasm_keeps_add_and_branch() {
-    let dir = lease_tmp().join("lua52-expression-disasm");
-    fs::create_dir_all(&dir).expect("disasm dir");
-    let source = dir.join("branch.lua");
-    fs::write(
-        &source,
-        "local x = 1 + 1\nif x == 2 then\n  return x\nelse\n  return 0\nend\n",
-    )
-    .unwrap();
-    let vmbc = dir.join("branch.vmbc");
-    let emitted = Command::new(cli())
-        .arg("--emit-vmbc")
-        .arg(&vmbc)
-        .arg(&source)
-        .output()
-        .expect("emit vmbc");
-    assert!(
-        emitted.status.success(),
-        "emit failed: {}",
-        String::from_utf8_lossy(&emitted.stderr)
-    );
-    let disasm = Command::new(cli())
-        .arg("--disasm-vmbc")
-        .arg(&vmbc)
-        .output()
-        .expect("disasm");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&disasm.stdout),
-        String::from_utf8_lossy(&disasm.stderr)
-    );
-    assert_disasm_call_and_branch(&text);
+    use pd_vm_compat_frontends::{LuaCollection, register_lua_hosts};
+    use vm::{HostFunctionRegistry, Value, Vm, VmStatus};
+
+    let mut registry = HostFunctionRegistry::empty();
+    register_lua_hosts(&mut registry).expect("register Lua hosts");
+    for (label, flag, expected) in [("branch-then", true, 9.0), ("branch-else", false, -3.0)] {
+        // The table read decides the value of n at runtime; only its numeric
+        // type is proved. The sum then selects one of two different results.
+        let source = format!(
+            "local input = {{{flag}}}\nlocal n = 1\nif input[1] then n = 7 end\nlocal x = n + 2\nif x == 9 then return x else return -x end\n"
+        );
+        let text = emit_and_disasm(label, &source);
+        let (_, starts, _, branches) = parse_disasm_calls_and_branches(&text);
+        let opcodes = text
+            .lines()
+            .filter_map(|line| line.split('\t').nth(2))
+            .filter_map(|instruction| instruction.split_whitespace().next());
+        assert!(
+            opcodes.clone().any(|op| op == "add"),
+            "{label}: no scalar add\n{text}"
+        );
+        assert!(
+            opcodes.clone().any(|op| op == "brfalse"),
+            "{label}: no conditional branch\n{text}"
+        );
+        assert!(
+            !branches.is_empty() && branches.iter().all(|target| starts.contains(target)),
+            "{label}: branch target is not an instruction start\n{text}"
+        );
+
+        let artifact = lease_tmp()
+            .join("lua52-expression-disasm")
+            .join(format!("{label}.vmbc"));
+        let bytes = fs::read(artifact).expect("read emitted VMBC");
+        let program = vm::vmbc::decode_program(&bytes).expect("decode emitted VMBC");
+        let plan = registry
+            .prepare_shared_plan_with_schemas(&program.imports, program.host_import_schemas())
+            .expect("prepare exact VMBC bind plan");
+        let mut vm = Vm::new(program);
+        registry
+            .bind_vm_with_plan(&mut vm, &plan)
+            .expect("bind decoded VMBC");
+        assert_eq!(
+            LuaCollection::run_vm(&mut vm, None).unwrap(),
+            VmStatus::Halted,
+            "{label}"
+        );
+        assert_eq!(
+            LuaCollection::product_values(&mut vm).unwrap(),
+            [Value::Float(expected)],
+            "{label}"
+        );
+    }
 }
 
 fn emit_and_disasm(label: &str, source_text: &str) -> String {
@@ -587,7 +609,7 @@ fn parse_disasm_calls_and_branches(
         let Some(offset) = columns.next() else {
             continue;
         };
-        if offset.len() != 4 || !offset.chars().all(|ch| ch.is_ascii_digit()) {
+        if offset.len() < 4 || !offset.chars().all(|ch| ch.is_ascii_digit()) {
             continue;
         }
         let start: usize = offset.parse().expect("instruction offset");
@@ -610,21 +632,6 @@ fn parse_disasm_calls_and_branches(
         }
     }
     (imports, starts, calls, branches)
-}
-
-fn assert_disasm_call_and_branch(text: &str) {
-    let (imports, starts, calls, branches) = parse_disasm_calls_and_branches(text);
-    assert!(
-        calls.iter().any(|index| matches!(
-            imports.get(*index).map(String::as_str),
-            Some("lua_value::add" | "lua_call::guest_bin")
-        )),
-        "no call opcode targets import lua_value::add or lua_call::guest_bin\nimports: {imports:?}\ncalls: {calls:?}\n{text}"
-    );
-    assert!(
-        branches.iter().any(|target| starts.contains(target)),
-        "no br/brfalse target is an instruction start\nstarts: {starts:?}\nbranches: {branches:?}\n{text}"
-    );
 }
 
 #[test]
