@@ -245,6 +245,13 @@ struct Scan<'a> {
     /// Syntactic loop nesting of the body currently being scanned.
     loop_depth: u32,
     source_property_writes: HashSet<BindingId>,
+    /// A member write inside a function body that the static
+    /// `globalThis.<name> = value` sync cannot select: the receiver is not a
+    /// statically known `globalThis`/alias, or the key is computed. Every
+    /// script binding must then live in the shared environment, because the
+    /// write only learns which binding it targets at run time and the script
+    /// frame's local slot is unreachable from the callee.
+    untracked_member_put: bool,
     /// Fragment mode: the enclosing realm's pinned environment layout.
     pinned: Option<super::super::runtime::eval::PinnedGlobals>,
     /// Fragment mode: the source reads at least one name from that layout.
@@ -1022,6 +1029,13 @@ impl<'a> Scan<'a> {
                             }
                             a::Pat::Expr(e) => {
                                 if let a::Expr::Member(m) = e.as_ref() {
+                                    let global_this_value = self.is_global_this_value(&m.obj, s);
+                                    if s != self.g.script
+                                        && !(global_this_value
+                                            && Self::member_static_prop(m).is_some())
+                                    {
+                                        self.untracked_member_put = true;
+                                    }
                                     self.member(m, s, false);
                                 } else {
                                     self.expr(e, s, false);
@@ -1088,6 +1102,11 @@ impl<'a> Scan<'a> {
             a::Expr::Assign(x) => {
                 if let a::AssignTarget::Simple(a::SimpleAssignTarget::Member(m)) = &x.left {
                     let global_this_value = self.record_global_this_receiver(&m.obj, s);
+                    if s != self.g.script
+                        && !(global_this_value && Self::member_static_prop(m).is_some())
+                    {
+                        self.untracked_member_put = true;
+                    }
                     if global_this_value {
                         if let Some(id) = self.script_property_binding(m) {
                             if s != self.g.script {
@@ -1176,6 +1195,14 @@ impl<'a> Scan<'a> {
                 {
                     self.global_this_aliases.remove(&id);
                 }
+                if let a::Expr::Member(m) = u.arg.as_ref() {
+                    let global_this_value = self.is_global_this_value(&m.obj, s);
+                    if s != self.g.script
+                        && !(global_this_value && Self::member_static_prop(m).is_some())
+                    {
+                        self.untracked_member_put = true;
+                    }
+                }
                 self.expr(&u.arg, s, false);
             }
             a::Expr::Bin(b) => {
@@ -1257,6 +1284,7 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
         order: CallOrder::default(),
         loop_depth: 0,
         source_property_writes: HashSet::new(),
+        untracked_member_put: false,
         pinned: if super::lowerer::fragment_mode() {
             super::lowerer::pinned_globals()
         } else {
@@ -1279,6 +1307,7 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
         first,
         used_aliases,
         source_property_writes,
+        untracked_member_put,
         pinned,
         pinned_reference,
         ..
@@ -1311,6 +1340,27 @@ pub(super) fn prepare(g: &mut ScopeGraph, script: &a::Script) -> Plan {
             source_bindings.extend(published);
             source_bindings.sort_unstable_by_key(|id| id.0);
         }
+    }
+    // Identity sharing: a write through an untracked `globalThis` receiver is
+    // resolved to its script binding at run time, so every script binding that
+    // owns a row must live in the shared environment rather than in the script
+    // frame's local slot. Builtin-named bindings keep their realm entry; the
+    // shared flag alone makes `instantiate` give them that entry instead of a
+    // slot. The ceiling and fragment gates stay with `seed_installed_globals`.
+    if untracked_member_put
+        && (plan.initial | plan.mutated) & (1 << GLOBAL_THIS_INDEX) != 0
+        && !super::lowerer::fragment_mode()
+    {
+        let mut published = Vec::new();
+        for id in g.scope(g.script).order.iter().copied() {
+            if index(&g.binding(id).name).is_some() || source_bindings.contains(&id) {
+                continue;
+            }
+            published.push(id);
+        }
+        source_bindings.extend(published);
+        source_bindings.sort_unstable_by_key(|id| id.0);
+        plan.shared = true;
     }
     plan.shared |= !source_bindings.is_empty();
     plan.source_bindings = source_bindings;

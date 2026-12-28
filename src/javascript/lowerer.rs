@@ -3705,6 +3705,12 @@ impl Lowerer<'_> {
         let carrier = self.active_carrier(span)?;
         let global_property_target =
             reference::global_this_property_target(self, member, left.kind);
+        let statically_targeted = global_property_target.is_some();
+        let global_object_write = if statically_targeted {
+            None
+        } else {
+            reference::global_object_write_guard(self, key, span, &mut step)?
+        };
         let existing_global_property = if let Some(target) = &global_property_target {
             let own = self.slot(span)?;
             let helpers = self
@@ -3760,7 +3766,7 @@ impl Lowerer<'_> {
             &mut put,
         )?;
         if let (Some(target), Some((own, global_obj))) =
-            (global_property_target, existing_global_property)
+            (global_property_target.clone(), existing_global_property)
         {
             let binding = match target {
                 reference::GlobalPropertyTarget::Definite(id)
@@ -3783,6 +3789,20 @@ impl Lowerer<'_> {
                 else_branch: Vec::new(),
                 line: self.line(span),
             });
+        }
+        // Untracked `globalThis` receivers (a parameter, a derived alias, or a
+        // computed key) cannot be resolved to a binding id statically, so the
+        // row write above is mirrored back into the script binding's canonical
+        // storage by a run-time dispatch: one exact name comparison chain
+        // behind a receiver identity check. Static targets keep their existing
+        // single sync path.
+        if let Some((object, own)) = global_object_write {
+            let mut sync = Vec::new();
+            reference::sync_global_object_writes_to_bindings(
+                self, base, object, own, key, rhs, span, &mut sync,
+            )?;
+            put.extend(sync);
+            self.clear_root(object, span, &mut put)?;
         }
         let mut publish = vec![Stmt::Assign {
             kind: vm::AssignmentKind::Set,

@@ -309,3 +309,92 @@ fn t19_constructor_only_reads_do_not_install_boolean_or_string_rows() {
         true,
     );
 }
+
+// ---------------------------------------------------------------------------
+// §9.5 Storage identity: one canonical value for a script binding and its
+// globalThis row, through untracked receivers, derived aliases and computed
+// keys. Each expectation is the witness program plus the agreement read.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn t20_parameter_receiver_write_reaches_the_script_binding() {
+    // `o` is not a tracked globalThis receiver: the write is only recognized
+    // when the run-time dispatch sees the argument is the global object.
+    assert_guest_bool(
+        "var x=1;function f(o){o.x=2;}f(globalThis);x===2 && globalThis.x===2",
+        true,
+    );
+}
+
+#[test]
+fn t21_derived_alias_computed_write_reaches_the_script_binding() {
+    assert_guest_bool(
+        "var x=1;var g=globalThis;globalThis['x']=5;x===5 && globalThis.x===5",
+        true,
+    );
+}
+
+#[test]
+fn t22_computed_key_write_reaches_the_script_binding() {
+    assert_guest_bool(
+        "var x=1;globalThis['x'+'']=7;x===7 && globalThis.x===7",
+        true,
+    );
+}
+
+#[test]
+fn t23_eval_fragment_write_reaches_the_script_binding() {
+    // The enclosing realm publishes every script binding into the shared
+    // environment for indirect eval, and the fragment's bare assignment writes
+    // that entry; the bare read in the parent must observe it.
+    assert_guest_bool_eval("var x=1;(1,eval)('x=3');x===3", true);
+}
+
+#[test]
+fn t24_delete_detaches_the_row_but_keeps_the_es5_var_binding() {
+    // A script `var` binding is not a property of the global object, so
+    // deleting the mirrored row cannot delete the binding: the row detaches
+    // (the existing `delete globalThis.<name>` contract) and the bare name
+    // keeps its value.
+    assert_guest_bool(
+        "var x=1;var d=delete globalThis.x;typeof x==='number' && x===1 && d===true && typeof globalThis.x==='undefined'",
+        true,
+    );
+}
+
+#[test]
+fn t25_closure_alias_computed_write_reaches_the_script_binding() {
+    assert_guest_bool(
+        "var x=1;var g=globalThis;function f(){g['x']=9;}f();x===9 && globalThis.x===9",
+        true,
+    );
+}
+
+#[test]
+fn t26_ordinary_object_writes_leave_script_bindings_alone() {
+    // The receiver identity check must keep every unrelated object write
+    // ordinary, even when the written key equals a script binding name.
+    assert_guest_bool(
+        "var x=1;function f(o){o.x=2;}var o={};f(o);x===1 && o.x===2 && globalThis.x===1",
+        true,
+    );
+}
+
+#[test]
+fn t27_bare_write_after_alias_write_keeps_both_sides_agreeing() {
+    assert_guest_bool(
+        "var x=1;function f(o){o.x=2;}f(globalThis);x=3;x===3 && globalThis.x===3",
+        true,
+    );
+}
+
+#[test]
+fn t28_write_recreating_a_detached_row_keeps_the_binding_detached() {
+    // The identity dispatch is gated on the pre-write own row, so a write that
+    // recreates a row deleted earlier keeps today's detach contract: the new
+    // property does not re-attach the script binding.
+    assert_guest_bool(
+        "var x=1;var g=globalThis;delete g.x;function f(o){o.x=17;}f(g);x===1 && g.x===17",
+        true,
+    );
+}

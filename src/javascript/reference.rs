@@ -4220,6 +4220,7 @@ fn emit_global_property_delete(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum GlobalPropertyTarget {
     Definite(BindingId),
     Checked(BindingId),
@@ -4594,6 +4595,214 @@ pub(super) fn sync_global_this_property_binding(
         lower.array_lengths.remove(&name);
         lower.array_names.remove(&name);
     }
+    Ok(())
+}
+
+/// One script binding's canonical storage as the globalThis write dispatch
+/// addresses it: the shared environment entry, or the script frame's local
+/// slot when the binding is not published into the environment.
+enum ScriptBindingStore {
+    Entry(i64),
+    Slot(u16),
+}
+
+/// Bind the `globalThis` object and its pre-write own-descriptor row when a
+/// member write could be routed through an untracked receiver. The caller
+/// emits this *before* the row put; the later sync uses the captured
+/// existence flag so a write that recreates a detached row keeps today's
+/// detach contract instead of silently re-attaching the binding.
+pub(super) fn global_object_write_guard(
+    lower: &mut Lowerer<'_>,
+    key: u16,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<Option<(u16, u16)>, ParseError> {
+    if !lower.global_this_used.get()
+        || super::lowerer::fragment_mode()
+        || !global_this_rows_enabled(lower)
+    {
+        return Ok(None);
+    }
+    let Some(helpers) = lower.objects else {
+        return Ok(None);
+    };
+    let carrier = lower.active_carrier(span)?;
+    let line = lower.line(span);
+    let (object, mut setup) = lower.bind_temp(global_this_object_value(lower, span)?, span)?;
+    out.append(&mut setup);
+    let own = lower.slot(span)?;
+    out.push(Stmt::Let {
+        index: own,
+        declared_schema: Some(super::prelude::object::own_schema()),
+        expr: Lowerer::guest_call(
+            helpers.own,
+            vec![Expr::Var(carrier), Expr::Var(object), Expr::Var(key)],
+        ),
+        line,
+    });
+    Ok(Some((object, own)))
+}
+
+/// Route a write that lands on the `globalThis` object through an untracked
+/// receiver (a parameter, a derived alias, or a computed key) into the exact
+/// script binding the written row mirrors. The row stays the observable
+/// mirror; the binding's canonical storage receives the same value, so a
+/// later bare read agrees. Only names the row seeding publishes are dispatched,
+/// and the key is compared by its UTF-16 content so no string heap node is
+/// allocated per write site. The receiver identity check and the pre-write
+/// existence flag keep every ordinary object write, and every write that
+/// recreates a detached row, untouched.
+pub(super) fn sync_global_object_writes_to_bindings(
+    lower: &mut Lowerer<'_>,
+    base: u16,
+    object: u16,
+    own: u16,
+    key: u16,
+    rhs: u16,
+    span: swc_common::Span,
+    out: &mut Vec<Stmt>,
+) -> Result<(), ParseError> {
+    let script = lower.graph.script;
+    let mut arms = Vec::new();
+    for id in lower.graph.scope(script).order.clone() {
+        let binding = lower.graph.binding(id).clone();
+        if binding.scope != script || binding.name == "globalThis" {
+            continue;
+        }
+        let store = if let Some(i) = super::global_binding::index(&binding.name)
+            && lower.globals.contains(i)
+            && lower.globals.shared
+        {
+            ScriptBindingStore::Entry(lower.globals.entry(i))
+        } else if let Some(entry) = lower.globals.source_entry(id) {
+            ScriptBindingStore::Entry(entry)
+        } else if lower.active_scope == script
+            && let Some(slot) = lower.binding_slots.get(&id).copied()
+        {
+            ScriptBindingStore::Slot(slot)
+        } else {
+            continue;
+        };
+        arms.push((binding.name.encode_utf16().collect::<Vec<_>>(), store));
+    }
+    if arms.is_empty() {
+        return Ok(());
+    }
+    let line = lower.line(span);
+    let carrier = lower.active_carrier(span)?;
+    let heap = lower.heap_ref(span)?.helpers;
+    let helper_read = lower.heap_ref(span)?.helper_read;
+    let key_base = lower.slot(span)?;
+    out.push(Stmt::Let {
+        index: key_base,
+        declared_schema: Some(TypeSchema::Int),
+        expr: Lowerer::guest_call(
+            heap.checked_base,
+            vec![
+                Expr::Var(carrier),
+                super::prelude::object::field(Expr::Var(key), "ref_slot"),
+                super::prelude::object::field(Expr::Var(key), "generation"),
+            ],
+        ),
+        line,
+    });
+    let key_len = lower.slot(span)?;
+    out.push(Stmt::Let {
+        index: key_len,
+        declared_schema: Some(TypeSchema::Number),
+        expr: super::prelude::heap::read_cell(
+            helper_read,
+            carrier,
+            Expr::Add(Box::new(Expr::Var(key_base)), Box::new(Expr::Int(2))),
+        ),
+        line,
+    });
+    let mut tail = Vec::new();
+    for (units, store) in arms.into_iter().rev() {
+        let mut condition = Expr::Eq(
+            Box::new(Lowerer::as_number(Expr::Var(key_len))),
+            Box::new(Lowerer::as_number(Expr::Int(units.len() as i64))),
+        );
+        for (offset, unit) in units.iter().enumerate() {
+            let read = super::prelude::heap::read_cell(
+                helper_read,
+                carrier,
+                Expr::Add(
+                    Box::new(Expr::Var(key_base)),
+                    Box::new(Expr::Int(layout::STRING_HEADER_CELLS + offset as i64)),
+                ),
+            );
+            condition = Expr::And(
+                Box::new(condition),
+                Box::new(Expr::Eq(
+                    Box::new(read),
+                    Box::new(Lowerer::as_number(Expr::Int(i64::from(*unit)))),
+                )),
+            );
+        }
+        let mut body = Vec::new();
+        match store {
+            ScriptBindingStore::Entry(entry) => {
+                let env = lower
+                    .global_env
+                    .ok_or_else(|| lower.error(span, "global object write dispatch requires the shared environment"))?;
+                let helpers = lower
+                    .global_helpers
+                    .ok_or_else(|| lower.error(span, "global object write dispatch requires the shared helpers"))?;
+                let ack = lower.slot(span)?;
+                body.push(Stmt::Let {
+                    index: ack,
+                    declared_schema: Some(TypeSchema::Int),
+                    expr: Lowerer::guest_call(
+                        helpers.set,
+                        vec![
+                            Expr::Var(carrier),
+                            Expr::Var(env),
+                            Expr::Int(entry),
+                            Expr::Var(rhs),
+                        ],
+                    ),
+                    line,
+                });
+            }
+            ScriptBindingStore::Slot(slot) => {
+                body.push(Stmt::Assign {
+                    kind: vm::AssignmentKind::Set,
+                    index: slot,
+                    expr: Expr::Var(rhs),
+                    line,
+                });
+                lower.refresh_root(slot, span, &mut body)?;
+            }
+        }
+        tail = vec![Stmt::IfElse {
+            condition,
+            then_branch: body,
+            else_branch: tail,
+            line,
+        }];
+    }
+    let key_is_string = Expr::Eq(
+        Box::new(Lowerer::as_number(super::prelude::object::field(
+            Expr::Var(key),
+            "tag",
+        ))),
+        Box::new(Lowerer::as_number(Expr::Int(value::STRING))),
+    );
+    out.push(Stmt::IfElse {
+        condition: Expr::And(
+            Box::new(value::strict_equal_flag(base, object, None)),
+            Box::new(super::prelude::object::field(Expr::Var(own), "found")),
+        ),
+        then_branch: vec![Stmt::IfElse {
+            condition: key_is_string,
+            then_branch: tail,
+            else_branch: Vec::new(),
+            line,
+        }],
+        else_branch: Vec::new(),
+        line,
+    });
     Ok(())
 }
 

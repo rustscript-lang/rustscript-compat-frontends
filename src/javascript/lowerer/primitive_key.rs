@@ -1520,7 +1520,13 @@ impl Lowerer<'_> {
         let (out, saved) = self.bind_temp_bare(value::undefined(), span)?;
         let extra_roots = std::cell::RefCell::new(Vec::new());
         let (mut body, mut owned, _, _, _) =
-            self.with_prepared_member(member, Role::Put, |lower, reference, _, _, stmts| {
+            self.with_prepared_member(member, Role::Put, |lower, reference, base_slot, key_slot, stmts| {
+                // A computed key never selects a script binding statically, so
+                // this reference route owns the storage-identity sync: probe the
+                // global object's own row before the put, then mirror the value
+                // back into the binding the row stands for.
+                let global_object_write =
+                    reference::global_object_write_guard(lower, key_slot, span, stmts)?;
                 let rhs = lower.expr(right)?;
                 let (rhs_slot, bound) = lower.bind_temp(rhs.expr, right.span())?;
                 let mut after = bound;
@@ -1546,6 +1552,14 @@ impl Lowerer<'_> {
                     span,
                     &mut put,
                 )?;
+                if let Some((object, own)) = global_object_write {
+                    let mut sync = Vec::new();
+                    reference::sync_global_object_writes_to_bindings(
+                        lower, base_slot, object, own, key_slot, rhs_slot, span, &mut sync,
+                    )?;
+                    put.extend(lower.gate_stmts(sync, span));
+                    lower.clear_root(object, span, &mut put)?;
+                }
                 let mut publish = vec![Stmt::Assign {
                     kind: vm::AssignmentKind::Set,
                     index: out,
